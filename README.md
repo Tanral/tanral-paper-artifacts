@@ -1,12 +1,14 @@
 # Tanral Research Artifact (`v1.9`)
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24735363.svg)](https://doi.org/10.5281/zenodo.24735363)
+
 **Manuscript**: *Tanral: A Cloud Control Plane for Coordinating Coding Agents Across Harnesses*  
 (`Tanral：面向跨工具链编码智能体的云端协同控制面`)  
 - Full English arXiv Preprint PDF: [`manuscripts/tanral-preprint-en-v1.9.pdf`](manuscripts/tanral-preprint-en-v1.9.pdf)  
 - Full Chinese Preprint Markdown: [`manuscripts/tanral-preprint-zh-v1.9.md`](manuscripts/tanral-preprint-zh-v1.9.md)  
 - Publication-Grade Vector Figures (6 × PDF-1.4 / SVG + build scripts): [`figures/`](figures/)  
-- Public Artifact Repository: `https://github.com/zhihz/tanral-paper-artifacts`
-<!-- Zenodo Concept DOI badge will be added upon Zenodo release archival -->
+- Public Artifact Repository: `https://github.com/zhihz/tanral-paper-artifacts`  
+- Permanent Zenodo Archive (Concept DOI, always latest): `https://doi.org/10.5281/zenodo.24735363`
 
 > **Immediate Public Data Availability (Zero Request Wall)**:  
 > **All experimental data, 427 archived run outputs & patches, 30 structured event logs, 6 client egress audit logs (55,583 entries), raw Table 8 latency samples, TLA+ models, OpenAPI 3.1 protocol contracts, and full table-recomputation scripts are immediately and publicly available in this repository**—NOT gated behind "data available upon reasonable request."  
