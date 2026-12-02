@@ -1,0 +1,154 @@
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..dbb94a4 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -2188,6 +2188,7 @@ class Parameter:
+             "multiple": self.multiple,
+             "default": self.default,
+             "envvar": self.envvar,
++            "auto_complete": getattr(self, "auto_complete", False),
+         }
+ 
+     def __repr__(self) -> str:
+@@ -2549,6 +2550,7 @@ class Option(Parameter):
+         show_choices: bool = True,
+         show_envvar: bool = False,
+         deprecated: bool | str = False,
++        auto_complete: bool = False,
+         **attrs: t.Any,
+     ) -> None:
+         if help:
+@@ -2578,6 +2580,8 @@ class Option(Parameter):
+             help = help + deprecated_message if help is not None else deprecated_message
+ 
+         self.prompt = prompt_text
++        self.auto_complete = auto_complete
++
+         self.confirmation_prompt = confirmation_prompt
+         self.prompt_required = prompt_required
+         self.hide_input = hide_input
+@@ -2662,6 +2666,18 @@ class Option(Parameter):
+                 if self.is_flag:
+                     raise TypeError("'count' is not valid with 'is_flag'.")
+ 
++
++    def shell_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
++        if self._custom_shell_complete is None and self.auto_complete:
++            results = self._smart_complete(ctx, incomplete)
++            if results:
++                return results
++
++        return super().shell_complete(ctx, incomplete)
++
++    def _smart_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
++        return self.type.get_smart_completions(ctx, self, incomplete)
++
+     def to_info_dict(self) -> dict[str, t.Any]:
+         info_dict = super().to_info_dict()
+         info_dict.update(
+@@ -2671,6 +2687,7 @@ class Option(Parameter):
+             flag_value=self.flag_value,
+             count=self.count,
+             hidden=self.hidden,
++            auto_complete=getattr(self, "auto_complete", False),
+         )
+         return info_dict
+ 
+diff --git a/src/click/types.py b/src/click/types.py
+index 684cb3b..cc5d4b4 100644
+--- a/src/click/types.py
++++ b/src/click/types.py
+@@ -4,6 +4,7 @@ import collections.abc as cabc
+ import enum
+ import os
+ import stat
++import subprocess
+ import sys
+ import typing as t
+ from datetime import datetime
+@@ -27,6 +28,59 @@ if t.TYPE_CHECKING:
+ ParamTypeValue = t.TypeVar("ParamTypeValue")
+ 
+ 
++def _complete_user(
++    ctx: "Context", param: "Parameter", incomplete: str
++) -> list["CompletionItem"]:
++    try:
++        import pwd
++    except ImportError:
++        return []
++
++    from .shell_completion import CompletionItem
++
++    return [
++        CompletionItem(u.pw_name)
++        for u in pwd.getpwall()
++        if u.pw_name.startswith(incomplete)
++    ]
++
++
++def _complete_branch(
++    ctx: "Context", param: "Parameter", incomplete: str
++) -> list["CompletionItem"]:
++    from .shell_completion import CompletionItem
++
++    try:
++        output = subprocess.check_output(
++            ["git", "branch", "-a", "--format=%(refname:short)"],
++            stderr=subprocess.DEVNULL,
++            encoding="utf-8",
++        )
++        return [
++            CompletionItem(line.strip())
++            for line in output.splitlines()
++            if line.strip().startswith(incomplete)
++        ]
++    except (subprocess.CalledProcessError, FileNotFoundError):
++        return []
++
++
++def _complete_file(
++    ctx: "Context", param: "Parameter", incomplete: str
++) -> list["CompletionItem"]:
++    return Path().shell_complete(ctx, param, incomplete)
++
++
++_SMART_COMPLETION_REGISTRY: dict[
++    str, t.Callable[["Context", "Parameter", str], list["CompletionItem"]]
++] = {
++    "user": _complete_user,
++    "branch": _complete_branch,
++    "file": _complete_file,
++    "path": _complete_file,
++}
++
++
+ class ParamType:
+     """Represents the type of a parameter. Validates and converts values
+     from the command line or Python into the correct type.
+@@ -159,6 +213,25 @@ class ParamType:
+         """
+         return []
+ 
++    def get_smart_completions(
++        self, ctx: Context, param: Parameter, incomplete: str
++    ) -> list[CompletionItem]:
++        """Return a list of completions based on the parameter's name and type."""
++        if param.name is None:
++            return []
++
++        name = param.name.lower()
++
++        for pattern, func in _SMART_COMPLETION_REGISTRY.items():
++            if pattern in name:
++                return func(ctx, param, incomplete)
++
++        if isinstance(self, (File, Path)):
++            return self.shell_complete(ctx, param, incomplete)
++
++        return []
++
++
+ 
+ class CompositeParamType(ParamType):
+     is_composite = True

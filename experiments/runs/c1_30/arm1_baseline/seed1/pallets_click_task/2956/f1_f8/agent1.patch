@@ -1,0 +1,144 @@
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..9d706d6 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -2188,6 +2188,7 @@ class Parameter:
+             "multiple": self.multiple,
+             "default": self.default,
+             "envvar": self.envvar,
++            "auto_complete": False,
+         }
+ 
+     def __repr__(self) -> str:
+@@ -2462,6 +2463,71 @@ class Parameter:
+         return self.type.shell_complete(ctx, self, incomplete)
+ 
+ 
++def _complete_user(ctx: Context, param: Parameter, incomplete: str) -> list[CompletionItem]:
++    from .shell_completion import CompletionItem
++
++    try:
++        import pwd
++
++        return [
++            CompletionItem(user.pw_name)
++            for user in pwd.getpwall()
++            if user.pw_name.startswith(incomplete)
++        ]
++    except (ImportError, RuntimeError):
++        return []
++
++
++def _complete_branch(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    from .shell_completion import CompletionItem
++    import subprocess
++
++    try:
++        output = subprocess.check_output(
++            ["git", "branch", "-a", "--format=%(refname:short)"],
++            stderr=subprocess.DEVNULL,
++            encoding="utf-8",
++        )
++        return [
++            CompletionItem(line.strip())
++            for line in output.splitlines()
++            if line.strip().startswith(incomplete)
++        ]
++    except (subprocess.CalledProcessError, FileNotFoundError):
++        return []
++
++
++def _complete_path(ctx: Context, param: Parameter, incomplete: str) -> list[CompletionItem]:
++    from .types import Path
++
++    return Path().shell_complete(ctx, param, incomplete)
++
++
++def _complete_envvar(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    from .shell_completion import CompletionItem
++
++    return [
++        CompletionItem(name) for name in os.environ if name.startswith(incomplete)
++    ]
++
++
++_SMART_COMPLETION_REGISTRY: dict[
++    str, t.Callable[[Context, Parameter, str], list[CompletionItem]]
++] = {
++    "user": _complete_user,
++    "username": _complete_user,
++    "branch": _complete_branch,
++    "file": _complete_path,
++    "path": _complete_path,
++    "env": _complete_envvar,
++    "envvar": _complete_envvar,
++}
++
++
+ class Option(Parameter):
+     """Options are usually optional values on the command line and
+     have some extra features that arguments don't have.
+@@ -2549,6 +2615,7 @@ class Option(Parameter):
+         show_choices: bool = True,
+         show_envvar: bool = False,
+         deprecated: bool | str = False,
++        auto_complete: bool = False,
+         **attrs: t.Any,
+     ) -> None:
+         if help:
+@@ -2559,6 +2626,7 @@ class Option(Parameter):
+             param_decls, type=type, multiple=multiple, deprecated=deprecated, **attrs
+         )
+ 
++        self.auto_complete = auto_complete
+         if prompt is True:
+             if self.name is None:
+                 raise TypeError("'name' is required with 'prompt=True'.")
+@@ -2671,9 +2739,30 @@ class Option(Parameter):
+             flag_value=self.flag_value,
+             count=self.count,
+             hidden=self.hidden,
++            auto_complete=self.auto_complete,
+         )
+         return info_dict
+ 
++
++    def shell_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
++        if self.auto_complete and self._custom_shell_complete is None:
++            results = self._smart_complete(ctx, incomplete)
++            if results:
++                return results
++
++        return super().shell_complete(ctx, incomplete)
++
++    def _smart_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
++        for opt in self.opts:
++            name = opt.lstrip("-").replace("-", "_")
++            if name in _SMART_COMPLETION_REGISTRY:
++                return _SMART_COMPLETION_REGISTRY[name](ctx, self, incomplete)
++
++        if isinstance(self.type, types.Path):
++            return _SMART_COMPLETION_REGISTRY["path"](ctx, self, incomplete)
++
++        return []
++
+     def get_error_hint(self, ctx: Context) -> str:
+         result = super().get_error_hint(ctx)
+         if self.show_envvar:
+diff --git a/src/click/types.py b/src/click/types.py
+index 684cb3b..d89bbf6 100644
+--- a/src/click/types.py
++++ b/src/click/types.py
+@@ -78,7 +78,7 @@ class ParamType:
+         else:
+             name = param_type
+ 
+-        return {"param_type": param_type, "name": name}
++        return {"param_type": param_type, "name": name, "auto_complete": False}
+ 
+     def __call__(
+         self,

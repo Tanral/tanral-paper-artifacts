@@ -1,0 +1,75 @@
+diff --git a/src/datasets/features/image.py b/src/datasets/features/image.py
+index 7555e160a..15e419427 100644
+--- a/src/datasets/features/image.py
++++ b/src/datasets/features/image.py
+@@ -65,6 +65,8 @@ class Image:
+         decode (`bool`, defaults to `True`):
+             Whether to decode the image data. If `False`,
+             returns the underlying dictionary in the format `{"path": image_path, "bytes": image_bytes}`.
++        crop_margin (`int`, *optional*):
++            The number of pixels to crop from each edge of the image.
+ 
+     Examples:
+ 
+@@ -84,6 +86,7 @@ class Image:
+     mode: Optional[str] = None
+     decode: bool = True
+     id: Optional[str] = None
++    crop_margin: Optional[int] = None
+     # Automatically constructed
+     dtype: ClassVar[str] = "PIL.Image.Image"
+     pa_type: ClassVar[Any] = pa.struct({"bytes": pa.binary(), "path": pa.string()})
+@@ -186,6 +189,11 @@ class Image:
+         else:
+             image = PIL.Image.open(BytesIO(bytes_))
+         image.load()  # to avoid "Too many open files" errors
++        if self.crop_margin:
++            width, height = image.size
++            if 2 * self.crop_margin >= width or 2 * self.crop_margin >= height:
++                raise ValueError(f"Crop margin {self.crop_margin} is too large for image size {image.size}.")
++            image = image.crop((self.crop_margin, self.crop_margin, width - self.crop_margin, height - self.crop_margin))
+         if self.mode and self.mode != image.mode:
+             image = image.convert(self.mode)
+         return image
+diff --git a/tests/features/test_image.py b/tests/features/test_image.py
+index 9a6f1f294..a66fb6dd7 100644
+--- a/tests/features/test_image.py
++++ b/tests/features/test_image.py
+@@ -38,6 +38,37 @@ def test_image_instantiation():
+     assert image._type == "Image"
+ 
+ 
++def test_image_instantiation_with_crop_margin():
++    image = Image(crop_margin=10)
++    assert image.crop_margin == 10
++    assert image.id is None
++    assert image.dtype == "PIL.Image.Image"
++    assert image.pa_type == pa.struct({"bytes": pa.binary(), "path": pa.string()})
++    assert image._type == "Image"
++
++
++@require_pil
++def test_image_decode_example_with_crop_margin():
++    import PIL.Image
++    image_feature = Image(crop_margin=10)
++    img_array = np.zeros((100, 100, 3), dtype=np.uint8)
++    img_array[:, :, 0] = 255  # Red
++    img_array[:10, :, :] = [0, 0, 255]  # Blue border
++    img_array[-10:, :, :] = [0, 0, 255]
++    img_array[:, :10, :] = [0, 0, 255]
++    img_array[:, -10:, :] = [0, 0, 255]
++    img = PIL.Image.fromarray(img_array)
++    img_bytes = image_to_bytes(img)
++    decoded_img = image_feature.decode_example({"path": None, "bytes": img_bytes})
++    assert decoded_img.size == (80, 80)
++    assert np.array(decoded_img)[0, 0, 0] == 255  # Red
++    assert np.array(decoded_img)[0, 0, 2] == 0  # Not blue
++    
++    with pytest.raises(ValueError):
++        image_feature = Image(crop_margin=60)
++        image_feature.decode_example({"path": None, "bytes": img_bytes})
++
++
+ def test_image_feature_type_to_arrow():
+     features = Features({"image": Image()})
+     assert features.arrow_schema == pa.schema({"image": Image().pa_type})

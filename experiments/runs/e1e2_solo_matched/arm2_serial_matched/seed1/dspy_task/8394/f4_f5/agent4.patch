@@ -1,0 +1,160 @@
+diff --git a/dspy/clients/cache.py b/dspy/clients/cache.py
+index bfa7dbde..94b4f6e6 100644
+--- a/dspy/clients/cache.py
++++ b/dspy/clients/cache.py
+@@ -2,6 +2,7 @@ import copy
+ import inspect
+ import logging
+ import threading
++from collections import Counter
+ from functools import wraps
+ from hashlib import sha256
+ from typing import Any, Dict, Optional
+@@ -58,6 +59,15 @@ class Cache:
+             self.disk_cache = {}
+ 
+         self._lock = threading.RLock()
++        self.reset_stats()
++
++    def stats(self) -> Dict[str, int]:
++        with self._lock:
++            return dict(self._stats)
++
++    def reset_stats(self) -> None:
++        with self._lock:
++            self._stats = Counter(hits=0, mem_hits=0, disk_hits=0, misses=0)
+ 
+     def __contains__(self, key: str) -> bool:
+         """Check if a key is in the cache."""
+@@ -103,17 +113,31 @@ class Cache:
+             logger.debug(f"Failed to generate cache key for request: {request}")
+             return None
+ 
+-        if self.enable_memory_cache and key in self.memory_cache:
+-            with self._lock:
++        from dspy.dsp.utils.settings import settings
++
++        tracker = settings.get("usage_tracker")
++
++        with self._lock:
++            if self.enable_memory_cache and key in self.memory_cache:
++                self._stats["hits"] += 1
++                self._stats["mem_hits"] += 1
++                if tracker and hasattr(tracker, "add_cache_usage"):
++                    tracker.add_cache_usage("mem_hit")
+                 response = self.memory_cache[key]
+-        elif self.enable_disk_cache and key in self.disk_cache:
+-            # Found on disk but not in memory cache, add to memory cache
+-            response = self.disk_cache[key]
+-            if self.enable_memory_cache:
+-                with self._lock:
++            elif self.enable_disk_cache and key in self.disk_cache:
++                self._stats["hits"] += 1
++                self._stats["disk_hits"] += 1
++                if tracker and hasattr(tracker, "add_cache_usage"):
++                    tracker.add_cache_usage("disk_hit")
++                # Found on disk but not in memory cache, add to memory cache
++                response = self.disk_cache[key]
++                if self.enable_memory_cache:
+                     self.memory_cache[key] = response
+-        else:
+-            return None
++            else:
++                self._stats["misses"] += 1
++                if tracker and hasattr(tracker, "add_cache_usage"):
++                    tracker.add_cache_usage("miss")
++                return None
+ 
+         response = copy.deepcopy(response)
+         if hasattr(response, "usage"):
+diff --git a/dspy/primitives/prediction.py b/dspy/primitives/prediction.py
+index 670b816b..f9a52e54 100644
+--- a/dspy/primitives/prediction.py
++++ b/dspy/primitives/prediction.py
+@@ -10,6 +10,7 @@ class Prediction(Example):
+ 
+         self._completions = None
+         self._lm_usage = None
++        self._cache_usage = None
+ 
+     def get_lm_usage(self):
+         return self._lm_usage
+@@ -17,6 +18,12 @@ class Prediction(Example):
+     def set_lm_usage(self, value):
+         self._lm_usage = value
+ 
++    def get_cache_usage(self):
++        return self._cache_usage
++
++    def set_cache_usage(self, value):
++        self._cache_usage = value
++
+     @classmethod
+     def from_completions(cls, list_or_dict, signature=None):
+         obj = cls()
+diff --git a/dspy/primitives/program.py b/dspy/primitives/program.py
+index 39457c36..7731978a 100644
+--- a/dspy/primitives/program.py
++++ b/dspy/primitives/program.py
+@@ -58,7 +58,10 @@ class Module(BaseModule, metaclass=ProgramMeta):
+             if settings.track_usage and thread_local_overrides.get().get("usage_tracker") is None:
+                 with track_usage() as usage_tracker:
+                     output = self.forward(*args, **kwargs)
+-                output.set_lm_usage(usage_tracker.get_total_tokens())
++                if hasattr(output, "set_lm_usage"):
++                    output.set_lm_usage(usage_tracker.get_total_tokens())
++                if hasattr(output, "set_cache_usage"):
++                    output.set_cache_usage(usage_tracker.get_cache_usage())
+                 return output
+ 
+             return self.forward(*args, **kwargs)
+@@ -73,7 +76,10 @@ class Module(BaseModule, metaclass=ProgramMeta):
+             if settings.track_usage and thread_local_overrides.get().get("usage_tracker") is None:
+                 with track_usage() as usage_tracker:
+                     output = await self.aforward(*args, **kwargs)
+-                    output.set_lm_usage(usage_tracker.get_total_tokens())
++                    if hasattr(output, "set_lm_usage"):
++                        output.set_lm_usage(usage_tracker.get_total_tokens())
++                    if hasattr(output, "set_cache_usage"):
++                        output.set_cache_usage(usage_tracker.get_cache_usage())
+                     return output
+ 
+             return await self.aforward(*args, **kwargs)
+diff --git a/dspy/utils/usage_tracker.py b/dspy/utils/usage_tracker.py
+index 5199f3ad..3b387a67 100644
+--- a/dspy/utils/usage_tracker.py
++++ b/dspy/utils/usage_tracker.py
+@@ -1,8 +1,8 @@
+ """Usage tracking utilities for DSPy."""
+ 
+-from collections import defaultdict
++from collections import Counter, defaultdict
+ from contextlib import contextmanager
+-from typing import Any
++from typing import Any, Dict, Optional
+ 
+ from dspy.dsp.utils.settings import settings
+ 
+@@ -19,6 +19,22 @@ class UsageTracker:
+         #     ],
+         # }
+         self.usage_data = defaultdict(list)
++        self.cache_usage = Counter(hits=0, mem_hits=0, disk_hits=0, misses=0)
++
++    def add_cache_usage(self, event_type: str):
++        """Add a cache usage event to the tracker."""
++        if event_type == "mem_hit":
++            self.cache_usage["hits"] += 1
++            self.cache_usage["mem_hits"] += 1
++        elif event_type == "disk_hit":
++            self.cache_usage["hits"] += 1
++            self.cache_usage["disk_hits"] += 1
++        elif event_type == "miss":
++            self.cache_usage["misses"] += 1
++
++    def get_cache_usage(self) -> Dict[str, int]:
++        """Return the accumulated cache usage."""
++        return dict(self.cache_usage)
+ 
+     def _flatten_usage_entry(self, usage_entry) -> dict[str, dict[str, Any]]:
+         result = dict(usage_entry)

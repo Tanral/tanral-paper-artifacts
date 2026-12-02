@@ -1,0 +1,154 @@
+diff --git a/reproduce_feature.py b/reproduce_feature.py
+new file mode 100644
+index 0000000..f58fb94
+--- /dev/null
++++ b/reproduce_feature.py
+@@ -0,0 +1,40 @@
++import click
++import time
++
++def test_track_changes():
++    @click.command(track_changes=True)
++    @click.option("--count", type=int, default=1)
++    def cmd(count):
++        ctx = click.get_current_context()
++        history = ctx.get_option_history("count")
++        print(f"History for 'count': {history}")
++        
++        # Test resolving flag
++        history_flag = ctx.get_option_history("--count")
++        assert history == history_flag
++        
++        if history:
++            for entry in history:
++                assert "value" in entry
++                assert "source" in entry
++                assert "timestamp" in entry
++
++    print("Running command with default...")
++    try:
++        cmd.main(args=[], standalone_mode=False)
++    except Exception as e:
++        print(f"Error: {e}")
++
++    print("\nRunning command with --count=5...")
++    try:
++        cmd.main(args=["--count", "5"], standalone_mode=False)
++    except Exception as e:
++        print(f"Error: {e}")
++
++if __name__ == "__main__":
++    try:
++        test_track_changes()
++    except AttributeError as e:
++        print(f"Feature not implemented yet: {e}")
++    except Exception as e:
++        print(f"An error occurred: {e}")
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..d65a53c 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -6,6 +6,7 @@ import errno
+ import inspect
+ import os
+ import sys
++import time
+ import typing as t
+ from collections import abc
+ from collections import Counter
+@@ -287,6 +288,7 @@ class Context:
+         token_normalize_func: t.Callable[[str], str] | None = None,
+         color: bool | None = None,
+         show_default: bool | None = None,
++        track_changes: bool | None = None,
+     ) -> None:
+         #: the parent context or `None` if none exists.
+         self.parent = parent
+@@ -307,6 +309,15 @@ class Context:
+         #: the collected prefixes of the command's options.
+         self._opt_prefixes: set[str] = set(parent._opt_prefixes) if parent else set()
+ 
++        if track_changes is None:
++            if parent is not None:
++                track_changes = parent._track_changes
++            else:
++                track_changes = command.track_changes
++
++        self._track_changes = track_changes
++        self._option_history: dict[str, list[dict[str, t.Any]]] = {}
++
+         if obj is None and parent is not None:
+             obj = parent.obj
+ 
+@@ -839,6 +850,43 @@ class Context:
+         """
+         return self._parameter_source.get(name)
+ 
++    def get_option_history(self, name: str) -> list[dict[str, t.Any]] | None:
++        """Get the history of changes for an option.
++
++        :param name: The name of the option or one of its flags.
++        """
++        if not self._track_changes:
++            return None
++
++        param_name = name
++
++        if name.startswith("-"):
++            for param in self.command.params:
++                if isinstance(param, Option) and name in param.opts:
++                    param_name = param.name
++                    break
++
++        return self._option_history.get(param_name, [])
++
++    def _record_option_history(
++        self, name: str, value: t.Any, source: ParameterSource
++    ) -> None:
++        """Record a change in an option's value.
++
++        :param name: The name of the parameter.
++        :param value: The new value.
++        :param source: The source of the value.
++        """
++        if not self._track_changes:
++            return
++
++        if name not in self._option_history:
++            self._option_history[name] = []
++
++        self._option_history[name].append(
++            {"value": value, "source": source, "timestamp": time.time()}
++        )
++
+ 
+ class Command:
+     """Commands are the basic building block of command line interfaces in
+@@ -916,6 +964,7 @@ class Command:
+         no_args_is_help: bool = False,
+         hidden: bool = False,
+         deprecated: bool | str = False,
++        track_changes: bool = False,
+     ) -> None:
+         #: the name the command thinks it has.  Upon registering a command
+         #: on a :class:`Group` the group will default the command name
+@@ -945,6 +994,7 @@ class Command:
+         self.no_args_is_help = no_args_is_help
+         self.hidden = hidden
+         self.deprecated = deprecated
++        self.track_changes = track_changes
+ 
+     def to_info_dict(self, ctx: Context) -> dict[str, t.Any]:
+         return {
+@@ -1521,9 +1571,10 @@ class Group(Command):
+         subcommand_metavar: str | None = None,
+         chain: bool = False,
+         result_callback: t.Callable[..., t.Any] | None = None,
++        track_changes: bool = False,
+         **kwargs: t.Any,
+     ) -> None:
+-        super().__init__(name, **kwargs)
++        super().__init__(name, track_changes=track_changes, **kwargs)
+ 
+         if commands is None:
+             commands = {}

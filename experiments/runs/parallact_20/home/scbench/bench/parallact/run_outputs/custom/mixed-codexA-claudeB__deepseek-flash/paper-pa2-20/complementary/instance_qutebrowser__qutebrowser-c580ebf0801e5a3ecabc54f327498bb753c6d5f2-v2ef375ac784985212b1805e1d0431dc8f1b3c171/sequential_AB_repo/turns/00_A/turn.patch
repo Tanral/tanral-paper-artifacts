@@ -1,0 +1,70 @@
+diff --git a/qutebrowser/components/hostblock.py b/qutebrowser/components/hostblock.py
+index 8a0174584..783633344 100644
+--- a/qutebrowser/components/hostblock.py
++++ b/qutebrowser/components/hostblock.py
+@@ -37,6 +37,7 @@ from qutebrowser.api import (
+     qtutils,
+ )
+ from qutebrowser.components.utils import blockutils
++from qutebrowser.config.configutils import _widened_hostnames
+ from qutebrowser.utils import version  # FIXME: Move needed parts into api namespace?
+ 
+ 
+@@ -124,10 +125,17 @@ class HostBlocker:
+         if not config.get("content.blocking.enabled", url=first_party_url):
+             return False
+ 
++        if blockutils.is_whitelisted_url(request_url):
++            return False
++
+         host = request_url.host()
+-        return (
+-            host in self._blocked_hosts or host in self._config_blocked_hosts
+-        ) and not blockutils.is_whitelisted_url(request_url)
++
++        for hostname in _widened_hostnames(host):
++            if (hostname in self._blocked_hosts or
++                    hostname in self._config_blocked_hosts):
++                return True
++
++        return False
+ 
+     def filter_request(self, info: interceptor.Request) -> None:
+         """Block the given request if necessary."""
+diff --git a/tests/unit/components/test_hostblock.py b/tests/unit/components/test_hostblock.py
+index 8dd8d6dda..bbbe48fa9 100644
+--- a/tests/unit/components/test_hostblock.py
++++ b/tests/unit/components/test_hostblock.py
+@@ -563,3 +563,32 @@ def test_adblock_benchmark(data_tmpdir, benchmark, host_blocker_factory):
+     assert blocker._blocked_hosts
+ 
+     benchmark(lambda: blocker._is_blocked(url))
++
++
++@pytest.mark.parametrize("url", [
++    "https://example.com",
++    "https://sub.example.com",
++    "https://a.b.example.com",
++])
++def test_subdomain_blocking(config_stub, host_blocker_factory, url):
++    config_stub.val.content.blocking.method = "hosts"
++    config_stub.val.content.blocking.enabled = True
++    config_stub.val.content.blocking.hosts.lists = None
++    config_stub.val.content.blocking.whitelist = None
++
++    host_blocker = host_blocker_factory()
++    host_blocker._blocked_hosts.add("example.com")
++
++    assert host_blocker._is_blocked(QUrl(url))
++
++
++def test_subdomain_whitelist(config_stub, host_blocker_factory):
++    config_stub.val.content.blocking.method = "hosts"
++    config_stub.val.content.blocking.enabled = True
++    config_stub.val.content.blocking.hosts.lists = None
++    config_stub.val.content.blocking.whitelist = ["https://sub.example.com/*"]
++
++    host_blocker = host_blocker_factory()
++    host_blocker._blocked_hosts.add("example.com")
++
++    assert not host_blocker._is_blocked(QUrl("https://sub.example.com"))

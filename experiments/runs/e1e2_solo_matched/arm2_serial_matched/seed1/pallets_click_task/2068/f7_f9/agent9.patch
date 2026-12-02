@@ -1,0 +1,216 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 0000000..3dc9b1b
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,12 @@
++# Repository Insights
++
++## Click Editor Enhancements
++
++### Shell Escape Prevention
++Added `escape_shell` parameter to `click.edit()` to prevent command injection by escaping filenames and editor arguments.
++
++### Editor Environment Isolation
++Added `isolate_env` parameter to `click.edit()` to filter out sensitive environment variables when launching the editor.
++- Essential variables preserved: `PATH`, `HOME`, `USER`, `LOGNAME`, `TERM`, `DISPLAY`, `LANG`, `LC_ALL`, `LC_CTYPE`, `SHELL`.
++- Sensitive patterns filtered: `TOKEN`, `KEY`, `SECRET`, `PASS`, `AUTH`, `CREDENTIAL`.
++- Custom `env` passed to `click.edit()` is never filtered.
+diff --git a/src/click/_termui_impl.py b/src/click/_termui_impl.py
+index 7b97bfb..eff0ef4 100644
+--- a/src/click/_termui_impl.py
++++ b/src/click/_termui_impl.py
+@@ -485,11 +485,15 @@ class Editor:
+         env: cabc.Mapping[str, str] | None = None,
+         require_save: bool = True,
+         extension: str = ".txt",
++        escape_shell: bool = False,
++        isolate_env: bool = False,
+     ) -> None:
+         self.editor = editor
+         self.env = env
+         self.require_save = require_save
+         self.extension = extension
++        self.escape_shell = escape_shell
++        self.isolate_env = isolate_env
+ 
+     def get_editor(self) -> str:
+         if self.editor is not None:
+@@ -511,12 +515,45 @@ class Editor:
+         editor = self.get_editor()
+         environ: dict[str, str] | None = None
+ 
+-        if self.env:
++        if self.isolate_env:
++            essential = {
++                "PATH",
++                "HOME",
++                "USER",
++                "LOGNAME",
++                "TERM",
++                "DISPLAY",
++                "LANG",
++                "LC_ALL",
++                "LC_CTYPE",
++                "SHELL",
++            }
++            sensitive_patterns = {"TOKEN", "KEY", "SECRET", "PASS", "AUTH", "CREDENTIAL"}
++            environ = {}
++
++            for k, v in os.environ.items():
++                if k in essential or not any(
++                    p in k.upper() for p in sensitive_patterns
++                ):
++                    environ[k] = v
++
++            if self.env:
++                environ.update(self.env)
++        elif self.env:
+             environ = os.environ.copy()
+             environ.update(self.env)
+ 
+         try:
+-            c = subprocess.Popen(f'{editor} "{filename}"', env=environ, shell=True)
++            if self.escape_shell:
++                import shlex
++
++                editor_args = shlex.split(editor)
++                quoted_editor = " ".join(shlex.quote(t) for t in editor_args)
++                cmd = f"{quoted_editor} {shlex.quote(filename)}"
++            else:
++                cmd = f'{editor} "{filename}"'
++
++            c = subprocess.Popen(cmd, env=environ, shell=True)
+             exit_code = c.wait()
+             if exit_code != 0:
+                 raise ClickException(
+diff --git a/src/click/termui.py b/src/click/termui.py
+index e14e670..3ebbdc1 100644
+--- a/src/click/termui.py
++++ b/src/click/termui.py
+@@ -650,6 +650,8 @@ def edit(
+     require_save: bool = True,
+     extension: str = ".txt",
+     filename: str | None = None,
++    escape_shell: bool = False,
++    isolate_env: bool = False,
+ ) -> t.AnyStr | None:
+     r"""Edits the given text in the defined editor.  If an editor is given
+     (should be the full path to the executable but the regular operating
+@@ -677,10 +679,28 @@ def edit(
+     :param filename: if provided it will edit this file instead of the
+                      provided text contents.  It will not use a temporary
+                      file as an indirection in that case.
++    :param escape_shell: if this is true then the editor and filename
++                         will be escaped for the shell.
++    :param isolate_env: if this is true then the editor will be launched
++                        with a filtered environment that excludes
++                        potentially sensitive variables.
++
++    .. versionadded:: 8.2
++        Added the ``isolate_env`` parameter.
++
++    .. versionadded:: 8.2
++        Added the ``escape_shell`` parameter.
+     """
+     from ._termui_impl import Editor
+ 
+-    ed = Editor(editor=editor, env=env, require_save=require_save, extension=extension)
++    ed = Editor(
++        editor=editor,
++        env=env,
++        require_save=require_save,
++        extension=extension,
++        escape_shell=escape_shell,
++        isolate_env=isolate_env,
++    )
+ 
+     if filename is None:
+         return ed.edit(text)
+diff --git a/tests/test_termui.py b/tests/test_termui.py
+index 8fdfe8d..b54e431 100644
+--- a/tests/test_termui.py
++++ b/tests/test_termui.py
+@@ -380,6 +380,82 @@ def test_fast_edit(runner):
+     assert result == "aTest\nbTest\n"
+ 
+ 
++def test_edit_escape_shell(runner, monkeypatch):
++    import subprocess
++    from unittest.mock import MagicMock
++    import shlex
++
++    mock_popen_instance = MagicMock()
++    mock_popen_instance.returncode = 0
++    mock_popen_instance.wait.return_value = 0
++    mock_popen = MagicMock(return_value=mock_popen_instance)
++    monkeypatch.setattr(subprocess, "Popen", mock_popen)
++
++    filename = 'file"; touch injected; echo "'
++    click.edit(filename=filename, editor="vim", escape_shell=True)
++
++    # Check that Popen was called with escaped arguments
++    args, _ = mock_popen.call_args
++    cmd = args[0]
++    expected_cmd = f"{shlex.quote('vim')} {shlex.quote(filename)}"
++    assert cmd == expected_cmd
++
++def test_edit_escape_shell_with_args(runner, monkeypatch):
++    import subprocess
++    from unittest.mock import MagicMock
++    import shlex
++
++    mock_popen_instance = MagicMock()
++    mock_popen_instance.returncode = 0
++    mock_popen_instance.wait.return_value = 0
++    mock_popen = MagicMock(return_value=mock_popen_instance)
++    monkeypatch.setattr(subprocess, "Popen", mock_popen)
++
++    filename = 'file"; touch injected; echo "'
++    # Editor with arguments and a semicolon
++    editor = "vim -u NONE; malicious"
++    click.edit(filename=filename, editor=editor, escape_shell=True)
++
++    # Check that Popen was called with escaped arguments
++    args, _ = mock_popen.call_args
++    cmd = args[0]
++    
++    # Expected: editor is split, each quoted, then filename quoted
++    expected_editor = " ".join(shlex.quote(t) for t in shlex.split(editor))
++    expected_cmd = f"{expected_editor} {shlex.quote(filename)}"
++    assert cmd == expected_cmd
++
++
++def test_edit_isolate_env(runner, monkeypatch):
++    import subprocess
++    from unittest.mock import MagicMock
++
++    mock_popen_instance = MagicMock()
++    mock_popen_instance.returncode = 0
++    mock_popen_instance.wait.return_value = 0
++    mock_popen = MagicMock(return_value=mock_popen_instance)
++    monkeypatch.setattr(subprocess, "Popen", mock_popen)
++
++    monkeypatch.setenv("MY_API_KEY", "secret_token")
++    monkeypatch.setenv("PATH", "/usr/bin")
++
++    # Test isolate_env=True
++    click.edit("test text", isolate_env=True)
++    _, kwargs = mock_popen.call_args
++    env = kwargs.get("env")
++    assert env is not None
++    assert "MY_API_KEY" not in env
++    assert env["PATH"] == "/usr/bin"
++
++    # Test isolate_env=True with custom env
++    click.edit("test text", isolate_env=True, env={"MY_API_KEY": "provided_token"})
++    _, kwargs = mock_popen.call_args
++    env = kwargs.get("env")
++    assert env["MY_API_KEY"] == "provided_token"
++    assert "PATH" in env
++
++
++
+ @pytest.mark.parametrize(
+     ("prompt_required", "required", "args", "expect"),
+     [

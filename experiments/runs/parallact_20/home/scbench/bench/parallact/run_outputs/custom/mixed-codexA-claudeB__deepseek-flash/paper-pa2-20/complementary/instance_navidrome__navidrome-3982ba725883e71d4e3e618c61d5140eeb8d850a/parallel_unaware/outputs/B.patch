@@ -1,0 +1,113 @@
+diff --git a/db/db.go b/db/db.go
+index 7819bb604..6b96eef02 100644
+--- a/db/db.go
++++ b/db/db.go
+@@ -6,6 +6,7 @@ import (
+ 	"embed"
+ 	"fmt"
+ 	"runtime"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/mattn/go-sqlite3"
+@@ -22,6 +23,29 @@ var (
+ 	Path   string
+ )
+ 
++// DriverName returns the name of the application's SQLite driver, including
++// the custom functions registered by RegisterDriver.
++func DriverName() string {
++	return Driver + "_custom"
++}
++
++// registerDriverOnce guards sql.Register, which panics if the same driver is
++// registered more than once. The custom driver is process-global, so it only
++// needs to be registered a single time.
++var registerDriverOnce sync.Once
++
++// RegisterDriver registers the custom SQLite driver used by the application.
++// It is safe to call it multiple times.
++func RegisterDriver() {
++	registerDriverOnce.Do(func() {
++		sql.Register(DriverName(), &sqlite3.SQLiteDriver{
++			ConnectHook: func(conn *sqlite3.SQLiteConn) error {
++				return conn.RegisterFunc("SEEDEDRAND", hasher.HashFunc(), false)
++			},
++		})
++	})
++}
++
+ //go:embed migrations/*.sql
+ var embedMigrations embed.FS
+ 
+@@ -79,11 +103,7 @@ func (d *db) Restore(ctx context.Context, path string) error {
+ 
+ func Db() DB {
+ 	return singleton.GetInstance(func() *db {
+-		sql.Register(Driver+"_custom", &sqlite3.SQLiteDriver{
+-			ConnectHook: func(conn *sqlite3.SQLiteConn) error {
+-				return conn.RegisterFunc("SEEDEDRAND", hasher.HashFunc(), false)
+-			},
+-		})
++		RegisterDriver()
+ 
+ 		Path = conf.Server.DbPath
+ 		if Path == ":memory:" {
+@@ -93,14 +113,14 @@ func Db() DB {
+ 		log.Debug("Opening DataBase", "dbPath", Path, "driver", Driver)
+ 
+ 		// Create a read database connection
+-		rdb, err := sql.Open(Driver+"_custom", Path)
++		rdb, err := sql.Open(DriverName(), Path)
+ 		if err != nil {
+ 			log.Fatal("Error opening read database", err)
+ 		}
+ 		rdb.SetMaxOpenConns(max(4, runtime.NumCPU()))
+ 
+ 		// Create a write database connection
+-		wdb, err := sql.Open(Driver+"_custom", Path)
++		wdb, err := sql.Open(DriverName(), Path)
+ 		if err != nil {
+ 			log.Fatal("Error opening write database", err)
+ 		}
+diff --git a/persistence/persistence.go b/persistence/persistence.go
+index 882f33da3..f2fdef031 100644
+--- a/persistence/persistence.go
++++ b/persistence/persistence.go
+@@ -2,6 +2,8 @@ package persistence
+ 
+ import (
+ 	"context"
++	"database/sql"
++	"fmt"
+ 	"reflect"
+ 
+ 	"github.com/navidrome/navidrome/db"
+@@ -18,6 +20,27 @@ func New(d db.DB) model.DataStore {
+ 	return &SQLStore{db: NewDBXBuilder(d)}
+ }
+ 
++// OpenConnection opens a SQLite database at path and eagerly validates it.
++// It is intended for callers, such as offline maintenance and reporting
++// tools, that need a short-lived connection independent of the server's
++// singleton. On success, the returned connection is owned by the caller and
++// must be closed when no longer needed.
++func OpenConnection(path string) (*sql.DB, error) {
++	db.RegisterDriver()
++
++	conn, err := sql.Open(db.DriverName(), path)
++	if err != nil {
++		return nil, fmt.Errorf("error opening database %q: %w", path, err)
++	}
++
++	if err := conn.Ping(); err != nil {
++		_ = conn.Close()
++		return nil, fmt.Errorf("error validating database %q: %w", path, err)
++	}
++
++	return conn, nil
++}
++
+ func (s *SQLStore) Album(ctx context.Context) model.AlbumRepository {
+ 	return NewAlbumRepository(ctx, s.getDBXBuilder())
+ }

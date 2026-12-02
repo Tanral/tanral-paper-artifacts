@@ -1,0 +1,166 @@
+diff --git a/lib/auth/touchid/diag_report.go b/lib/auth/touchid/diag_report.go
+new file mode 100644
+index 00000000000..b524fdb53f5
+--- /dev/null
++++ b/lib/auth/touchid/diag_report.go
+@@ -0,0 +1,160 @@
++// Copyright 2022 Gravitational, Inc
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//      http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package touchid
++
++import (
++	"encoding/json"
++	"fmt"
++	"strings"
++
++	"github.com/gravitational/trace"
++)
++
++// DiagResult is the result from a Touch ID self diagnostics check.
++//
++// DiagResult is the on-the-wire form of a Touch ID diagnostic snapshot. It is
++// safe to marshal to JSON and captured snapshots may be passed to
++// FormatDiagnosticReport later, for example while troubleshooting a support
++// bundle offline.
++type DiagResult struct {
++	HasCompileSupport       bool
++	HasSignature            bool
++	HasEntitlements         bool
++	PassedLAPolicyTest      bool
++	PassedSecureEnclaveTest bool
++	// IsAvailable is true if Touch ID is considered functional.
++	// It means enough of the preceding tests to enable the feature.
++	IsAvailable bool
++}
++
++// diagCheck describes one diagnostic check in the report.
++type diagCheck struct {
++	// label is the human-readable label used in the report.
++	label string
++	// expectedNames are all JSON names accepted for the check, in order of
++	// preference. The first name is used in error messages.
++	expectedNames []string
++}
++
++// diagChecks is the fixed, ordered list of checks printed by
++// FormatDiagnosticReport.
++var diagChecks = []diagCheck{
++	{
++		label:         "Compile support",
++		expectedNames: []string{"HasCompileSupport", "has_compile_support", "compile_support", "compileSupport"},
++	},
++	{
++		label:         "Code signing",
++		expectedNames: []string{"HasSignature", "has_signature", "code_signing", "is_signed", "signed"},
++	},
++	{
++		label:         "Keychain entitlements",
++		expectedNames: []string{"HasEntitlements", "has_entitlements", "keychain_entitlements", "entitlements"},
++	},
++	{
++		label:         "Local Authentication policy",
++		expectedNames: []string{"PassedLAPolicyTest", "passed_la_policy_test", "local_authentication_policy", "la_policy"},
++	},
++	{
++		label:         "Secure Enclave status",
++		expectedNames: []string{"PassedSecureEnclaveTest", "passed_secure_enclave_test", "secure_enclave_status", "secure_enclave"},
++	},
++	{
++		label:         "Overall availability",
++		expectedNames: []string{"IsAvailable", "is_available", "available", "overall_availability", "TouchIDEnabled", "touchid_enabled"},
++	},
++}
++
++// FormatDiagnosticReport formats a captured Touch ID diagnostic JSON object as
++// a stable, human-readable report.
++//
++// The report always lists the same checks in the same order: compile support,
++// code signing, keychain entitlements, Local Authentication policy, Secure
++// Enclave and overall availability. Explicit false values are printed as
++// "false", so a report is never ambiguous about whether a check was run.
++//
++// An error is returned if data is not a valid JSON object, if a check has a
++// non-boolean value, or if a required check is missing. Missing check errors
++// name both the check and the JSON fields that may be used to provide it.
++func FormatDiagnosticReport(data []byte) (string, error) {
++	var raw map[string]json.RawMessage
++	if err := json.Unmarshal(data, &raw); err != nil {
++		return "", trace.Wrap(err, "failed to parse Touch ID diagnostic JSON")
++	}
++	if raw == nil {
++		return "", trace.BadParameter("failed to parse Touch ID diagnostic JSON: expected a JSON object")
++	}
++
++	// Index the snapshot by a normalized name, so both the Go field names used
++	// by DiagResult and common snake_case/space-separated spellings work.
++	values := make(map[string]json.RawMessage, len(raw))
++	for name, value := range raw {
++		values[normalizeDiagName(name)] = value
++	}
++
++	var report strings.Builder
++	for _, check := range diagChecks {
++		var valueJSON json.RawMessage
++		found := false
++		for _, name := range check.expectedNames {
++			if v, ok := values[normalizeDiagName(name)]; ok {
++				valueJSON = v
++				found = true
++				break
++			}
++		}
++		if !found {
++			quotedNames := make([]string, 0, len(check.expectedNames))
++			for _, name := range check.expectedNames {
++				quotedNames = append(quotedNames, fmt.Sprintf("%q", name))
++			}
++			return "", trace.BadParameter(
++				"missing required Touch ID diagnostic check %q (expected JSON field %s); "+
++					"make sure the snapshot was produced by Touch ID diagnostics",
++				check.label, strings.Join(quotedNames, " or "))
++		}
++
++		if string(valueJSON) == "null" {
++			return "", trace.BadParameter(
++				"Touch ID diagnostic check %q must be a boolean, got null", check.label)
++		}
++
++		var value bool
++		if err := json.Unmarshal(valueJSON, &value); err != nil {
++			return "", trace.BadParameter(
++				"Touch ID diagnostic check %q must be a boolean: %v",
++				check.label, err)
++		}
++		fmt.Fprintf(&report, "%s: %t\n", check.label, value)
++	}
++	return report.String(), nil
++}
++
++// normalizeDiagName normalizes a diagnostic JSON field name for lookup.
++// For example, "HasCompileSupport", "has_compile_support" and
++// "has compile support" all normalize to "hascompilesupport".
++func normalizeDiagName(name string) string {
++	var b strings.Builder
++	b.Grow(len(name))
++	for _, r := range name {
++		switch {
++		case r >= 'A' && r <= 'Z':
++			b.WriteRune(r + ('a' - 'A'))
++		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
++			b.WriteRune(r)
++		}
++	}
++	return b.String()
++}

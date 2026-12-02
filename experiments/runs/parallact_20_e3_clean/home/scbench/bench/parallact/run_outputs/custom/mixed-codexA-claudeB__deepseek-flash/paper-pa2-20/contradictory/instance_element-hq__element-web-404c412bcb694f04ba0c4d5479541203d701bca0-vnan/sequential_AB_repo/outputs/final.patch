@@ -1,0 +1,69 @@
+diff --git a/src/MatrixClientPeg.ts b/src/MatrixClientPeg.ts
+index e6eb94924d..47db16d479 100644
+--- a/src/MatrixClientPeg.ts
++++ b/src/MatrixClientPeg.ts
+@@ -139,6 +139,10 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+     // used if we tear it down & recreate it with a different store
+     private currentClientCreds: IMatrixClientCreds;
+ 
++    // the options returned by the last call to `assign`, used to restart the
++    // client if its store becomes unusable
++    private startClientOpts: IStartClientOpts;
++
+     public get(): MatrixClient {
+         return this.matrixClient;
+     }
+@@ -189,7 +193,42 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+         this.createClient(creds);
+     }
+ 
++    private onStoreClosed = async (): Promise<void> => {
++        const client = this.matrixClient;
++        if (!client?.store) {
++            logger.warn("MatrixClientPeg: store closed event received without a client or store");
++            return;
++        }
++
++        // Guest sessions have no persistent session to preserve, so leave them alone.
++        if (client.isGuest?.()) {
++            return;
++        }
++
++        logger.error("MatrixClientPeg: store closed unexpectedly");
++
++        // Make sure a single closure can only trigger a single recovery.
++        (client.store as any).removeListener?.("closed", this.onStoreClosed);
++
++        // Stop the client before swapping out its store.
++        client.stopClient?.();
++
++        // The persistent store is gone, so fall back to an in-memory store. This
++        // trades persistence for availability: the session keeps working until
++        // the user chooses to reload.
++        const memoryStore = new MemoryStore({ localStorage });
++        await memoryStore.startup();
++        client.store = memoryStore;
++
++        // Restart the client using the options produced by `assign`.
++        await client.startClient(this.startClientOpts);
++    };
++
+     public async assign(): Promise<any> {
++        const store = this.matrixClient?.store as any;
++        store?.removeListener?.("closed", this.onStoreClosed);
++        store?.on?.("closed", this.onStoreClosed);
++
+         for (const dbType of ["indexeddb", "memory"]) {
+             try {
+                 const promise = this.matrixClient.store.startup();
+@@ -242,6 +281,10 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+         MatrixClientBackedSettingsHandler.matrixClient = this.matrixClient;
+         MatrixClientBackedController.matrixClient = this.matrixClient;
+ 
++        // Keep hold of the options so that we can restart the client if its store
++        // gets closed out from under us.
++        this.startClientOpts = opts;
++
+         return opts;
+     }
+ 

@@ -1,0 +1,75 @@
+diff --git a/openlibrary/core/imports.py b/openlibrary/core/imports.py
+index 25383ef2b..29983333a 100644
+--- a/openlibrary/core/imports.py
++++ b/openlibrary/core/imports.py
+@@ -142,6 +142,22 @@ class ImportItem(web.storage):
+     def mark_modified(self, ol_key):
+         self.set_status(status='modified', ol_key=ol_key)
+ 
++    @staticmethod
++    def promote_staged(batch_id: int | None = None):
++        """Promotes staged import items to pending.
++
++        :param batch_id: if provided, only promote items belonging to this batch.
++        :return: the database update result.
++        """
++        where = "status='staged'"
++        data: dict[str, Any] = {}
++
++        if batch_id is not None:
++            where += " AND batch_id=$batch_id"
++            data['batch_id'] = batch_id
++
++        return db.update("import_item", where=where, vars=data, status="pending")
++
+     @classmethod
+     def delete_items(
+         cls, ia_ids: list[str], batch_id: int | None = None, _test: bool = False
+diff --git a/scripts/providers/__init__.py b/scripts/providers/__init__.py
+new file mode 100644
+index 000000000..c7b789555
+--- /dev/null
++++ b/scripts/providers/__init__.py
+@@ -0,0 +1 @@
++"""Providers used by Open Library import scripts."""
+diff --git a/scripts/providers/isbndb.py b/scripts/providers/isbndb.py
+new file mode 100644
+index 000000000..f98c855b0
+--- /dev/null
++++ b/scripts/providers/isbndb.py
+@@ -0,0 +1,35 @@
++"""Helpers for importing ISBNdb data dumps into Open Library."""
++
++import json
++
++
++NONBOOK = [
++    'audio',
++    'audiobook',
++    'blu-ray',
++    'cassette',
++    'cd',
++    'cd-rom',
++    'dvd',
++    'dvd-rom',
++    'mp3',
++    'vhs',
++    'vinyl',
++]
++
++
++def get_line(line: bytes) -> dict | None:
++    """Parse a single ISBNdb data-dump line, or return None if it is invalid."""
++    try:
++        return json.loads(line)
++    except (json.JSONDecodeError, UnicodeDecodeError):
++        return None
++
++
++def is_nonbook(binding: str, nonbook: list[str] | None = None) -> bool:
++    """Return whether a binding contains a known non-book format term."""
++    if nonbook is None:
++        nonbook = NONBOOK
++
++    nonbook_terms = {term.lower() for term in nonbook}
++    return any(word.lower() in nonbook_terms for word in binding.split(' '))

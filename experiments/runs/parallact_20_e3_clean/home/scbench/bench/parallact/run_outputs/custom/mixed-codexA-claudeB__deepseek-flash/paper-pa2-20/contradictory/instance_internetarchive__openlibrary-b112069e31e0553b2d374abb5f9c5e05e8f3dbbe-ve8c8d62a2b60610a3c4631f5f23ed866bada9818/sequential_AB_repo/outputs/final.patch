@@ -1,0 +1,100 @@
+diff --git a/openlibrary/catalog/add_book/__init__.py b/openlibrary/catalog/add_book/__init__.py
+index f3476c48d..4c6cdcebe 100644
+--- a/openlibrary/catalog/add_book/__init__.py
++++ b/openlibrary/catalog/add_book/__init__.py
+@@ -987,6 +987,25 @@ def should_overwrite_promise_item(
+     return bool(safeget(lambda: edition['source_records'][0], '').startswith("promise"))
+ 
+ 
++def _is_placeholder_value(field: str, value: Any) -> bool:
++    """
++    Return True when `value` should be treated as missing metadata.
++
++    Legacy promise items may contain truthy '????' sentinels that were used to
++    satisfy import validation. Treat those, along with ordinary empty values,
++    as missing so they can be supplemented.
++    """
++    if not value:
++        return True
++    if field == 'authors':
++        return value == [{'name': '????'}]
++    if field == 'publish_date':
++        return value == '????'
++    if field == 'publishers':
++        return value == ['????']
++    return False
++
++
+ def supplement_rec_with_import_item_metadata(
+     rec: dict[str, Any], identifier: str
+ ) -> None:
+@@ -1009,7 +1028,9 @@ def supplement_rec_with_import_item_metadata(
+     if import_item := ImportItem.find_staged_or_pending([identifier]).first():
+         import_item_metadata = json.loads(import_item.get("data", '{}'))
+         for field in import_fields:
+-            if not rec.get(field) and (staged_field := import_item_metadata.get(field)):
++            if _is_placeholder_value(field, rec.get(field)) and (
++                staged_field := import_item_metadata.get(field)
++            ):
+                 rec[field] = staged_field
+ 
+ 
+diff --git a/openlibrary/plugins/importapi/import_validator.py b/openlibrary/plugins/importapi/import_validator.py
+index 41b23d4b3..53e66507f 100644
+--- a/openlibrary/plugins/importapi/import_validator.py
++++ b/openlibrary/plugins/importapi/import_validator.py
+@@ -1,7 +1,7 @@
+ from typing import Annotated, Any, TypeVar
+ 
+ from annotated_types import MinLen
+-from pydantic import BaseModel, ValidationError
++from pydantic import BaseModel, ValidationError, model_validator
+ 
+ T = TypeVar("T")
+ 
+@@ -16,9 +16,25 @@ class Author(BaseModel):
+ class Book(BaseModel):
+     title: NonEmptyStr
+     source_records: NonEmptyList[NonEmptyStr]
+-    authors: NonEmptyList[Author]
+-    publishers: NonEmptyList[NonEmptyStr]
+-    publish_date: NonEmptyStr
++    authors: NonEmptyList[Author] | None = None
++    publishers: NonEmptyList[NonEmptyStr] | None = None
++    publish_date: NonEmptyStr | None = None
++    isbn_10: NonEmptyList[NonEmptyStr] | None = None
++    isbn_13: NonEmptyList[NonEmptyStr] | None = None
++    lccn: NonEmptyList[NonEmptyStr] | None = None
++
++    @model_validator(mode='after')
++    def validate_complete_or_strong_identifier(self):
++        has_complete_data = bool(self.authors and self.publishers and self.publish_date)
++        has_strong_identifier = bool(self.isbn_10 or self.isbn_13 or self.lccn)
++
++        if not (has_complete_data or has_strong_identifier):
++            raise ValueError(
++                "A record must have a title, source records, and either "
++                "authors, publishers, and a publish date, or at least one "
++                "strong identifier (ISBN-10, ISBN-13, or LCCN)."
++            )
++        return self
+ 
+ 
+ class import_validator:
+diff --git a/scripts/promise_batch_imports.py b/scripts/promise_batch_imports.py
+index 345e7096b..eb19af93e 100644
+--- a/scripts/promise_batch_imports.py
++++ b/scripts/promise_batch_imports.py
+@@ -75,6 +75,12 @@ def map_book_to_olbook(book, promise_id):
+             else '????'
+         ),
+     }
++    # Strong identifiers make the placeholder publisher (used only to satisfy
++    # validation) unnecessary, so don't let it leak downstream.
++    if olbook.get('publishers') == ['????'] and (
++        olbook.get('isbn_10') or olbook.get('isbn_13') or olbook.get('lccn')
++    ):
++        olbook.pop('publishers')
+     if not olbook['identifiers']:
+         del olbook['identifiers']
+     return olbook

@@ -1,0 +1,134 @@
+diff --git a/Tests/test_image.py b/Tests/test_image.py
+index c2e850c36..c936b3f21 100644
+--- a/Tests/test_image.py
++++ b/Tests/test_image.py
+@@ -1180,3 +1180,86 @@ class TestRegistry:
+     def test_encode_registry_fail(self) -> None:
+         with pytest.raises(OSError):
+             Image._getencoder("RGB", "DoesNotExist", ("args",), extra=("extra",))
++
++
++class TestImageBackup:
++    def test_backup_functionality(self, tmp_path: Path) -> None:
++        # Create an initial image
++        img_path = tmp_path / "test.png"
++        img = Image.new("RGB", (10, 10), "red")
++        img.save(img_path)
++
++        assert img_path.exists()
++
++        # Save again with backup
++        img_blue = Image.new("RGB", (10, 10), "blue")
++        img_blue.save(img_path, backup=True)
++
++        backup_path = tmp_path / "test.png.bak"
++        assert backup_path.exists()
++        assert img_path.exists()
++
++        # Verify backup is original
++        with Image.open(backup_path) as bkp:
++            assert bkp.getpixel((0, 0)) == (255, 0, 0)  # Red
++
++        # Verify new file is blue
++        with Image.open(img_path) as current:
++            assert current.getpixel((0, 0)) == (0, 0, 255)  # Blue
++
++    def test_custom_backup_suffix(self, tmp_path: Path) -> None:
++        img_path = tmp_path / "test.png"
++        img = Image.new("RGB", (10, 10), "red")
++        img.save(img_path)
++
++        img_blue = Image.new("RGB", (10, 10), "blue")
++        img_blue.save(img_path, backup=True, backup_suffix=".custom")
++
++        backup_path = tmp_path / "test.png.custom"
++        assert backup_path.exists()
++
++    def test_backup_bytes(self, tmp_path: Path) -> None:
++        img_path = tmp_path / "test.png"
++        img_path_bytes = os.fspath(img_path).encode()
++        img = Image.new("RGB", (10, 10), "red")
++        img.save(img_path_bytes)
++
++        img_blue = Image.new("RGB", (10, 10), "blue")
++        img_blue.save(img_path_bytes, backup=True, backup_suffix=b".bak")
++
++        backup_path = tmp_path / "test.png.bak"
++        assert backup_path.exists()
++
++    def test_backup_str_filename_bytes_suffix(self, tmp_path: Path) -> None:
++        img_path = tmp_path / "test.png"
++        img = Image.new("RGB", (10, 10), "red")
++        img.save(img_path)
++
++        img_blue = Image.new("RGB", (10, 10), "blue")
++        img_blue.save(img_path, backup=True, backup_suffix=b".bak")
++
++        backup_path = tmp_path / "test.png.bak"
++        assert backup_path.exists()
++
++    def test_backup_bytes_filename_str_suffix(self, tmp_path: Path) -> None:
++        img_path = tmp_path / "test.png"
++        img_path_bytes = os.fspath(img_path).encode()
++        img = Image.new("RGB", (10, 10), "red")
++        img.save(img_path_bytes)
++
++        img_blue = Image.new("RGB", (10, 10), "blue")
++        img_blue.save(img_path_bytes, backup=True, backup_suffix=".bak")
++
++        backup_path = tmp_path / "test.png.bak"
++        assert backup_path.exists()
++
++
++    def test_backup_no_existing_file(self, tmp_path: Path) -> None:
++        img_path = tmp_path / "new_test.png"
++        img = Image.new("RGB", (10, 10), "red")
++        img.save(img_path, backup=True)
++
++        assert img_path.exists()
++        backup_path = tmp_path / "new_test.png.bak"
++        assert not backup_path.exists()
++
+diff --git a/src/PIL/Image.py b/src/PIL/Image.py
+index 233df592c..102f98a9a 100644
+--- a/src/PIL/Image.py
++++ b/src/PIL/Image.py
+@@ -33,6 +33,7 @@ import io
+ import logging
+ import math
+ import os
++import shutil
+ import re
+ import struct
+ import sys
+@@ -2490,6 +2491,8 @@ class Image:
+            format to use is determined from the filename extension.
+            If a file object was used instead of a filename, this
+            parameter should always be used.
++        :param backup: If True, creates a backup of the existing file before overwriting.
++        :param backup_suffix: Optional suffix for the backup file. Defaults to ".bak".
+         :param params: Extra parameters to the image writer. These can also be
+            set on the image itself through ``encoderinfo``. This is useful when
+            saving multiple images::
+@@ -2558,9 +2561,21 @@ class Image:
+         else:
+             save_handler = SAVE[format.upper()]
+ 
++        backup = params.pop("backup", False)
++        backup_suffix = params.pop("backup_suffix", ".bak")
++
+         created = False
+         if open_fp:
+             created = not os.path.exists(filename)
++            if not created and backup:
++                suffix = (
++                    backup_suffix.encode()
++                    if isinstance(filename, bytes) and isinstance(backup_suffix, str)
++                    else backup_suffix
++                )
++                if isinstance(filename, str) and isinstance(suffix, bytes):
++                    suffix = suffix.decode()
++                shutil.copy2(filename, filename + suffix)
+             if params.get("append", False):
+                 # Open also for reading ("+"), because TIFF save_all
+                 # writer needs to go back and edit the written data.

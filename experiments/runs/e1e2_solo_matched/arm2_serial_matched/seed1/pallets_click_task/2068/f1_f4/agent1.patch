@@ -1,0 +1,152 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 0000000..f308388
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,12 @@
++# Repository Insights - Click
++
++## Terminal UI Implementation
++- Click's terminal UI functions are split between `src/click/termui.py` (public API) and `src/click/_termui_impl.py` (internal implementation).
++- The `Editor` class in `_termui_impl.py` handles the logic for opening editors, including temporary file creation and management.
++- Many terminal functions use `subprocess.Popen` with `shell=True` to allow users to specify editor commands with arguments.
++
++## Multi-file Editing
++- Starting from version 8.2.0, `click.edit()` supports editing multiple files simultaneously.
++- This is achieved by passing an iterable of filenames to the `filename` parameter.
++- Internally, `Editor.edit_files()` handles multiple filenames by joining them into a single command string.
++- Backward compatibility is maintained for `Editor.edit_file()` which now acts as a wrapper around `edit_files()`.
+diff --git a/src/click/_termui_impl.py b/src/click/_termui_impl.py
+index 7b97bfb..a808b4a 100644
+--- a/src/click/_termui_impl.py
++++ b/src/click/_termui_impl.py
+@@ -505,7 +505,7 @@ class Editor:
+                 return editor
+         return "vi"
+ 
+-    def edit_file(self, filename: str) -> None:
++    def edit_files(self, filenames: str | cabc.Iterable[str]) -> None:
+         import subprocess
+ 
+         editor = self.get_editor()
+@@ -515,9 +515,15 @@ class Editor:
+             environ = os.environ.copy()
+             environ.update(self.env)
+ 
++        if isinstance(filenames, str):
++            filenames = [filenames]
++
++        filenames_str = " ".join(f'"{f}"' for f in filenames)
++
+         try:
+-            c = subprocess.Popen(f'{editor} "{filename}"', env=environ, shell=True)
++            c = subprocess.Popen(f"{editor} {filenames_str}", env=environ, shell=True)
+             exit_code = c.wait()
++
+             if exit_code != 0:
+                 raise ClickException(
+                     _("{editor}: Editing failed").format(editor=editor)
+@@ -527,6 +533,9 @@ class Editor:
+                 _("{editor}: Editing failed: {e}").format(editor=editor, e=e)
+             ) from e
+ 
++    def edit_file(self, filename: str) -> None:
++        return self.edit_files(filename)
++
+     def edit(self, text: t.AnyStr | None) -> t.AnyStr | None:
+         import tempfile
+ 
+@@ -559,7 +568,7 @@ class Editor:
+             # recorded, so get the new recorded value.
+             timestamp = os.path.getmtime(name)
+ 
+-            self.edit_file(name)
++            self.edit_files(name)
+ 
+             if self.require_save and os.path.getmtime(name) == timestamp:
+                 return None
+diff --git a/src/click/termui.py b/src/click/termui.py
+index e14e670..282cb03 100644
+--- a/src/click/termui.py
++++ b/src/click/termui.py
+@@ -643,13 +643,37 @@ def secho(
+     return echo(message, file=file, nl=nl, err=err, color=color)
+ 
+ 
++@t.overload
++def edit(
++    text: t.AnyStr,
++    editor: str | None = ...,
++    env: cabc.Mapping[str, str] | None = ...,
++    require_save: bool = ...,
++    extension: str = ...,
++    filename: None = ...,
++) -> t.AnyStr | None:
++    ...
++
++
++@t.overload
++def edit(
++    text: None = ...,
++    editor: str | None = ...,
++    env: cabc.Mapping[str, str] | None = ...,
++    require_save: bool = ...,
++    extension: str = ...,
++    filename: str | cabc.Iterable[str] | None = ...,
++) -> None:
++    ...
++
++
+ def edit(
+     text: t.AnyStr | None = None,
+     editor: str | None = None,
+     env: cabc.Mapping[str, str] | None = None,
+     require_save: bool = True,
+     extension: str = ".txt",
+-    filename: str | None = None,
++    filename: str | cabc.Iterable[str] | None = None,
+ ) -> t.AnyStr | None:
+     r"""Edits the given text in the defined editor.  If an editor is given
+     (should be the full path to the executable but the regular operating
+@@ -665,6 +689,9 @@ def edit(
+     automatically converted from POSIX to Windows and vice versa.  As such,
+     the message here will have ``\n`` as newline markers.
+ 
++    .. versionchanged:: 8.2.0
++        The ``filename`` parameter accepts an iterable of filenames.
++
+     :param text: the text to edit.
+     :param editor: optionally the editor to use.  Defaults to automatic
+                    detection.
+@@ -685,7 +712,7 @@ def edit(
+     if filename is None:
+         return ed.edit(text)
+ 
+-    ed.edit_file(filename)
++    ed.edit_files(filename)
+     return None
+ 
+ 
+diff --git a/tests/test_termui.py b/tests/test_termui.py
+index 8fdfe8d..490475c 100644
+--- a/tests/test_termui.py
++++ b/tests/test_termui.py
+@@ -380,6 +380,18 @@ def test_fast_edit(runner):
+     assert result == "aTest\nbTest\n"
+ 
+ 
++@pytest.mark.skipif(platform.system() == "Windows", reason="No shell script support like this on Windows.")
++def test_edit_multiple_files(tmp_path):
++    f1 = tmp_path / "f1.txt"
++    f2 = tmp_path / "f2.txt"
++    f1.write_text("f1")
++    f2.write_text("f2")
++    editor = "python3 -c 'import sys; [open(f, \"a\").write(\"+\") for f in sys.argv[1:]]'"
++    click.edit(filename=[str(f1), str(f2)], editor=editor)
++    assert f1.read_text() == "f1+"
++    assert f2.read_text() == "f2+"
++
++
+ @pytest.mark.parametrize(
+     ("prompt_required", "required", "args", "expect"),
+     [

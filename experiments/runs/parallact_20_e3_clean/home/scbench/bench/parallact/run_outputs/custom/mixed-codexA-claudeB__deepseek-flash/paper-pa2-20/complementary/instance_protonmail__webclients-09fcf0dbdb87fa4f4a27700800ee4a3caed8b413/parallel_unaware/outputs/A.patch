@@ -1,0 +1,107 @@
+diff --git a/applications/mail/src/app/components/list/Item.tsx b/applications/mail/src/app/components/list/Item.tsx
+index 2a31cc66b..1b7386f18 100644
+--- a/applications/mail/src/app/components/list/Item.tsx
++++ b/applications/mail/src/app/components/list/Item.tsx
+@@ -8,11 +8,11 @@ import {
+     getSender,
+     isDMARCValidationFailure,
+     isDraft,
++    isProton,
+     isSent,
+ } from '@proton/shared/lib/mail/messages';
+ import clsx from '@proton/utils/clsx';
+ 
+-import { WHITE_LISTED_ADDRESSES } from '../../constants';
+ import { useEncryptedSearchContext } from '../../containers/EncryptedSearchProvider';
+ import { getRecipients as getConversationRecipients, getSenders } from '../../helpers/conversation';
+ import { isMessage, isUnread } from '../../helpers/elements';
+@@ -103,8 +103,7 @@ const Item = ({
+         )
+         .flat();
+ 
+-    const allSendersVerified = senders?.every((sender) => WHITE_LISTED_ADDRESSES.includes(sender?.Address || ''));
+-    const hasVerifiedBadge = !displayRecipients && allSendersVerified && !isDMARCValidationFailure(element);
++    const hasVerifiedBadge = !displayRecipients && isProton(element) && !isDMARCValidationFailure(element);
+ 
+     const ItemLayout = columnLayout ? ItemColumnLayout : ItemRowLayout;
+     const unread = isUnread(element, labelID);
+diff --git a/applications/mail/src/app/helpers/conversation.ts b/applications/mail/src/app/helpers/conversation.ts
+index 095c3ed8f..4d3874d6a 100644
+--- a/applications/mail/src/app/helpers/conversation.ts
++++ b/applications/mail/src/app/helpers/conversation.ts
+@@ -13,6 +13,9 @@ export const getSenders = ({ Senders = [] }: Conversation) => Senders;
+ 
+ export const getRecipients = ({ Recipients = [] }: Conversation) => Recipients;
+ 
++export const getIsProton = (conversation: Conversation | undefined) => !!conversation?.IsProton;
++export const isProton = getIsProton;
++
+ export const getConversationContextValue = (
+     conversation: Conversation | undefined,
+     value: LabelValue,
+diff --git a/applications/mail/src/app/helpers/elements.ts b/applications/mail/src/app/helpers/elements.ts
+index 25bbddd6a..c9ad676b2 100644
+--- a/applications/mail/src/app/helpers/elements.ts
++++ b/applications/mail/src/app/helpers/elements.ts
+@@ -41,6 +41,12 @@ export const isMessage = (element: Element | undefined): boolean =>
+     typeof (element as Message)?.ConversationID === 'string';
+ export const isConversation = (element: Element | undefined): boolean => !isMessage(element);
+ 
++/**
++ * Determine if an element (message or conversation) originates from Proton.
++ */
++export const getIsProton = (element: Element | undefined) => !!element?.IsProton;
++export const isProton = getIsProton;
++
+ /**
+  * Get the date of an element.
+  * @param element
+diff --git a/applications/mail/src/app/models/conversation.ts b/applications/mail/src/app/models/conversation.ts
+index 5354f366d..793396433 100644
+--- a/applications/mail/src/app/models/conversation.ts
++++ b/applications/mail/src/app/models/conversation.ts
+@@ -11,6 +11,7 @@ export interface Conversation {
+     ContextTime?: number;
+     NumUnread?: number;
+     NumMessages?: number;
++    IsProton?: number;
+     Senders?: Recipient[];
+     Recipients?: Recipient[];
+     ContextNumUnread?: number;
+diff --git a/applications/mail/src/app/models/encryptedSearch.ts b/applications/mail/src/app/models/encryptedSearch.ts
+index 1f5685f8b..7c51b9d68 100644
+--- a/applications/mail/src/app/models/encryptedSearch.ts
++++ b/applications/mail/src/app/models/encryptedSearch.ts
+@@ -18,6 +18,7 @@ export type ESBaseMessage = Pick<
+     | 'IsReplied'
+     | 'IsRepliedAll'
+     | 'IsForwarded'
++    | 'IsProton'
+     | 'ToList'
+     | 'CCList'
+     | 'BCCList'
+diff --git a/packages/shared/lib/interfaces/mail/Message.ts b/packages/shared/lib/interfaces/mail/Message.ts
+index dadd58211..8cbce6b12 100644
+--- a/packages/shared/lib/interfaces/mail/Message.ts
++++ b/packages/shared/lib/interfaces/mail/Message.ts
+@@ -56,6 +56,7 @@ export interface MessageMetadata {
+     IsReplied: number;
+     IsRepliedAll: number;
+     IsForwarded: number;
++    IsProton?: number;
+     AddressID: string;
+     LabelIDs: string[];
+     ExternalID: string;
+diff --git a/packages/shared/lib/mail/messages.ts b/packages/shared/lib/mail/messages.ts
+index d6f538520..6cd003dd6 100644
+--- a/packages/shared/lib/mail/messages.ts
++++ b/packages/shared/lib/mail/messages.ts
+@@ -82,6 +82,8 @@ export const isInternalEncrypted = hasFlag(FLAG_E2E | FLAG_INTERNAL);
+ export const isSign = hasFlag(FLAG_SIGN);
+ export const isAttachPublicKey = hasFlag(FLAG_PUBLIC_KEY);
+ export const isUnsubscribed = hasFlag(FLAG_UNSUBSCRIBED);
++export const getIsProton = (message?: Partial<Message>) => !!message?.IsProton;
++export const isProton = getIsProton;
+ export const isUnsubscribable = (message?: Partial<Message>) => {
+     const unsubscribeMethods = message?.UnsubscribeMethods || {};
+     return !!unsubscribeMethods.OneClick; // Only method supported by API

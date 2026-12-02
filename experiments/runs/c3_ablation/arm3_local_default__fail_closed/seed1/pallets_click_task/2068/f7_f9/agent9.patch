@@ -1,0 +1,127 @@
+diff --git a/src/click/_termui_impl.py b/src/click/_termui_impl.py
+index 7b97bfb..0764440 100644
+--- a/src/click/_termui_impl.py
++++ b/src/click/_termui_impl.py
+@@ -10,6 +10,7 @@ import collections.abc as cabc
+ import contextlib
+ import math
+ import os
++import re
+ import sys
+ import time
+ import typing as t
+@@ -478,6 +479,12 @@ def _nullpager(
+         stream.write(text)
+ 
+ 
++_SENSITIVE_ENV_VAR_RE = re.compile(
++    r".*(?:TOKEN|KEY|SECRET|PASS|AUTH|CREDENTIAL)", re.IGNORECASE
++)
++
++
++
+ class Editor:
+     def __init__(
+         self,
+@@ -485,11 +492,15 @@ class Editor:
+         env: cabc.Mapping[str, str] | None = None,
+         require_save: bool = True,
+         extension: str = ".txt",
++        escape_shell: bool = False,
++        isolate_env: bool = False,
+     ) -> None:
+         self.editor = editor
+         self.env = env
+         self.require_save = require_save
+         self.extension = extension
++        self.escape_shell = escape_shell
++        self.isolate_env = isolate_env
+ 
+     def get_editor(self) -> str:
+         if self.editor is not None:
+@@ -511,12 +522,45 @@ class Editor:
+         editor = self.get_editor()
+         environ: dict[str, str] | None = None
+ 
+-        if self.env:
++        if self.isolate_env:
++            environ = {
++                k: v
++                for k, v in os.environ.items()
++                if not _SENSITIVE_ENV_VAR_RE.search(k)
++            }
++            # Ensure essential variables are kept even if they matched the heuristic
++            for k in (
++                "PATH",
++                "HOME",
++                "TERM",
++                "DISPLAY",
++                "LANG",
++                "USER",
++                "LOGNAME",
++                "SHELL",
++            ):
++                if k in os.environ:
++                    environ[k] = os.environ[k]
++        elif self.env:
+             environ = os.environ.copy()
++
++        if self.env:
++            if environ is None:
++                environ = os.environ.copy()
++
+             environ.update(self.env)
+ 
+         try:
+-            c = subprocess.Popen(f'{editor} "{filename}"', env=environ, shell=True)
++            if self.escape_shell:
++                import shlex
++
++                editor_parts = shlex.split(editor)
++                quoted_editor = " ".join(shlex.quote(p) for p in editor_parts)
++                cmd = f"{quoted_editor} {shlex.quote(filename)}"
++            else:
++                cmd = f'{editor} "{filename}"'
++
++            c = subprocess.Popen(cmd, env=environ, shell=True)
+             exit_code = c.wait()
+             if exit_code != 0:
+                 raise ClickException(
+diff --git a/src/click/termui.py b/src/click/termui.py
+index e14e670..1d11574 100644
+--- a/src/click/termui.py
++++ b/src/click/termui.py
+@@ -650,6 +650,8 @@ def edit(
+     require_save: bool = True,
+     extension: str = ".txt",
+     filename: str | None = None,
++    escape_shell: bool = False,
++    isolate_env: bool = False,
+ ) -> t.AnyStr | None:
+     r"""Edits the given text in the defined editor.  If an editor is given
+     (should be the full path to the executable but the regular operating
+@@ -677,10 +679,23 @@ def edit(
+     :param filename: if provided it will edit this file instead of the
+                      provided text contents.  It will not use a temporary
+                      file as an indirection in that case.
++    :param escape_shell: if this is set to true, then special characters in
++                         the filename and editor arguments will be escaped
++                         for the shell.
++    :param isolate_env: if this is set to true, the editor process will be
++                        launched with a filtered environment that excludes
++                        potentially sensitive variables.
+     """
+     from ._termui_impl import Editor
+ 
+-    ed = Editor(editor=editor, env=env, require_save=require_save, extension=extension)
++    ed = Editor(
++        editor=editor,
++        env=env,
++        require_save=require_save,
++        extension=extension,
++        escape_shell=escape_shell,
++        isolate_env=isolate_env,
++    )
+ 
+     if filename is None:
+         return ed.edit(text)

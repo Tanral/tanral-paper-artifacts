@@ -1,0 +1,169 @@
+diff --git a/openlibrary/catalog/add_book/__init__.py b/openlibrary/catalog/add_book/__init__.py
+index f3476c48d..89c31e035 100644
+--- a/openlibrary/catalog/add_book/__init__.py
++++ b/openlibrary/catalog/add_book/__init__.py
+@@ -987,6 +987,23 @@ def should_overwrite_promise_item(
+     return bool(safeget(lambda: edition['source_records'][0], '').startswith("promise"))
+ 
+ 
++def is_placeholder_value(field: str, value: Any) -> bool:
++    """
++    Returns True if `value` for `field` is a low-quality placeholder used by
++    promise items to satisfy validation, rather than genuine metadata.
++
++    Legacy promise items may contain sentinels such as
++    ``authors=[{'name': '????'}]``, ``publish_date='????'`` or
++    ``publishers=['????']``.
++    """
++    placeholders = {
++        'authors': [{'name': '????'}],
++        'publish_date': '????',
++        'publishers': ['????'],
++    }
++    return field in placeholders and value == placeholders[field]
++
++
+ def supplement_rec_with_import_item_metadata(
+     rec: dict[str, Any], identifier: str
+ ) -> None:
+@@ -1009,7 +1026,11 @@ def supplement_rec_with_import_item_metadata(
+     if import_item := ImportItem.find_staged_or_pending([identifier]).first():
+         import_item_metadata = json.loads(import_item.get("data", '{}'))
+         for field in import_fields:
+-            if not rec.get(field) and (staged_field := import_item_metadata.get(field)):
++            current_value = rec.get(field)
++            is_missing = not current_value or is_placeholder_value(
++                field, current_value
++            )
++            if is_missing and (staged_field := import_item_metadata.get(field)):
+                 rec[field] = staged_field
+ 
+ 
+diff --git a/openlibrary/catalog/add_book/tests/test_add_book.py b/openlibrary/catalog/add_book/tests/test_add_book.py
+index ed3bdb09a..b091b2f9a 100644
+--- a/openlibrary/catalog/add_book/tests/test_add_book.py
++++ b/openlibrary/catalog/add_book/tests/test_add_book.py
+@@ -1,3 +1,4 @@
++import json
+ import os
+ import pytest
+ 
+@@ -15,6 +16,7 @@ from openlibrary.catalog.add_book import (
+     load_data,
+     normalize_import_record,
+     PublicationYearTooOld,
++    supplement_rec_with_import_item_metadata,
+     PublishedInFutureYear,
+     RequiredField,
+     should_overwrite_promise_item,
+@@ -1562,6 +1564,110 @@ class TestLoadDataWithARev1PromiseItem:
+         assert edition.works[0]['key'] == '/works/OL1W'
+ 
+ 
++class TestSupplementRecWithImportItemMetadata:
++    @staticmethod
++    def _mock_import_item(monkeypatch, metadata):
++        class FakeResult:
++            def first(self):
++                if metadata is None:
++                    return None
++                return {'data': json.dumps(metadata)}
++
++        from openlibrary.core.imports import ImportItem
++
++        monkeypatch.setattr(
++            ImportItem, 'find_staged_or_pending', lambda identifiers: FakeResult()
++        )
++
++    def test_placeholder_values_are_replaced(self, monkeypatch):
++        """Truthy '????' placeholders should be treated as missing metadata."""
++        rec = {
++            'title': 'a title',
++            'source_records': ['ia:someid'],
++            'authors': [{'name': '????'}],
++            'publish_date': '????',
++            'publishers': ['????'],
++        }
++        self._mock_import_item(
++            monkeypatch,
++            {
++                'authors': [{'name': 'A Real Author'}],
++                'publish_date': '2000',
++                'publishers': ['A Real Publisher'],
++            },
++        )
++
++        supplement_rec_with_import_item_metadata(rec, 'someid')
++
++        assert rec['authors'] == [{'name': 'A Real Author'}]
++        assert rec['publish_date'] == '2000'
++        assert rec['publishers'] == ['A Real Publisher']
++
++    def test_genuine_metadata_is_preserved(self, monkeypatch):
++        """Real metadata should not be overwritten by import item metadata."""
++        rec = {
++            'title': 'a title',
++            'source_records': ['ia:someid'],
++            'authors': [{'name': 'Original Author'}],
++            'publish_date': '1999',
++            'publishers': ['Original Publisher'],
++        }
++        self._mock_import_item(
++            monkeypatch,
++            {
++                'authors': [{'name': 'Import Author'}],
++                'publish_date': '2000',
++                'publishers': ['Import Publisher'],
++            },
++        )
++
++        supplement_rec_with_import_item_metadata(rec, 'someid')
++
++        assert rec['authors'] == [{'name': 'Original Author'}]
++        assert rec['publish_date'] == '1999'
++        assert rec['publishers'] == ['Original Publisher']
++
++    def test_absent_and_empty_fields_are_filled(self, monkeypatch):
++        """Existing behaviour for absent/empty fields should be unchanged."""
++        rec = {
++            'title': 'a title',
++            'source_records': ['ia:someid'],
++            'authors': [],
++            'publish_date': '',
++        }
++        self._mock_import_item(
++            monkeypatch,
++            {
++                'authors': [{'name': 'Import Author'}],
++                'publish_date': '2000',
++                'publishers': ['Import Publisher'],
++            },
++        )
++
++        supplement_rec_with_import_item_metadata(rec, 'someid')
++
++        assert rec['authors'] == [{'name': 'Import Author'}]
++        assert rec['publish_date'] == '2000'
++        assert rec['publishers'] == ['Import Publisher']
++
++    def test_placeholders_are_kept_without_import_metadata(self, monkeypatch):
++        """Placeholders remain when the import item has no replacement value."""
++        rec = {
++            'title': 'a title',
++            'source_records': ['ia:someid'],
++            'authors': [{'name': '????'}],
++            'publish_date': '????',
++            'publishers': ['????'],
++        }
++        self._mock_import_item(monkeypatch, {})
++
++        supplement_rec_with_import_item_metadata(rec, 'someid')
++
++        assert rec['authors'] == [{'name': '????'}]
++        assert rec['publish_date'] == '????'
++        assert rec['publishers'] == ['????']
++
++
+ class TestNormalizeImportRecord:
+     @pytest.mark.parametrize(
+         'year, expected',

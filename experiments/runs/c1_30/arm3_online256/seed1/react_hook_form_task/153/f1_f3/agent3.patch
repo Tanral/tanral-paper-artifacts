@@ -1,0 +1,321 @@
+diff --git a/src/__tests__/useForm/handleSubmit.test.tsx b/src/__tests__/useForm/handleSubmit.test.tsx
+index a5d98cf0..f6e60a36 100644
+--- a/src/__tests__/useForm/handleSubmit.test.tsx
++++ b/src/__tests__/useForm/handleSubmit.test.tsx
+@@ -524,4 +524,201 @@ describe('handleSubmit', () => {
+ 
+     await waitFor(() => expect(onSubmit).toBeCalled());
+   });
++  it('should reset isSubmitting and set isSubmitted when onValid throws', async () => {
++    const { result } = renderHook(() => {
++      const { formState, handleSubmit } = useForm();
++      return { formState, handleSubmit };
++    });
++
++    // Access properties to trigger tracking
++    result.current.formState.isSubmitting;
++    result.current.formState.isSubmitted;
++
++    await act(async () => {
++      try {
++        await result.current.handleSubmit(async () => {
++          throw new Error('test error');
++        })();
++      } catch (e) {
++        // ignore error
++      }
++    });
++
++    expect(result.current.formState.isSubmitting).toBe(false);
++    expect(result.current.formState.isSubmitted).toBe(true);
++  });
++
++  it('should reset isSubmitting and set isSubmitted when onInvalid throws', async () => {
++    const { result } = renderHook(() => {
++      const { formState, handleSubmit, register } = useForm({
++        defaultValues: {
++          test: '',
++        },
++      });
++      return { formState, handleSubmit, register };
++    });
++
++    // Access properties to trigger tracking
++    result.current.formState.isSubmitting;
++    result.current.formState.isSubmitted;
++
++    result.current.register('test', { required: true });
++
++    await act(async () => {
++      try {
++        await result.current.handleSubmit(
++          async () => {},
++          async () => {
++            throw new Error('test error');
++          },
++        )();
++      } catch (e) {
++        // ignore error
++      }
++    });
++
++    expect(result.current.formState.isSubmitting).toBe(false);
++    expect(result.current.formState.isSubmitted).toBe(true);
++  });
++
++  describe('handleSubmit hooks', () => {
++    it('should call onBeforeValidate before validation', async () => {
++      const onBeforeValidate = jest.fn();
++      const { result } = renderHook(() => useForm<{ test: string }>());
++
++      result.current.register('test');
++      result.current.setValue('test', 'value');
++
++      await act(async () => {
++        await result.current.handleSubmit(() => {}, undefined, {
++          onBeforeValidate,
++        })();
++      });
++
++      expect(onBeforeValidate).toHaveBeenCalledWith({ test: 'value' });
++    });
++
++    it('should call onAfterValidate after validation', async () => {
++      const onAfterValidate = jest.fn();
++      const { result } = renderHook(() => useForm<{ test: string }>());
++
++      result.current.register('test', { required: true });
++      result.current.setValue('test', '');
++
++      await act(async () => {
++        await result.current.handleSubmit(() => {}, () => {}, {
++          onAfterValidate,
++        })();
++      });
++
++      expect(onAfterValidate).toHaveBeenCalled();
++      const [errors, data] = onAfterValidate.mock.calls[0];
++      expect(errors.test.type).toBe('required');
++      expect(data).toEqual({ test: '' });
++    });
++
++    it('should allow modifying data in onBeforeValidate', async () => {
++      const onBeforeValidate = (data: any) => {
++        data.test = 'modified';
++      };
++      const onValid = jest.fn();
++      const { result } = renderHook(() => useForm<{ test: string }>());
++
++      result.current.register('test');
++      result.current.setValue('test', 'original');
++
++      await act(async () => {
++        await result.current.handleSubmit(onValid, undefined, {
++          onBeforeValidate,
++        })({
++          preventDefault: () => {},
++          persist: () => {},
++        } as any);
++      });
++
++      expect(onValid).toHaveBeenCalledWith(
++        { test: 'modified' },
++        expect.anything(),
++      );
++    });
++
++    it('should wait for asynchronous hooks', async () => {
++      let callOrder: string[] = [];
++      const onBeforeValidate = async () => {
++        await new Promise((resolve) => setTimeout(resolve, 50));
++        callOrder.push('before');
++      };
++      const onAfterValidate = async () => {
++        await new Promise((resolve) => setTimeout(resolve, 50));
++        callOrder.push('after');
++      };
++      const onValid = () => {
++        callOrder.push('valid');
++      };
++
++      const { result } = renderHook(() => useForm<{ test: string }>());
++      result.current.register('test');
++
++      await act(async () => {
++        await result.current.handleSubmit(onValid, undefined, {
++          onBeforeValidate,
++          onAfterValidate,
++        })();
++      });
++
++      expect(callOrder).toEqual(['before', 'after', 'valid']);
++    });
++
++    it('should reset isSubmitting and set isSubmitted when onBeforeValidate throws', async () => {
++      const { result } = renderHook(() => {
++        const { formState, handleSubmit } = useForm();
++        return { formState, handleSubmit };
++      });
++
++      result.current.formState.isSubmitting;
++      result.current.formState.isSubmitted;
++
++      await act(async () => {
++        try {
++          await result.current.handleSubmit(() => {}, undefined, {
++            onBeforeValidate: () => {
++              throw new Error('test error');
++            },
++          })();
++        } catch (e) {
++          // ignore error
++        }
++      });
++
++      expect(result.current.formState.isSubmitting).toBe(false);
++      expect(result.current.formState.isSubmitted).toBe(true);
++    });
++
++    it('should reset isSubmitting and set isSubmitted when onAfterValidate throws', async () => {
++      const { result } = renderHook(() => {
++        const { formState, handleSubmit } = useForm();
++        return { formState, handleSubmit };
++      });
++
++      result.current.formState.isSubmitting;
++      result.current.formState.isSubmitted;
++
++      await act(async () => {
++        try {
++          await result.current.handleSubmit(() => {}, undefined, {
++            onAfterValidate: () => {
++              throw new Error('test error');
++            },
++          })();
++        } catch (e) {
++          // ignore error
++        }
++      });
++
++      expect(result.current.formState.isSubmitting).toBe(false);
++      expect(result.current.formState.isSubmitted).toBe(true);
++    });
++  });
++
++
+ });
+diff --git a/src/logic/createFormControl.ts b/src/logic/createFormControl.ts
+index f7079332..6304b0b3 100644
+--- a/src/logic/createFormControl.ts
++++ b/src/logic/createFormControl.ts
+@@ -1097,7 +1097,7 @@ export function createFormControl<
+   };
+ 
+   const handleSubmit: UseFormHandleSubmit<TFieldValues> =
+-    (onValid, onInvalid) => async (e) => {
++    (onValid, onInvalid, options) => async (e) => {
+       if (e) {
+         e.preventDefault && e.preventDefault();
+         e.persist && e.persist();
+@@ -1108,36 +1108,58 @@ export function createFormControl<
+         isSubmitting: true,
+       });
+ 
+-      if (_options.resolver) {
+-        const { errors, values } = await _executeSchema();
+-        _formState.errors = errors;
+-        fieldValues = values;
+-      } else {
+-        await executeBuiltInValidation(_fields);
+-      }
++      try {
++        if (options && options.onBeforeValidate) {
++          await options.onBeforeValidate(fieldValues as TFieldValues);
++        }
++
++        if (_options.resolver) {
++          const { errors, values } = await _executeSchema();
++          _formState.errors = errors;
++          fieldValues = values;
++        } else {
++          await executeBuiltInValidation(_fields);
++        }
++
++        if (options && options.onAfterValidate) {
++          await options.onAfterValidate(
++            _formState.errors as FieldErrors<TFieldValues>,
++            fieldValues as TFieldValues,
++          );
++        }
+ 
+-      unset(_formState.errors, 'root');
++        unset(_formState.errors, 'root');
++
++        if (isEmptyObject(_formState.errors)) {
++          _subjects.state.next({
++            errors: {},
++          });
++          await onValid(fieldValues as TFieldValues, e);
++        } else {
++          if (onInvalid) {
++            await onInvalid({ ..._formState.errors }, e);
++          }
++          _focusError();
++          setTimeout(_focusError);
++        }
+ 
+-      if (isEmptyObject(_formState.errors)) {
+         _subjects.state.next({
+-          errors: {},
++          isSubmitted: true,
++          isSubmitting: false,
++          isSubmitSuccessful: isEmptyObject(_formState.errors),
++          submitCount: _formState.submitCount + 1,
++          errors: _formState.errors,
+         });
+-        await onValid(fieldValues as TFieldValues, e);
+-      } else {
+-        if (onInvalid) {
+-          await onInvalid({ ..._formState.errors }, e);
+-        }
+-        _focusError();
+-        setTimeout(_focusError);
++      } catch (error) {
++        _subjects.state.next({
++          isSubmitted: true,
++          isSubmitting: false,
++          isSubmitSuccessful: false,
++          submitCount: _formState.submitCount + 1,
++          errors: _formState.errors,
++        });
++        throw error;
+       }
+-
+-      _subjects.state.next({
+-        isSubmitted: true,
+-        isSubmitting: false,
+-        isSubmitSuccessful: isEmptyObject(_formState.errors),
+-        submitCount: _formState.submitCount + 1,
+-        errors: _formState.errors,
+-      });
+     };
+ 
+   const resetField: UseFormResetField<TFieldValues> = (name, options = {}) => {
+diff --git a/src/types/form.ts b/src/types/form.ts
+index 2f20133e..a28d5ce6 100644
+--- a/src/types/form.ts
++++ b/src/types/form.ts
+@@ -635,6 +635,13 @@ export type UseFormHandleSubmit<
+     ? SubmitHandler<TTransformedValues>
+     : never,
+   onInvalid?: SubmitErrorHandler<TFieldValues>,
++  options?: {
++    onBeforeValidate?: (data: TFieldValues) => Promise<void> | void;
++    onAfterValidate?: (
++      errors: FieldErrors<TFieldValues>,
++      data: TFieldValues,
++    ) => Promise<void> | void;
++  },
+ ) => (e?: React.BaseSyntheticEvent) => Promise<void>;
+ 
+ /**

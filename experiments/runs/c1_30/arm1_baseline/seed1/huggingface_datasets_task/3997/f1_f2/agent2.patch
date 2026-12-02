@@ -1,0 +1,49 @@
+diff --git a/src/datasets/features/features.py b/src/datasets/features/features.py
+index 6a0da6401..c134be53e 100644
+--- a/src/datasets/features/features.py
++++ b/src/datasets/features/features.py
+@@ -1178,22 +1178,40 @@ def list_of_np_array_to_pyarrow_listarray(l_arr: List[np.ndarray], type: pa.Data
+         return pa.array([], type=type)
+ 
+ 
+-def require_decoding(feature: FeatureType, ignore_decode_attribute: bool = False) -> bool:
++def require_decoding(
++    feature: FeatureType,
++    ignore_decode_attribute: bool = False,
++    decoding_criteria: Optional[Any] = None,
++) -> bool:
+     """Check if a (possibly nested) feature requires decoding.
+ 
+     Args:
+         feature (FeatureType): the feature type to be checked
+         ignore_decode_attribute (:obj:`bool`, default ``False``): Whether to ignore the current value
+             of the `decode` attribute of the decodable feature types.
++        decoding_criteria (:obj:`Callable`, optional): Custom decoding criteria.
++            A function that takes a feature and returns a boolean.
+     Returns:
+         :obj:`bool`
+     """
++    if decoding_criteria is not None and decoding_criteria(feature):
++        return True
++    if hasattr(feature, "decoding_criteria"):
++        if callable(feature.decoding_criteria):
++            if feature.decoding_criteria(feature):
++                return True
++        elif feature.decoding_criteria:
++            return True
++    if hasattr(feature, "metadata") and feature.metadata and (
++        feature.metadata.get("should_decode") or feature.metadata.get("require_decoding")
++    ):
++        return True
+     if isinstance(feature, dict):
+-        return any(require_decoding(f) for f in feature.values())
++        return any(require_decoding(f, ignore_decode_attribute, decoding_criteria) for f in feature.values())
+     elif isinstance(feature, (list, tuple)):
+-        return require_decoding(feature[0])
++        return require_decoding(feature[0], ignore_decode_attribute, decoding_criteria)
+     elif isinstance(feature, Sequence):
+-        return require_decoding(feature.feature)
++        return require_decoding(feature.feature, ignore_decode_attribute, decoding_criteria)
+     else:
+         return hasattr(feature, "decode_example") and (feature.decode if not ignore_decode_attribute else True)
+ 

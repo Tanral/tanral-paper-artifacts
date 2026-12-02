@@ -1,0 +1,339 @@
+diff --git a/src/datasets/features/__init__.py b/src/datasets/features/__init__.py
+index d8f72f31d..bfe531759 100644
+--- a/src/datasets/features/__init__.py
++++ b/src/datasets/features/__init__.py
+@@ -13,8 +13,9 @@ __all__ = [
+     "Image",
+     "Translation",
+     "TranslationVariableLanguages",
++    "require_decoding",
+ ]
+ from .audio import Audio
+-from .features import Array2D, Array3D, Array4D, Array5D, ClassLabel, Features, Sequence, Value
++from .features import Array2D, Array3D, Array4D, Array5D, ClassLabel, Features, Sequence, Value, require_decoding
+ from .image import Image
+ from .translation import Translation, TranslationVariableLanguages
+diff --git a/src/datasets/features/features.py b/src/datasets/features/features.py
+index 6a0da6401..ee8dba3fa 100644
+--- a/src/datasets/features/features.py
++++ b/src/datasets/features/features.py
+@@ -20,9 +20,9 @@ import re
+ import sys
+ from collections.abc import Iterable
+ from dataclasses import InitVar, _asdict_inner, dataclass, field, fields
+-from functools import reduce
++from functools import reduce, wraps
+ from operator import mul
+-from typing import Any, ClassVar, Dict, List, Optional
++from typing import Any, Callable, ClassVar, Dict, List, Optional
+ from typing import Sequence as Sequence_
+ from typing import Tuple, Union
+ 
+@@ -433,6 +433,7 @@ class Value:
+ 
+     dtype: str
+     id: Optional[str] = None
++    metadata: Optional[dict] = None
+     # Automatically constructed
+     pa_type: ClassVar[Any] = None
+     _type: str = field(default="Value", init=False, repr=False)
+@@ -479,6 +480,7 @@ class Array2D(_ArrayXD):
+     shape: tuple
+     dtype: str
+     id: Optional[str] = None
++    metadata: Optional[dict] = None
+     # Automatically constructed
+     _type: str = field(default="Array2D", init=False, repr=False)
+ 
+@@ -488,6 +490,7 @@ class Array3D(_ArrayXD):
+     shape: tuple
+     dtype: str
+     id: Optional[str] = None
++    metadata: Optional[dict] = None
+     # Automatically constructed
+     _type: str = field(default="Array3D", init=False, repr=False)
+ 
+@@ -497,6 +500,7 @@ class Array4D(_ArrayXD):
+     shape: tuple
+     dtype: str
+     id: Optional[str] = None
++    metadata: Optional[dict] = None
+     # Automatically constructed
+     _type: str = field(default="Array4D", init=False, repr=False)
+ 
+@@ -506,6 +510,7 @@ class Array5D(_ArrayXD):
+     shape: tuple
+     dtype: str
+     id: Optional[str] = None
++    metadata: Optional[dict] = None
+     # Automatically constructed
+     _type: str = field(default="Array5D", init=False, repr=False)
+ 
+@@ -798,6 +803,7 @@ class ClassLabel:
+     names: List[str] = None
+     names_file: InitVar[Optional[str]] = None  # Pseudo-field: ignored by asdict/fields when converting to/from dict
+     id: Optional[str] = None
++    metadata: Optional[dict] = None
+     # Automatically constructed
+     dtype: ClassVar[str] = "int64"
+     pa_type: ClassVar[Any] = pa.int64()
+@@ -916,6 +922,7 @@ class Sequence:
+     feature: Any
+     length: int = -1
+     id: Optional[str] = None
++    metadata: Optional[dict] = None
+     # Automatically constructed
+     dtype: ClassVar[str] = "list"
+     pa_type: ClassVar[Any] = None
+@@ -1178,26 +1185,132 @@ def list_of_np_array_to_pyarrow_listarray(l_arr: List[np.ndarray], type: pa.Data
+         return pa.array([], type=type)
+ 
+ 
+-def require_decoding(feature: FeatureType, ignore_decode_attribute: bool = False) -> bool:
++def require_decoding(
++    feature: FeatureType,
++    ignore_decode_attribute: bool = False,
++    decoding_criteria: Optional[Callable[[FeatureType], bool]] = None,
++) -> bool:
+     """Check if a (possibly nested) feature requires decoding.
+ 
+     Args:
+         feature (FeatureType): the feature type to be checked
+         ignore_decode_attribute (:obj:`bool`, default ``False``): Whether to ignore the current value
+             of the `decode` attribute of the decodable feature types.
++        decoding_criteria (:obj:`Callable[[FeatureType], bool]`, optional): Custom criteria to check if a feature requires decoding.
++            It should take a feature as input and return a boolean.
+     Returns:
+         :obj:`bool`
+     """
++    if decoding_criteria is not None and decoding_criteria(feature):
++        return True
++    if (
++        hasattr(feature, "metadata")
++        and isinstance(feature.metadata, dict)
++        and (feature.metadata.get("should_decode", False) or feature.metadata.get("require_decoding", False))
++    ):
++        return True
+     if isinstance(feature, dict):
+-        return any(require_decoding(f) for f in feature.values())
++        return any(require_decoding(f, ignore_decode_attribute, decoding_criteria) for f in feature.values())
+     elif isinstance(feature, (list, tuple)):
+-        return require_decoding(feature[0])
++        return require_decoding(feature[0], ignore_decode_attribute, decoding_criteria)
+     elif isinstance(feature, Sequence):
+-        return require_decoding(feature.feature)
++        return require_decoding(feature.feature, ignore_decode_attribute, decoding_criteria)
+     else:
+         return hasattr(feature, "decode_example") and (feature.decode if not ignore_decode_attribute else True)
+ 
+ 
++def keep_features_dicts_synced(cls):
++    """
++    A decorator that ensures the `_column_requires_decoding` dictionary
++    is kept in sync with the main features dictionary.
++    """
++
++    def _sync_key(self, key):
++        if hasattr(self, "_column_requires_decoding"):
++            self._column_requires_decoding[key] = require_decoding(
++                self[key], decoding_criteria=getattr(self, "_decoding_criteria", None)
++            )
++
++    def _delete_key(self, key):
++        if hasattr(self, "_column_requires_decoding"):
++            self._column_requires_decoding.pop(key, None)
++
++    def _sync_all(self):
++        if hasattr(self, "_column_requires_decoding"):
++            self._column_requires_decoding.clear()
++            self._column_requires_decoding.update(
++                {
++                    col: require_decoding(feature, decoding_criteria=getattr(self, "_decoding_criteria", None))
++                    for col, feature in self.items()
++                }
++            )
++
++    # Wrap methods that modify the dictionary
++    # We use wraps to preserve the docstring and signature of the original methods
++
++    original_setitem = cls.__setitem__
++
++    @wraps(original_setitem)
++    def __setitem__(self, key, value):
++        original_setitem(self, key, value)
++        _sync_key(self, key)
++
++    cls.__setitem__ = __setitem__
++
++    original_delitem = cls.__delitem__
++
++    @wraps(original_delitem)
++    def __delitem__(self, key):
++        original_delitem(self, key)
++        _delete_key(self, key)
++
++    cls.__delitem__ = __delitem__
++
++    original_update = cls.update
++
++    @wraps(original_update)
++    def update(self, *args, **kwargs):
++        original_update(self, *args, **kwargs)
++        _sync_all(self)
++
++    cls.update = update
++
++    @wraps(dict.pop)
++    def pop(self, key, *args):
++        val = super(cls, self).pop(key, *args)
++        _delete_key(self, key)
++        return val
++
++    cls.pop = pop
++
++    @wraps(dict.popitem)
++    def popitem(self):
++        key, val = super(cls, self).popitem()
++        _delete_key(self, key)
++        return key, val
++
++    cls.popitem = popitem
++
++    @wraps(dict.clear)
++    def clear(self):
++        super(cls, self).clear()
++        if hasattr(self, "_column_requires_decoding"):
++            self._column_requires_decoding.clear()
++
++    cls.clear = clear
++
++    @wraps(dict.setdefault)
++    def setdefault(self, key, default=None):
++        val = super(cls, self).setdefault(key, default)
++        _sync_key(self, key)
++        return val
++
++    cls.setdefault = setdefault
++
++    return cls
++
++
++@keep_features_dicts_synced
+ class Features(dict):
+     """A special dictionary that defines the internal structure of a dataset.
+ 
+@@ -1232,18 +1345,17 @@ class Features(dict):
+     """
+ 
+     def __init__(self, *args, **kwargs):
++        self._decoding_criteria = kwargs.pop("decoding_criteria", None)
+         super().__init__(*args, **kwargs)
+         self._column_requires_decoding: Dict[str, bool] = {
+-            col: require_decoding(feature) for col, feature in self.items()
++            col: require_decoding(feature, decoding_criteria=self._decoding_criteria) for col, feature in self.items()
+         }
+ 
+     def __setitem__(self, column_name: str, feature: FeatureType):
+         super().__setitem__(column_name, feature)
+-        self._column_requires_decoding[column_name] = require_decoding(feature)
+ 
+     def __delitem__(self, column_name: str):
+         super().__delitem__(column_name)
+-        del self._column_requires_decoding[column_name]
+ 
+     def update(self, iterable, **kwds):
+         if hasattr(iterable, "keys"):
+diff --git a/tests/features/test_sync_decorator.py b/tests/features/test_sync_decorator.py
+new file mode 100644
+index 000000000..e29339750
+--- /dev/null
++++ b/tests/features/test_sync_decorator.py
+@@ -0,0 +1,88 @@
++import unittest
++from datasets.features import Features, Value, Audio
++from datasets.features.features import require_decoding
++
++class TestSyncDecorator(unittest.TestCase):
++    def test_sync_setitem_delitem(self):
++        f = Features({"v": Value("string")})
++        self.assertIn("v", f._column_requires_decoding)
++        self.assertFalse(f._column_requires_decoding["v"])
++        
++        f["a"] = Audio()
++        self.assertIn("a", f._column_requires_decoding)
++        self.assertTrue(f._column_requires_decoding["a"])
++        
++        del f["v"]
++        self.assertNotIn("v", f._column_requires_decoding)
++
++    def test_sync_update(self):
++        f = Features({"a": Audio()})
++        f.update({"v2": Value("string")})
++        self.assertIn("v2", f._column_requires_decoding)
++        self.assertFalse(f._column_requires_decoding["v2"])
++        self.assertTrue(f._column_requires_decoding["a"])
++
++    def test_sync_pop_popitem_clear_setdefault(self):
++        f = Features({"a": Audio(), "v": Value("string")})
++        
++        # Test pop
++        f.pop("a")
++        self.assertNotIn("a", f._column_requires_decoding)
++        self.assertIn("v", f._column_requires_decoding)
++        
++        # Test popitem
++        f["v2"] = Value("string")
++        f.popitem()
++        # Since v2 was added last, it should be popped
++        self.assertNotIn("v2", f._column_requires_decoding)
++        
++        # Test setdefault
++        f.setdefault("a2", Audio())
++        self.assertIn("a2", f._column_requires_decoding)
++        self.assertTrue(f._column_requires_decoding["a2"])
++        
++        # Test clear
++        f.clear()
++        self.assertEqual(len(f._column_requires_decoding), 0)
++
++    def test_custom_decoding_criteria_sync(self):
++        # Define a custom criteria: decode if feature has 'custom_decode' attribute
++        def custom_criteria(feature):
++            return getattr(feature, "custom_decode", False)
++            
++        f = Features({"v": Value("string")}, decoding_criteria=custom_criteria)
++        self.assertFalse(f._column_requires_decoding["v"])
++        
++        # Now add a feature that matches custom criteria
++        v2 = Value("string")
++        v2.custom_decode = True
++        f["v2"] = v2
++        
++        # It should be synced and require decoding
++        self.assertTrue(f._column_requires_decoding["v2"])
++        
++        # Check standard feature
++        f["a"] = Audio()
++        self.assertTrue(f._column_requires_decoding["a"])
++        
++        # Remove v2
++        del f["v2"]
++        self.assertNotIn("v2", f._column_requires_decoding)
++
++    def test_metadata_decoding_sync(self):
++        # Agent2 also added metadata-based decoding: should_decode or require_decoding keys
++        f = Features({"v1": Value("string")})
++        self.assertFalse(f._column_requires_decoding["v1"])
++        
++        v2 = Value("string")
++        v2.metadata = {"require_decoding": True}
++        f["v2"] = v2
++        self.assertTrue(f._column_requires_decoding["v2"])
++        
++        v3 = Value("string")
++        v3.metadata = {"should_decode": True}
++        f["v3"] = v3
++        self.assertTrue(f._column_requires_decoding["v3"])
++
++if __name__ == "__main__":
++    unittest.main()

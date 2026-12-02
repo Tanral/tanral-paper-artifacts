@@ -1,0 +1,104 @@
+diff --git a/test_chunk_repro.py b/test_chunk_repro.py
+new file mode 100644
+index 0000000..9b5ef5c
+--- /dev/null
++++ b/test_chunk_repro.py
+@@ -0,0 +1,19 @@
++import tiktoken
++
++def test_chunking():
++    enc = tiktoken.get_encoding("cl100k_base")
++    text = "hello world" * 10
++    chunk_size = 5
++    
++    # Test with return_positions=True
++    try:
++        results = enc.encode(text, chunk_size=chunk_size, return_positions=True)
++        print(f"Type of results with return_positions: {type(results)}")
++        for i, (tokens, positions) in enumerate(results[:3]):
++            chunk_text = text[i*chunk_size : (i+1)*chunk_size]
++            print(f"Chunk {i} ('{chunk_text}'): tokens={tokens}, positions={positions}")
++    except Exception as e:
++        print(f"Caught exception with return_positions: {e}")
++
++if __name__ == "__main__":
++    test_chunking()
+diff --git a/tiktoken/core.py b/tiktoken/core.py
+index 6bc9736..92ca17b 100644
+--- a/tiktoken/core.py
++++ b/tiktoken/core.py
+@@ -82,7 +82,9 @@ class Encoding:
+         *,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+-    ) -> list[int]:
++        return_positions: bool = False,
++        chunk_size: int | None = None,
++    ) -> list[int] | tuple[list[int], list[int]] | list[list[int]] | list[tuple[list[int], list[int]]]:
+         """Encodes a string into tokens.
+ 
+         Special tokens are artificial tokens used to unlock capabilities from a model,
+@@ -97,9 +99,19 @@ class Encoding:
+         - Setting `allowed_special` to "all" will cause this function to treat all text
+           corresponding to special tokens to be encoded as special tokens.
+ 
++        If `return_positions` is True, it returns a tuple of (tokens, positions), where
++        positions are the starting character offsets of each token in the original text.
++
++        If `chunk_size` is provided, the text is split into chunks of this many characters
++        before encoding, and a list of results is returned.
++
+         ```
+         >>> enc.encode("hello world")
+         [31373, 995]
++        >>> enc.encode("hello world", return_positions=True)
++        ([31373, 995], [0, 5])
++        >>> enc.encode("hello world", chunk_size=5)
++        [[31373], [995]]
+         >>> enc.encode("<|endoftext|>", allowed_special={"<|endoftext|>"})
+         [50256]
+         >>> enc.encode("<|endoftext|>", allowed_special="all")
+@@ -110,6 +122,19 @@ class Encoding:
+         [27, 91, 437, 1659, 5239, 91, 29]
+         ```
+         """
++        if chunk_size is not None:
++            if chunk_size <= 0:
++                raise ValueError("chunk_size must be a positive integer")
++            return [
++                self.encode(
++                    text[i : i + chunk_size],
++                    allowed_special=allowed_special,
++                    disallowed_special=disallowed_special,
++                    return_positions=return_positions,
++                )
++                for i in range(0, len(text), chunk_size)
++            ]
++
+         if allowed_special == "all":
+             allowed_special = self.special_tokens_set
+         if disallowed_special == "all":
+@@ -121,7 +146,7 @@ class Encoding:
+                 raise_disallowed_special_token(match.group())
+ 
+         try:
+-            return self._core_bpe.encode(text, allowed_special)
++            tokens = self._core_bpe.encode(text, allowed_special)
+         except UnicodeEncodeError:
+             # BPE operates on bytes, but the regex operates on unicode. If we pass a str that is
+             # invalid UTF-8 to Rust, it will rightfully complain. Here we do a quick and dirty
+@@ -130,7 +155,13 @@ class Encoding:
+             # string, but given that this is input we want to support, maybe that's okay.
+             # Also we use errors="replace" to handle weird things like lone surrogates.
+             text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+-            return self._core_bpe.encode(text, allowed_special)
++            tokens = self._core_bpe.encode(text, allowed_special)
++
++        if not return_positions:
++            return tokens
++
++        _, positions = self.decode_with_offsets(tokens)
++        return tokens, positions
+ 
+     def encode_to_numpy(
+         self,

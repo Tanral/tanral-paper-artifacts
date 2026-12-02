@@ -1,0 +1,62 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 000000000..c74e39dd5
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,9 @@
++# Repository Knowledge: Typst Foundations
++
++## String Methods (`str`)
++
++- `first` and `last` methods now support optional `strip` (named `Option<Str>`) and `count` (named `Option<usize>`) parameters.
++- They return `StrResult<Value>`, allowing them to return either a single `Str` or an `Array` of `Str` grapheme clusters.
++- `strip` removes characters from the start (for `first`) or end (for `last`) before extraction.
++- `count` specifies the number of grapheme clusters to extract.
++- Coordination between agents is required when modifying `str.rs` to avoid overlapping line edits.
+diff --git a/crates/typst/src/foundations/str.rs b/crates/typst/src/foundations/str.rs
+index d90b6f206..bdfadea07 100644
+--- a/crates/typst/src/foundations/str.rs
++++ b/crates/typst/src/foundations/str.rs
+@@ -179,12 +179,36 @@ impl Str {
+     /// Extracts the first grapheme cluster of the string.
+     /// Fails with an error if the string is empty.
+     #[func]
+-    pub fn first(&self) -> StrResult<Str> {
+-        self.0
+-            .graphemes(true)
+-            .next()
+-            .map(Into::into)
+-            .ok_or_else(string_is_empty)
++    pub fn first(
++        &self,
++        /// A set of characters to strip from the start before extraction.
++        #[named]
++        strip: Option<Str>,
++        /// Number of characters to return as an array. If omitted, returns a single string.
++        #[named]
++        count: Option<usize>,
++    ) -> StrResult<Value> {
++        let mut s = self.as_str();
++        if let Some(strip) = &strip {
++            s = s.trim_start_matches(|c| strip.contains(c));
++        }
++        if s.is_empty() {
++            return Err(string_is_empty());
++        }
++        let mut graphemes = s.graphemes(true);
++        if let Some(count) = count {
++            let list: Vec<_> =
++                graphemes.take(count).map(|s| Value::Str(s.into())).collect();
++            if list.len() < count {
++                return Err(out_of_bounds(count as i64, list.len()));
++            }
++            Ok(Value::Array(list.into_iter().collect()))
++        } else {
++            graphemes
++                .next()
++                .map(|s| Value::Str(s.into()))
++                .ok_or_else(string_is_empty)
++        }
+     }
+ 
+     /// Extracts the last grapheme cluster of the string.

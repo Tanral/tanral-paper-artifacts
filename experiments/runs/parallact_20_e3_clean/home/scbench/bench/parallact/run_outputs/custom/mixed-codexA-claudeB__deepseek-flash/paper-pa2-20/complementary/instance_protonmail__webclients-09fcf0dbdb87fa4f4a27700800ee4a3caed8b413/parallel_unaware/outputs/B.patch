@@ -1,0 +1,165 @@
+diff --git a/applications/mail/src/app/components/message/header/HeaderCollapsed.tsx b/applications/mail/src/app/components/message/header/HeaderCollapsed.tsx
+index baf66614e..8e9e5d17f 100644
+--- a/applications/mail/src/app/components/message/header/HeaderCollapsed.tsx
++++ b/applications/mail/src/app/components/message/header/HeaderCollapsed.tsx
+@@ -14,6 +14,7 @@ import {
+ } from '@proton/shared/lib/mail/messages';
+ import noop from '@proton/utils/noop';
+ 
++import { isProtonOrigin } from '../../../helpers/message/messages';
+ import { useExpiration } from '../../../hooks/useExpiration';
+ import { MessageState } from '../../../logic/messages/messagesTypes';
+ import { Breakpoints } from '../../../models/utils';
+@@ -24,6 +25,7 @@ import ItemLocation from '../../list/ItemLocation';
+ import ItemStar from '../../list/ItemStar';
+ import ItemUnread from '../../list/ItemUnread';
+ import RecipientItem from '../recipients/RecipientItem';
++import ProtonOriginBadge from './ProtonOriginBadge';
+ 
+ interface Props {
+     labelID: string;
+@@ -85,6 +87,8 @@ const HeaderCollapsed = ({
+                     onContactEdit={noop}
+                 />
+ 
++                {messageLoaded && isProtonOrigin(message.data) && <ProtonOriginBadge />}
++
+                 {messageLoaded && isDraftMessage && (
+                     <span className="badge-label-success ml0-5 flex-item-noshrink">{c('Info').t`Draft`}</span>
+                 )}
+diff --git a/applications/mail/src/app/components/message/header/HeaderExpanded.tsx b/applications/mail/src/app/components/message/header/HeaderExpanded.tsx
+index 644fc5b37..3aee6868f 100644
+--- a/applications/mail/src/app/components/message/header/HeaderExpanded.tsx
++++ b/applications/mail/src/app/components/message/header/HeaderExpanded.tsx
+@@ -30,6 +30,7 @@ import { MESSAGE_ACTIONS } from '../../../constants';
+ import { useOnCompose, useOnMailTo } from '../../../containers/ComposeProvider';
+ import { isSelfAddress } from '../../../helpers/addresses';
+ import { MessageViewIcons } from '../../../helpers/message/icon';
++import { isProtonOrigin } from '../../../helpers/message/messages';
+ import { useRecipientLabel } from '../../../hooks/contact/useRecipientLabel';
+ import { MessageState } from '../../../logic/messages/messagesTypes';
+ import { Breakpoints } from '../../../models/utils';
+@@ -44,6 +45,7 @@ import RecipientType from '../recipients/RecipientType';
+ import HeaderExtra from './HeaderExtra';
+ import HeaderMoreDropdown from './HeaderMoreDropdown';
+ import HeaderTopPrivacyIcon from './HeaderTopPrivacyIcon';
++import ProtonOriginBadge from './ProtonOriginBadge';
+ 
+ interface Props {
+     labelID: string;
+@@ -150,17 +152,20 @@ const HeaderExpanded = ({
+     const { isNarrow } = breakpoints;
+ 
+     const from = (
+-        <RecipientItem
+-            message={message}
+-            recipientOrGroup={{ recipient: message.data?.Sender }}
+-            isLoading={!messageLoaded}
+-            signingPublicKey={showPinPublicKey ? message.verification?.signingPublicKey : undefined}
+-            attachedPublicKey={showPinPublicKey ? message.verification?.attachedPublicKeys?.[0] : undefined}
+-            isNarrow={isNarrow}
+-            globalIcon={messageViewIcons.globalIcon}
+-            onContactDetails={onContactDetails}
+-            onContactEdit={onContactEdit}
+-        />
++        <>
++            <RecipientItem
++                message={message}
++                recipientOrGroup={{ recipient: message.data?.Sender }}
++                isLoading={!messageLoaded}
++                signingPublicKey={showPinPublicKey ? message.verification?.signingPublicKey : undefined}
++                attachedPublicKey={showPinPublicKey ? message.verification?.attachedPublicKeys?.[0] : undefined}
++                isNarrow={isNarrow}
++                globalIcon={messageViewIcons.globalIcon}
++                onContactDetails={onContactDetails}
++                onContactEdit={onContactEdit}
++            />
++            {messageLoaded && isProtonOrigin(message.data) && <ProtonOriginBadge />}
++        </>
+     );
+ 
+     const titleReply = Shortcuts ? (
+diff --git a/applications/mail/src/app/components/message/header/ProtonOriginBadge.tsx b/applications/mail/src/app/components/message/header/ProtonOriginBadge.tsx
+new file mode 100644
+index 000000000..2516325f9
+--- /dev/null
++++ b/applications/mail/src/app/components/message/header/ProtonOriginBadge.tsx
+@@ -0,0 +1,21 @@
++import { c } from 'ttag';
++
++import verifiedBadge from '@proton/styles/assets/img/illustrations/verified-badge.svg';
++
++const ProtonOriginBadge = () => {
++    const label = c('Info').t`Sent from Proton`;
++
++    return (
++        <span
++            className="message-header-proton-origin badge-label-norm ml0-25 flex-item-noshrink inline-flex flex-align-items-center"
++            data-testid="message-header:proton-origin"
++            title={label}
++            aria-label={label}
++        >
++            <img src={verifiedBadge} alt={label} className="mr0-25" />
++            <span aria-hidden="true">{label}</span>
++        </span>
++    );
++};
++
++export default ProtonOriginBadge;
+diff --git a/applications/mail/src/app/helpers/message/messages.ts b/applications/mail/src/app/helpers/message/messages.ts
+index 8e7ebeba9..9dccd57e9 100644
+--- a/applications/mail/src/app/helpers/message/messages.ts
++++ b/applications/mail/src/app/helpers/message/messages.ts
+@@ -1,9 +1,19 @@
+ import { MAILBOX_LABEL_IDS } from '@proton/shared/lib/constants';
+ import humanSize from '@proton/shared/lib/helpers/humanSize';
+ import { Attachment, Message } from '@proton/shared/lib/interfaces/mail/Message';
+-import { attachmentsSize, isDraft, isReceived, isSent, isSentAndReceived } from '@proton/shared/lib/mail/messages';
++import {
++    attachmentsSize,
++    getParsedHeadersFirstValue,
++    isDMARCValidationFailure,
++    isDraft,
++    isInternal,
++    isReceived,
++    isSent,
++    isSentAndReceived,
++} from '@proton/shared/lib/mail/messages';
+ import uniqueBy from '@proton/utils/uniqueBy';
+ 
++import { WHITE_LISTED_ADDRESSES } from '../../constants';
+ import { MARK_AS_STATUS } from '../../hooks/actions/useMarkAs';
+ import { MarkAsChanges } from '../../hooks/optimistic/useOptimisticMarkAs';
+ import {
+@@ -18,6 +28,31 @@ import { getEmbeddedImages } from './messageImages';
+ 
+ const { SENT, DRAFTS, INBOX, SPAM } = MAILBOX_LABEL_IDS;
+ 
++/**
++ * Whether an address belongs to the established list of trusted Proton senders.
++ * Kept for compatibility with messages for which no authoritative origin is exposed.
++ */
++export const isTrustedProtonSender = (address?: string) => WHITE_LISTED_ADDRESSES.includes(address || '');
++
++/**
++ * Whether a message originates from Proton.
++ * Uses the authoritative origin exposed on the message when available and keeps
++ * recognizing historical trusted Proton sender addresses for compatibility.
++ */
++export const isProtonOrigin = (message?: Partial<Message>) => {
++    if (!message || isDMARCValidationFailure(message)) {
++        return false;
++    }
++
++    if (isTrustedProtonSender(message.Sender?.Address)) {
++        return true;
++    }
++
++    const origin = getParsedHeadersFirstValue(message, 'X-Pm-Origin');
++
++    return origin === 'internal' || isInternal(message);
++};
++
+ export const getAttachmentCounts = (attachments: Attachment[], messageImages: MessageImages | undefined) => {
+     const size = attachmentsSize({ Attachments: attachments } as Message);
+     const sizeLabel = humanSize(size);

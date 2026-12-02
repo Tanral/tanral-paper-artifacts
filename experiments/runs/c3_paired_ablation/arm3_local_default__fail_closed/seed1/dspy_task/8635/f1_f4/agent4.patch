@@ -1,0 +1,204 @@
+diff --git a/dspy/propose/grounded_proposer.py b/dspy/propose/grounded_proposer.py
+index 13722b4b..bdd6c032 100644
+--- a/dspy/propose/grounded_proposer.py
++++ b/dspy/propose/grounded_proposer.py
+@@ -43,6 +43,11 @@ class DescribeProgram(dspy.Signature):
+         desc="Describe what task the program is designed to solve, and how it goes about solving this task.",
+         prefix="SUMMARY OF PROGRAM ABOVE:",
+     )
++    cache_salt = dspy.InputField(
++        format=str,
++        desc="For caching only. Ignored by the model.",
++        prefix="CACHE SALT (IGNORE):",
++    )
+ 
+ 
+ class DescribeModule(dspy.Signature):
+@@ -70,6 +75,11 @@ class DescribeModule(dspy.Signature):
+         desc="Description of the module's role in the broader program.",
+         prefix="MODULE DESCRIPTION:",
+     )
++    cache_salt = dspy.InputField(
++        format=str,
++        desc="For caching only. Ignored by the model.",
++        prefix="CACHE SALT (IGNORE):",
++    )
+ 
+ 
+ def generate_instruction_class(
+@@ -128,6 +138,11 @@ def generate_instruction_class(
+             desc="Propose an instruction that will be used to prompt a Language Model to perform this task.",
+             prefix="PROPOSED INSTRUCTION:",
+         )
++        cache_salt = dspy.InputField(
++            format=str,
++            desc="For caching only. Ignored by the model.",
++            prefix="CACHE SALT (IGNORE):",
++        )
+ 
+     return dspy.Predict(GenerateSingleModuleInstruction)
+ 
+@@ -142,6 +157,7 @@ class GenerateModuleInstruction(dspy.Module):
+         use_task_demos=True,
+         use_instruct_history=True,
+         use_tip=True,
++        max_description_chars=2000,
+         verbose=False,
+     ):
+         super().__init__()
+@@ -150,6 +166,7 @@ class GenerateModuleInstruction(dspy.Module):
+         self.use_task_demos = use_task_demos
+         self.use_instruct_history = use_instruct_history
+         self.use_tip = use_tip
++        self.max_description_chars = max_description_chars
+         self.verbose = verbose
+ 
+         self.program_code_string = program_code_string
+@@ -173,6 +190,7 @@ class GenerateModuleInstruction(dspy.Module):
+         data_summary,
+         num_demos_in_context=3,
+         tip=None,
++        cache_salt=None,
+     ):
+         def gather_examples_from_sets(candidate_sets, max_examples):
+             """Helper function to gather up to augmented examples from given sets."""
+@@ -214,9 +232,13 @@ class GenerateModuleInstruction(dspy.Module):
+             try:
+                 program_description = strip_prefix(
+                     self.describe_program(
+-                        program_code=self.program_code_string, program_example=task_demos,
++                        program_code=self.program_code_string, program_example=task_demos, cache_salt=cache_salt,
+                     ).program_description,
+                 )
++                if self.max_description_chars is not None:
++                    program_description = GroundedProposer._truncate_description_at_sentence_boundary(
++                        program_description, self.max_description_chars,
++                    )
+                 if self.verbose:
+                     print(f"PROGRAM DESCRIPTION: {program_description}")
+ 
+@@ -240,7 +262,12 @@ class GenerateModuleInstruction(dspy.Module):
+                     program_example=task_demos,
+                     module=module_code,
+                     max_depth=10,
++                    cache_salt=cache_salt,
+                 ).module_description
++                if self.max_description_chars is not None:
++                    module_description = GroundedProposer._truncate_description_at_sentence_boundary(
++                        module_description, self.max_description_chars,
++                    )
+             except Exception as e:
+                 if self.verbose:
+                     print(f"Error getting program description. Running without program aware proposer. Error: {e}")
+@@ -260,6 +287,7 @@ class GenerateModuleInstruction(dspy.Module):
+             tip=tip,
+             basic_instruction=basic_instruction,
+             previous_instructions=previous_instructions,
++            cache_salt=cache_salt,
+         )
+ 
+         proposed_instruction = strip_prefix(instruct.proposed_instruction)
+@@ -283,6 +311,7 @@ class GroundedProposer(Proposer):
+         use_tip=True,
+         set_tip_randomly=True,
+         set_history_randomly=True,
++        max_description_chars: int | None = 2000,
+         verbose=False,
+         rng=None
+     ):
+@@ -295,6 +324,7 @@ class GroundedProposer(Proposer):
+         self.use_tip = use_tip
+         self.set_tip_randomly=set_tip_randomly
+         self.set_history_randomly=set_history_randomly
++        self.max_description_chars = max_description_chars
+         self.verbose = verbose
+         self.rng = rng or random
+ 
+@@ -385,12 +415,56 @@ class GroundedProposer(Proposer):
+ 
+         return proposed_instructions
+ 
++    @staticmethod
++    def _truncate_description_at_sentence_boundary(text: str, max_chars: int) -> str:
++        if len(text) < max_chars:
++            return text
++
++        # We want the final length to be strictly less than max_chars.
++        # So max_length = max_chars - 1.
++        # Prefix length = max_length - 1 = max_chars - 2.
++        limit = max_chars - 2
++
++        if limit < 0:
++            return ""
++
++        best_boundary = -1
++        for punctuation in [". ", "! ", "? "]:
++            # find the last occurrence of punctuation + space that ends within limit
++            # Punctuation ends at pos + 2. So pos + 2 <= limit => pos <= limit - 2.
++            pos = text.rfind(punctuation, 0, limit + 1)
++
++            if pos != -1:
++                best_boundary = max(best_boundary, pos + 2)
++
++        if best_boundary != -1:
++            return text[:best_boundary] + "…"
++        else:
++            return text[:limit] + "…"
++
++    def _cache_salt(self, pred_i: int, demo_set_i: int) -> str:
++        # Deterministic given self.rng (seeded upstream) + stable IDs
++        try:
++            n = self.rng.getrandbits(64) ^ ((pred_i & 0xFFFF) << 16) ^ (demo_set_i & 0xFFFF)
++        except AttributeError:
++            # Fallback for RNGs that don't implement getrandbits
++            n = ((pred_i & 0xFFFF) << 16) ^ (demo_set_i & 0xFFFF)
++            
++        # Base32 (no padding) for compact ASCII salt
++        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
++        out = []
++        x = n
++        for _ in range(13):  # 13*5=65 bits coverage
++            out.append(alphabet[x & 31]); x >>= 5
++        return "".join(out)
++
++
+     def propose_instruction_for_predictor(
+         self,
+         program,
+         predictor,
+         pred_i,
+-        T, # noqa: N803
++        T, # noqa: N803 # kept for API compatibility; no kwarg modulation
+         demo_candidates,
+         demo_set_i,
+         trial_logs,
+@@ -411,17 +485,13 @@ class GroundedProposer(Proposer):
+             use_task_demos=self.use_task_demos and demo_candidates,
+             use_instruct_history=self.use_instruct_history and instruction_history,
+             use_tip=self.use_tip,
++            max_description_chars=self.max_description_chars,
+             verbose=self.verbose
+         )
+ 
+-        # Generate a new instruction for our predictor, using the temperature specified for this round
+-        original_temp = self.prompt_model.kwargs["temperature"]
+-
+-        epsilon = self.rng.uniform(0.01, 0.05)
+-        modified_temp = T + epsilon
++        cache_salt = self._cache_salt(pred_i=pred_i, demo_set_i=demo_set_i)
+ 
+         with dspy.settings.context(lm=self.prompt_model):
+-            self.prompt_model.kwargs["temperature"] = modified_temp
+             proposed_instruction = instruction_generator(
+                 demo_candidates=demo_candidates,
+                 pred_i=pred_i,
+@@ -431,8 +501,8 @@ class GroundedProposer(Proposer):
+                 previous_instructions=instruction_history,
+                 num_demos_in_context = self.num_demos_in_context,
+                 tip=tip,
++                cache_salt=cache_salt,
+             ).proposed_instruction
+-        self.prompt_model.kwargs["temperature"] = original_temp
+ 
+         # Log the trace used to generate the new instruction, along with the new instruction itself
+         if self.verbose:

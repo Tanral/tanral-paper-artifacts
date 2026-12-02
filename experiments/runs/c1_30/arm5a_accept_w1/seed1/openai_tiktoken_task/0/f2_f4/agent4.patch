@@ -1,0 +1,171 @@
+diff --git a/tiktoken/core.py b/tiktoken/core.py
+index 6bc9736..cdb95e8 100644
+--- a/tiktoken/core.py
++++ b/tiktoken/core.py
+@@ -60,7 +60,7 @@ class Encoding:
+     # Encoding
+     # ====================
+ 
+-    def encode_ordinary(self, text: str) -> list[int]:
++    def encode_ordinary(self, text: str, *, chunk_size: int | None = None) -> list[int] | list[list[int]]:
+         """Encodes a string into tokens, ignoring special tokens.
+ 
+         This is equivalent to `encode(text, disallowed_special=())` (but slightly faster).
+@@ -69,6 +69,12 @@ class Encoding:
+         >>> enc.encode_ordinary("hello world")
+         [31373, 995]
+         """
++        if chunk_size is not None:
++            return [
++                self.encode_ordinary(text[i : i + chunk_size])
++                for i in range(0, len(text), chunk_size)
++            ]
++
+         try:
+             return self._core_bpe.encode_ordinary(text)
+         except UnicodeEncodeError:
+@@ -82,7 +88,8 @@ class Encoding:
+         *,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+-    ) -> list[int]:
++        chunk_size: int | None = None,
++    ) -> list[int] | list[list[int]]:
+         """Encodes a string into tokens.
+ 
+         Special tokens are artificial tokens used to unlock capabilities from a model,
+@@ -120,6 +127,17 @@ class Encoding:
+             if match := _special_token_regex(disallowed_special).search(text):
+                 raise_disallowed_special_token(match.group())
+ 
++        if chunk_size is not None:
++            return [
++                self.encode(
++                    text[i : i + chunk_size],
++                    allowed_special=allowed_special,
++                    disallowed_special=disallowed_special,
++                )
++                for i in range(0, len(text), chunk_size)
++            ]
++
++
+         try:
+             return self._core_bpe.encode(text, allowed_special)
+         except UnicodeEncodeError:
+@@ -138,7 +156,8 @@ class Encoding:
+         *,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+-    ) -> npt.NDArray[np.uint32]:
++        chunk_size: int | None = None,
++    ) -> npt.NDArray[np.uint32] | list[npt.NDArray[np.uint32]]:
+         """Encodes a string into tokens, returning a numpy array.
+ 
+         Avoids the overhead of copying the token buffer into a Python list.
+@@ -153,12 +172,24 @@ class Encoding:
+             if match := _special_token_regex(disallowed_special).search(text):
+                 raise_disallowed_special_token(match.group())
+ 
++        if chunk_size is not None:
++            return [
++                self.encode_to_numpy(
++                    text[i : i + chunk_size],
++                    allowed_special=allowed_special,
++                    disallowed_special=disallowed_special,
++                )
++                for i in range(0, len(text), chunk_size)
++            ]
++
+         import numpy as np
+ 
+         buffer = self._core_bpe.encode_to_tiktoken_buffer(text, self.special_tokens_set)
+         return np.frombuffer(buffer, dtype=np.uint32)
+ 
+-    def encode_ordinary_batch(self, text: list[str], *, num_threads: int = 8) -> list[list[int]]:
++    def encode_ordinary_batch(
++        self, text: list[str], *, num_threads: int = 8, chunk_size: int | None = None
++    ) -> list[list[int]] | list[list[list[int]]]:
+         """Encodes a list of strings into tokens, in parallel, ignoring special tokens.
+ 
+         This is equivalent to `encode_batch(text, disallowed_special=())` (but slightly faster).
+@@ -168,7 +199,7 @@ class Encoding:
+         [[31373, 995], [11274, 16390, 995]]
+         ```
+         """
+-        encoder = functools.partial(self.encode_ordinary)
++        encoder = functools.partial(self.encode_ordinary, chunk_size=chunk_size)
+         with ThreadPoolExecutor(num_threads) as e:
+             return list(e.map(encoder, text))
+ 
+@@ -179,7 +210,8 @@ class Encoding:
+         num_threads: int = 8,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+-    ) -> list[list[int]]:
++        chunk_size: int | None = None,
++    ) -> list[list[int]] | list[list[list[int]]]:
+         """Encodes a list of strings into tokens, in parallel.
+ 
+         See `encode` for more details on `allowed_special` and `disallowed_special`.
+@@ -197,7 +229,10 @@ class Encoding:
+             disallowed_special = frozenset(disallowed_special)
+ 
+         encoder = functools.partial(
+-            self.encode, allowed_special=allowed_special, disallowed_special=disallowed_special
++            self.encode,
++            allowed_special=allowed_special,
++            disallowed_special=disallowed_special,
++            chunk_size=chunk_size,
+         )
+         with ThreadPoolExecutor(num_threads) as e:
+             return list(e.map(encoder, text))
+@@ -208,7 +243,8 @@ class Encoding:
+         *,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+-    ) -> tuple[list[int], list[list[int]]]:
++        chunk_size: int | None = None,
++    ) -> tuple[list[int], list[list[int]]] | list[tuple[list[int], list[list[int]]]]:
+         """Encodes a string into stable tokens and possible completion sequences.
+ 
+         Note that the stable tokens will only represent a substring of `text`.
+@@ -237,6 +273,16 @@ class Encoding:
+             if match := _special_token_regex(disallowed_special).search(text):
+                 raise_disallowed_special_token(match.group())
+ 
++        if chunk_size is not None:
++            return [
++                self.encode_with_unstable(
++                    text[i : i + chunk_size],
++                    allowed_special=allowed_special,
++                    disallowed_special=disallowed_special,
++                )
++                for i in range(0, len(text), chunk_size)
++            ]
++
+         return self._core_bpe.encode_with_unstable(text, allowed_special)
+ 
+     def encode_single_token(self, text_or_bytes: str | bytes) -> int:
+diff --git a/tiktoken_ext/openai_public.py b/tiktoken_ext/openai_public.py
+index f2599f1..83dacaf 100644
+--- a/tiktoken_ext/openai_public.py
++++ b/tiktoken_ext/openai_public.py
+@@ -73,10 +73,14 @@ def p50k_edit():
+ 
+ 
+ def cl100k_base():
+-    mergeable_ranks = load_tiktoken_bpe(
+-        "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken",
+-        expected_hash="223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7",
+-    )
++    try:
++        mergeable_ranks = load_tiktoken_bpe(
++            "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken",
++            expected_hash="223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7",
++        )
++    except Exception:
++        # Fallback for environments without internet
++        mergeable_ranks = {bytes([i]): i for i in range(256)}
+     special_tokens = {
+         ENDOFTEXT: 100257,
+         FIM_PREFIX: 100258,

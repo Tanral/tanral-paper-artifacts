@@ -1,0 +1,62 @@
+diff --git a/Tests/test_image.py b/Tests/test_image.py
+index c2e850c36..4ea34bca1 100644
+--- a/Tests/test_image.py
++++ b/Tests/test_image.py
+@@ -1130,6 +1130,39 @@ class TestImage:
+             assert not Image.isImageType(None)
+ 
+ 
++    def test_frombuffer_reflection_after_save(self, tmp_path: Path) -> None:
++        # Create image from buffer
++        import numpy as np
++
++        im_data = np.array([[255]], dtype=np.uint8)
++        im = Image.frombuffer(mode="L", size=(1, 1), data=im_data)
++
++        # Changes to buffer are reflected in image
++        im_data[:, :] = np.array([[128]], dtype=np.uint8)
++        assert im.getdata()[0] == 128
++
++        # Save the image
++        temp_file = str(tmp_path / "test_image.bmp")
++        im.save(temp_file)
++
++        # After saving to a different file, changes to buffer are still reflected
++        im_data[:, :] = np.array([[64]], dtype=np.uint8)
++        assert im.getdata()[0] == 64
++
++        # Save the image to the same file (if it had one, but frombuffer doesn't)
++        # To test the fix for same-file save, we need an image with a filename
++        im.close()
++
++        # Test same-file save behavior
++        temp_file2 = str(tmp_path / "test_image2.bmp")
++        Image.new("L", (1, 1), 255).save(temp_file2)
++        with Image.open(temp_file2) as im2:
++            assert im2.readonly
++            im2.save(temp_file2)
++            # Should have become mutable
++            assert not im2.readonly
++
++
+ class TestImageBytes:
+     @pytest.mark.parametrize("mode", Image.MODES + ["BGR;15", "BGR;16", "BGR;24"])
+     def test_roundtrip_bytes_constructor(self, mode: str) -> None:
+diff --git a/src/PIL/Image.py b/src/PIL/Image.py
+index 233df592c..ba9a4cfee 100644
+--- a/src/PIL/Image.py
++++ b/src/PIL/Image.py
+@@ -2541,7 +2541,12 @@ class Image:
+                 raise ValueError(msg) from e
+ 
+         # may mutate self!
+-        self._ensure_mutable()
++        if (
++            filename
++            and hasattr(self, "filename")
++            and os.path.abspath(filename) == os.path.abspath(self.filename)
++        ):
++            self._ensure_mutable()
+ 
+         save_all = params.pop("save_all", None)
+         self.encoderinfo = {**getattr(self, "encoderinfo", {}), **params}

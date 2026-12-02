@@ -1,0 +1,51 @@
+diff --git a/dspy/streaming/messages.py b/dspy/streaming/messages.py
+index 9a73f19b..4170a0a4 100644
+--- a/dspy/streaming/messages.py
++++ b/dspy/streaming/messages.py
+@@ -14,6 +14,7 @@ class StreamResponse:
+     predict_name: str
+     signature_field_name: str
+     chunk: str
++    is_last_chunk: bool
+ 
+ 
+ @dataclass
+diff --git a/dspy/streaming/streaming_listener.py b/dspy/streaming/streaming_listener.py
+index 98fd4aca..5227b2e8 100644
+--- a/dspy/streaming/streaming_listener.py
++++ b/dspy/streaming/streaming_listener.py
+@@ -109,10 +109,17 @@ class StreamListener:
+                 chunk_message.find(start_identifier) + len(start_identifier) :
+             ]
+             if re.search(end_identifier, message_after_start_identifier):
++                self.field_end_queue.put(message_after_start_identifier.lstrip())
+                 self.cache_hit = True
+                 self.stream_start = True
+                 self.stream_end = True
+-                return
++                token = self.flush().rstrip()
++                return StreamResponse(
++                    self.predict_name,
++                    self.signature_field_name,
++                    token,
++                    is_last_chunk=self.stream_end,
++                )
+ 
+         if len(self.field_start_queue) == 0 and not self.stream_start and start_indicator in chunk_message:
+             # We look for the pattern of start_identifier, i.e., "[[ ## {self.signature_field_name} ## ]]" for
+@@ -165,8 +172,13 @@ class StreamListener:
+                 token = token + last_token if token else last_token
+                 token = token.rstrip()  # Remove the trailing \n\n
+ 
+-            if token:
+-                return StreamResponse(self.predict_name, self.signature_field_name, token)
++            if token or self.stream_end:
++                return StreamResponse(
++                    self.predict_name,
++                    self.signature_field_name,
++                    token or "",
++                    is_last_chunk=self.stream_end,
++                )
+ 
+     def flush(self) -> str:
+         """Flush all tokens in the field end queue.

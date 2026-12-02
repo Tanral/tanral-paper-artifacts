@@ -1,0 +1,65 @@
+diff --git a/src/jinja2/loaders.py b/src/jinja2/loaders.py
+index d7d9bd04..eedbed66 100644
+--- a/src/jinja2/loaders.py
++++ b/src/jinja2/loaders.py
+@@ -165,6 +165,19 @@ class FileSystemLoader(BaseLoader):
+ 
+         loader = FileSystemLoader(["/override/templates", "/default/templates"])
+ 
++    Explicit priorities can be assigned to search paths by using a tuple
++    of ``(path, priority)``. Higher priority paths are searched first.
++    Paths without an explicit priority default to ``0``.
++
++    .. code-block:: python
++
++        loader = FileSystemLoader([
++            ("/high/priority/themes", 100),
++            ("/medium/priority/plugins", 50),
++            "/default/templates",
++            ("/low/priority/fallback", -10)
++        ])
++
+     :param searchpath: A path, or list of paths, to the directory that
+         contains the templates.
+     :param encoding: Use this encoding to read the text from template
+@@ -173,18 +186,38 @@ class FileSystemLoader(BaseLoader):
+ 
+     .. versionchanged:: 2.8
+         Added the ``followlinks`` parameter.
++
++    .. versionadded:: 3.2
++        Added support for search path priorities.
+     """
+ 
+     def __init__(
+         self,
+-        searchpath: t.Union[str, os.PathLike, t.Sequence[t.Union[str, os.PathLike]]],
++        searchpath: t.Union[
++            str,
++            os.PathLike,
++            t.Sequence[t.Union[str, os.PathLike, t.Tuple[t.Union[str, os.PathLike], int]]],
++        ],
+         encoding: str = "utf-8",
+         followlinks: bool = False,
+     ) -> None:
+         if not isinstance(searchpath, abc.Iterable) or isinstance(searchpath, str):
+             searchpath = [searchpath]
+ 
+-        self.searchpath = [os.fspath(p) for p in searchpath]
++        # Process paths and priorities
++        processed_paths = []
++        for item in searchpath:
++            if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], int):
++                path, priority = item
++            else:
++                path, priority = item, 0
++            processed_paths.append((os.fspath(path), priority))
++
++        # Sort by priority descending. Python's sort is stable, so the
++        # original order is preserved for paths with the same priority.
++        processed_paths.sort(key=lambda x: x[1], reverse=True)
++
++        self.searchpath = [p for p, pr in processed_paths]
+         self.encoding = encoding
+         self.followlinks = followlinks
+ 

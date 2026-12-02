@@ -1,0 +1,204 @@
+diff --git a/src/datasets/features/features.py b/src/datasets/features/features.py
+index 6a0da6401..81be0a644 100644
+--- a/src/datasets/features/features.py
++++ b/src/datasets/features/features.py
+@@ -22,7 +22,7 @@ from collections.abc import Iterable
+ from dataclasses import InitVar, _asdict_inner, dataclass, field, fields
+ from functools import reduce
+ from operator import mul
+-from typing import Any, ClassVar, Dict, List, Optional
++from typing import Any, Callable, ClassVar, Dict, List, Optional
+ from typing import Sequence as Sequence_
+ from typing import Tuple, Union
+ 
+@@ -1054,7 +1054,7 @@ def encode_nested_example(schema, obj):
+     return obj
+ 
+ 
+-def decode_nested_example(schema, obj):
++def decode_nested_example(schema, obj, decoding_condition: Optional[Callable] = None):
+     """Decode a nested example.
+     This is used since some features (in particular Audio and Image) have some logic during decoding.
+ 
+@@ -1063,7 +1063,10 @@ def decode_nested_example(schema, obj):
+     """
+     # Nested structures: we allow dict, list/tuples, sequences
+     if isinstance(schema, dict):
+-        return {k: decode_nested_example(sub_schema, sub_obj) for k, (sub_schema, sub_obj) in zip_dict(schema, obj)}
++        return {
++            k: decode_nested_example(sub_schema, sub_obj, decoding_condition=decoding_condition)
++            for k, (sub_schema, sub_obj) in zip_dict(schema, obj)
++        }
+     elif isinstance(schema, (list, tuple)):
+         sub_schema = schema[0]
+         if obj is None:
+@@ -1073,17 +1076,22 @@ def decode_nested_example(schema, obj):
+                 for first_elmt in obj:
+                     if _check_non_null_non_empty_recursive(first_elmt, sub_schema):
+                         break
+-                if decode_nested_example(sub_schema, first_elmt) != first_elmt:
+-                    return [decode_nested_example(sub_schema, o) for o in obj]
++                if (
++                    decode_nested_example(sub_schema, first_elmt, decoding_condition=decoding_condition) != first_elmt
++                ):
++                    return [decode_nested_example(sub_schema, o, decoding_condition=decoding_condition) for o in obj]
+             return list(obj)
+     elif isinstance(schema, Sequence):
+         # We allow to reverse list of dict => dict of list for compatiblity with tfds
+         if isinstance(schema.feature, dict):
+-            return {k: decode_nested_example([schema.feature[k]], obj[k]) for k in schema.feature}
++            return {
++                k: decode_nested_example([schema.feature[k]], obj[k], decoding_condition=decoding_condition)
++                for k in schema.feature
++            }
+         else:
+-            return decode_nested_example([schema.feature], obj)
++            return decode_nested_example([schema.feature], obj, decoding_condition=decoding_condition)
+     # Object with special decoding:
+-    elif isinstance(schema, (Audio, Image)):
++    if hasattr(schema, "decode_example") and require_decoding(schema, decoding_condition=decoding_condition):
+         return schema.decode_example(obj) if obj is not None else None
+     return obj
+ 
+@@ -1178,24 +1186,43 @@ def list_of_np_array_to_pyarrow_listarray(l_arr: List[np.ndarray], type: pa.Data
+         return pa.array([], type=type)
+ 
+ 
+-def require_decoding(feature: FeatureType, ignore_decode_attribute: bool = False) -> bool:
++def require_decoding(
++    feature: FeatureType, ignore_decode_attribute: bool = False, decoding_condition: Optional[Callable] = None
++) -> bool:
+     """Check if a (possibly nested) feature requires decoding.
+ 
+     Args:
+         feature (FeatureType): the feature type to be checked
+         ignore_decode_attribute (:obj:`bool`, default ``False``): Whether to ignore the current value
+             of the `decode` attribute of the decodable feature types.
++        decoding_condition (:obj:`Callable`, optional): A custom decoding criterion.
++            It takes a feature as input and returns a boolean.
+     Returns:
+         :obj:`bool`
+     """
++    if decoding_condition is not None and decoding_condition(feature):
++        return True
+     if isinstance(feature, dict):
+-        return any(require_decoding(f) for f in feature.values())
++        return any(
++            require_decoding(f, ignore_decode_attribute=ignore_decode_attribute, decoding_condition=decoding_condition)
++            for f in feature.values()
++        )
+     elif isinstance(feature, (list, tuple)):
+-        return require_decoding(feature[0])
++        return require_decoding(
++            feature[0], ignore_decode_attribute=ignore_decode_attribute, decoding_condition=decoding_condition
++        )
+     elif isinstance(feature, Sequence):
+-        return require_decoding(feature.feature)
++        return require_decoding(
++            feature.feature, ignore_decode_attribute=ignore_decode_attribute, decoding_condition=decoding_condition
++        )
+     else:
+-        return hasattr(feature, "decode_example") and (feature.decode if not ignore_decode_attribute else True)
++        if not hasattr(feature, "decode_example"):
++            return False
++        if not ignore_decode_attribute:
++            if hasattr(feature, "requires_decoding"):
++                return feature.requires_decoding
++            return getattr(feature, "decode", True)
++        return True
+ 
+ 
+ class Features(dict):
+@@ -1361,46 +1388,65 @@ class Features(dict):
+             encoded_batch[key] = [encode_nested_example(self[key], obj) for obj in column]
+         return encoded_batch
+ 
+-    def decode_example(self, example: dict):
++    def decode_example(self, example: dict, decoding_condition: Optional[Callable] = None):
+         """Decode example with custom feature decoding.
+ 
+         Args:
+             example (:obj:`dict[str, Any]`): Dataset row data.
++            decoding_condition (:obj:`Callable`, optional): A custom decoding criterion.
++                It takes a feature as input and returns a boolean.
+ 
+         Returns:
+             :obj:`dict[str, Any]`
+         """
+ 
+         return {
+-            column_name: decode_nested_example(feature, value)
+-            if self._column_requires_decoding[column_name]
++            column_name: decode_nested_example(feature, value, decoding_condition=decoding_condition)
++            if (
++                require_decoding(feature, decoding_condition=decoding_condition)
++                if decoding_condition
++                else self._column_requires_decoding[column_name]
++            )
+             else value
+             for column_name, (feature, value) in zip_dict(
+                 {key: value for key, value in self.items() if key in example}, example
+             )
+         }
+ 
+-    def decode_column(self, column: list, column_name: str):
++    def decode_column(self, column: list, column_name: str, decoding_condition: Optional[Callable] = None):
+         """Decode column with custom feature decoding.
+ 
+         Args:
+             column (:obj:`list[Any]`): Dataset column data.
+             column_name (:obj:`str`): Dataset column name.
++            decoding_condition (:obj:`Callable`, optional): A custom decoding criterion.
++                It takes a feature as input and returns a boolean.
+ 
+         Returns:
+             :obj:`list[Any]`
+         """
+         return (
+-            [decode_nested_example(self[column_name], value) if value is not None else None for value in column]
+-            if self._column_requires_decoding[column_name]
++            [
++                decode_nested_example(self[column_name], value, decoding_condition=decoding_condition)
++                if value is not None
++                else None
++                for value in column
++            ]
++            if (
++                require_decoding(self[column_name], decoding_condition=decoding_condition)
++                if decoding_condition
++                else self._column_requires_decoding[column_name]
++            )
+             else column
+         )
+ 
+-    def decode_batch(self, batch: dict):
++    def decode_batch(self, batch: dict, decoding_condition: Optional[Callable] = None):
+         """Decode batch with custom feature decoding.
+ 
+         Args:
+             batch (:obj:`dict[str, list[Any]]`): Dataset batch data.
++            decoding_condition (:obj:`Callable`, optional): A custom decoding criterion.
++                It takes a feature as input and returns a boolean.
+ 
+         Returns:
+             :obj:`dict[str, list[Any]]`
+@@ -1408,8 +1454,17 @@ class Features(dict):
+         decoded_batch = {}
+         for column_name, column in batch.items():
+             decoded_batch[column_name] = (
+-                [decode_nested_example(self[column_name], value) if value is not None else None for value in column]
+-                if self._column_requires_decoding[column_name]
++                [
++                    decode_nested_example(self[column_name], value, decoding_condition=decoding_condition)
++                    if value is not None
++                    else None
++                    for value in column
++                ]
++                if (
++                    require_decoding(self[column_name], decoding_condition=decoding_condition)
++                    if decoding_condition
++                    else self._column_requires_decoding[column_name]
++                )
+                 else column
+             )
+         return decoded_batch

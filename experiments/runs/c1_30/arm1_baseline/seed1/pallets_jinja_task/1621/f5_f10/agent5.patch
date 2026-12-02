@@ -1,0 +1,66 @@
+diff --git a/src/jinja2/loaders.py b/src/jinja2/loaders.py
+index d7d9bd04..b5b03cd7 100644
+--- a/src/jinja2/loaders.py
++++ b/src/jinja2/loaders.py
+@@ -187,16 +187,50 @@ class FileSystemLoader(BaseLoader):
+         self.searchpath = [os.fspath(p) for p in searchpath]
+         self.encoding = encoding
+         self.followlinks = followlinks
++        self._path_cache: t.Dict[str, t.Optional[str]] = {}
+ 
+     def get_source(
+         self, environment: "Environment", template: str
+     ) -> t.Tuple[str, str, t.Callable[[], bool]]:
++        if hasattr(self, "_resolve_alias"):
++            template = self._resolve_alias(template)
++
++        if template in self._path_cache:
++            cached_filename = self._path_cache[template]
++
++            if cached_filename is None:
++                raise TemplateNotFound(template)
++
++            f = open_if_exists(cached_filename)
++
++            if f is not None:
++                try:
++                    contents = f.read().decode(self.encoding)
++                finally:
++                    f.close()
++
++                mtime = os.path.getmtime(cached_filename)
++
++                def uptodate() -> bool:
++                    try:
++                        return os.path.getmtime(cached_filename) == mtime
++                    except OSError:
++                        return False
++
++                return contents, cached_filename, uptodate
++
++            # Cache stale, remove and fall back
++            del self._path_cache[template]
++
+         pieces = split_template_path(template)
++
+         for searchpath in self.searchpath:
+             filename = os.path.join(searchpath, *pieces)
+             f = open_if_exists(filename)
++
+             if f is None:
+                 continue
++
+             try:
+                 contents = f.read().decode(self.encoding)
+             finally:
+@@ -210,7 +244,10 @@ class FileSystemLoader(BaseLoader):
+                 except OSError:
+                     return False
+ 
++            self._path_cache[template] = filename
+             return contents, filename, uptodate
++
++        self._path_cache[template] = None
+         raise TemplateNotFound(template)
+ 
+     def list_templates(self) -> t.List[str]:

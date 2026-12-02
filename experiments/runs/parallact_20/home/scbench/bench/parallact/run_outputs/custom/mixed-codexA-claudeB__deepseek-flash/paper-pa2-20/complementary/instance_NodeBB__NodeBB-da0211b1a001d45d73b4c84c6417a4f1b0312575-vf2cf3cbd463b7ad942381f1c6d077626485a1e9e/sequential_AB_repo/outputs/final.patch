@@ -1,0 +1,208 @@
+diff --git a/src/activitypub/helpers.js b/src/activitypub/helpers.js
+index fefeb8be06..5adc436f9a 100644
+--- a/src/activitypub/helpers.js
++++ b/src/activitypub/helpers.js
+@@ -86,23 +86,35 @@ Helpers.generateKeys = async (uid) => {
+ 
+ Helpers.resolveLocalUid = async (input) => {
+ 	let slug;
+-	const protocols = ['https'];
+-	if (process.env.CI === 'true') {
+-		protocols.push('http');
+-	}
++	const { host, hostname } = nconf.get('url_parsed');
+ 	if (Helpers.isUri(input)) {
+-		const { host, pathname } = new URL(input);
++		const { host: inputHost, pathname } = new URL(input);
+ 
+-		if (host === nconf.get('url_parsed').host) {
+-			slug = pathname.replace(nconf.get('relative_path'), '').split('/').filter(Boolean)[1];
+-		} else {
++		if (inputHost !== host) {
+ 			throw new Error('[[error:activitypub.invalid-id]]');
+ 		}
++
++		const localPath = pathname.replace(nconf.get('relative_path'), '').replace(/^\/+|\/+$/g, '');
++		// The application actor is represented by the base site URL
++		if (!localPath) {
++			return 0;
++		}
++
++		slug = localPath.split('/').filter(Boolean)[1];
+ 	} else if (input.indexOf('@') !== -1) { // Webfinger
+ 		([slug] = input.replace(/^acct:/, '').split('@'));
+ 	} else {
+ 		throw new Error('[[error:activitypub.invalid-id]]');
+ 	}
+ 
++	if (!slug) {
++		return null;
++	}
++
++	// The application actor's preferredUsername is the site hostname
++	if (slug === hostname) {
++		return 0;
++	}
++
+ 	return await user.getUidByUserslug(slug);
+ };
+diff --git a/src/activitypub/inbox.js b/src/activitypub/inbox.js
+index 9434c29688..aaa0c5b9f6 100644
+--- a/src/activitypub/inbox.js
++++ b/src/activitypub/inbox.js
+@@ -38,7 +38,8 @@ inbox.update = async (req) => {
+ inbox.follow = async (req) => {
+ 	// Sanity checks
+ 	const localUid = await helpers.resolveLocalUid(req.body.object);
+-	if (!localUid) {
++	// uid 0 is a valid target; it represents the application actor
++	if (localUid === null || localUid === undefined) {
+ 		throw new Error('[[error:invalid-uid]]');
+ 	}
+ 
+@@ -68,7 +69,7 @@ inbox.follow = async (req) => {
+ };
+ 
+ inbox.isFollowed = async (actorId, uid) => {
+-	if (actorId.indexOf('@') === -1 || parseInt(uid, 10) <= 0) {
++	if (!actorId || parseInt(uid, 10) < 0) {
+ 		return false;
+ 	}
+ 	return await db.isSortedSetMember(`followersRemote:${uid}`, actorId);
+diff --git a/src/activitypub/index.js b/src/activitypub/index.js
+index 57227a2e20..fc4d5dc6e7 100644
+--- a/src/activitypub/index.js
++++ b/src/activitypub/index.js
+@@ -217,12 +217,18 @@ ActivityPub.send = async (uid, targets, payload) => {
+ 		targets = [targets];
+ 	}
+ 
+-	const userslug = await user.getUserField(uid, 'userslug');
+ 	const inboxes = await ActivityPub.resolveInboxes(uid, targets);
+ 
++	let actor = nconf.get('url');
++	if (parseInt(uid, 10) > 0) {
++		const userslug = await user.getUserField(uid, 'userslug');
++		actor = `${nconf.get('url')}/user/${userslug}`;
++	}
++
+ 	payload = {
+ 		'@context': 'https://www.w3.org/ns/activitystreams',
+-		actor: `${nconf.get('url')}/user/${userslug}`,
++		// uid 0 is the application actor, whose profile lives at the base url
++		actor,
+ 		...payload,
+ 	};
+ 
+diff --git a/src/controllers/activitypub/actors.js b/src/controllers/activitypub/actors.js
+index fecb7941a4..0e152d15a0 100644
+--- a/src/controllers/activitypub/actors.js
++++ b/src/controllers/activitypub/actors.js
+@@ -24,7 +24,7 @@ Actors.application = async function (req, res) {
+ 
+ 		type: 'Application',
+ 		name,
+-		preferredUsername: name,
++		preferredUsername: nconf.get('url_parsed').hostname,
+ 
+ 		publicKey: {
+ 			id: `${nconf.get('url')}#key`,
+diff --git a/src/controllers/well-known.js b/src/controllers/well-known.js
+index 590f546b04..7713c8759a 100644
+--- a/src/controllers/well-known.js
++++ b/src/controllers/well-known.js
+@@ -9,7 +9,7 @@ const Controller = module.exports;
+ 
+ Controller.webfinger = async (req, res) => {
+ 	const { resource } = req.query;
+-	const { host } = nconf.get('url_parsed');
++	const { host, hostname } = nconf.get('url_parsed');
+ 
+ 	if (!resource || !resource.startsWith('acct:') || !resource.endsWith(host)) {
+ 		return res.sendStatus(400);
+@@ -23,18 +23,24 @@ Controller.webfinger = async (req, res) => {
+ 	// Get the slug
+ 	const slug = resource.slice(5, resource.length - (host.length + 1));
+ 
+-	const uid = await user.getUidByUserslug(slug);
+-	if (!uid) {
++	let uid = await user.getUidByUserslug(slug);
++	if (slug === hostname) {
++		uid = 0;
++	} else if (!uid) {
+ 		return res.sendStatus(404);
+ 	}
+ 
+ 	const response = {
+ 		subject: `acct:${slug}@${host}`,
+-		aliases: [
++	};
++
++	if (uid) {
++		response.aliases = [
+ 			`${nconf.get('url')}/uid/${uid}`,
+ 			`${nconf.get('url')}/user/${slug}`,
+-		],
+-		links: [
++		];
++
++		response.links = [
+ 			{
+ 				rel: 'http://webfinger.net/rel/profile-page',
+ 				type: 'text/html',
+@@ -45,8 +51,17 @@ Controller.webfinger = async (req, res) => {
+ 				type: 'application/activity+json',
+ 				href: `${nconf.get('url')}/user/${slug}`, // actor
+ 			},
+-		],
+-	};
++		];
++	} else {
++		response.aliases = [nconf.get('url')];
++		response.links = [
++			{
++				rel: 'self',
++				type: 'application/activity+json',
++				href: nconf.get('url'), // actor
++			},
++		];
++	}
+ 
+ 	res.status(200).json(response);
+ };
+diff --git a/test/activitypub.js b/test/activitypub.js
+index 61388612bf..ec7127c088 100644
+--- a/test/activitypub.js
++++ b/test/activitypub.js
+@@ -237,19 +237,30 @@ describe('ActivityPub integration', () => {
+ 			assert(body.hasOwnProperty('@context'));
+ 			assert(body['@context'].includes('https://www.w3.org/ns/activitystreams'));
+ 
+-			['id', 'url', 'inbox', 'outbox'].forEach((prop) => {
++			['id', 'url', 'inbox', 'outbox', 'name', 'preferredUsername'].forEach((prop) => {
+ 				assert(body.hasOwnProperty(prop));
+ 				assert(body[prop]);
+ 			});
+ 
+ 			assert.strictEqual(body.id, body.url);
+ 			assert.strictEqual(body.type, 'Application');
++			assert.strictEqual(body.name, meta.config.title || 'NodeBB');
++			assert.strictEqual(body.preferredUsername, nconf.get('url_parsed').hostname);
+ 		});
+ 
+ 		it('should contain a `publicKey` property with a public key', async () => {
+ 			assert(body.hasOwnProperty('publicKey'));
+ 			assert(['id', 'owner', 'publicKeyPem'].every(prop => body.publicKey.hasOwnProperty(prop)));
+ 		});
++
++		it('should also have a valid WebFinger response tied to `preferredUsername`', async () => {
++			const { response, body: body2 } = await request.get(`${nconf.get('url')}/.well-known/webfinger?resource=acct:${body.preferredUsername}@${nconf.get('url_parsed').host}`);
++
++			assert.strictEqual(response.statusCode, 200);
++			assert(body2 && body2.aliases && body2.links);
++			assert(body2.aliases.includes(nconf.get('url')));
++			assert(body2.links.some(item => item.rel === 'self' && item.type === 'application/activity+json' && item.href === nconf.get('url')));
++		});
+ 	});
+ 
+ 	describe('http signature signing and verification', () => {

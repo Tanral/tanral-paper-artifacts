@@ -1,0 +1,363 @@
+diff --git a/lib/auth/touchid/api.go b/lib/auth/touchid/api.go
+index bba492944..3c6a4959f 100644
+--- a/lib/auth/touchid/api.go
++++ b/lib/auth/touchid/api.go
+@@ -43,7 +43,8 @@ var (
+ // nativeTID represents the native Touch ID interface.
+ // Implementors must provide a global variable called `native`.
+ type nativeTID interface {
+-	IsAvailable() bool
++	// Diag runs Touch ID diagnostics.
++	Diag() (*DiagResult, error)
+ 
+ 	Register(rpID, user string, userHandle []byte) (*CredentialInfo, error)
+ 	Authenticate(credentialID string, digest []byte) ([]byte, error)
+@@ -72,20 +73,9 @@ type CredentialInfo struct {
+ 	publicKeyRaw []byte
+ }
+ 
+-// IsAvailable returns true if Touch ID is available in the system.
+-// Presently, IsAvailable is hidden behind a somewhat cheap check, so it may be
+-// prone to false positives (for example, a binary compiled with Touch ID
+-// support but not properly signed/notarized).
+-// In case of false positives, other Touch IDs should fail gracefully.
+-func IsAvailable() bool {
+-	// TODO(codingllama): Consider adding more depth to availability checks.
+-	//  They are prone to false positives as it stands.
+-	return native.IsAvailable()
+-}
+-
+ // Register creates a new Secure Enclave-backed biometric credential.
+ func Register(origin string, cc *wanlib.CredentialCreation) (*wanlib.CredentialCreationResponse, error) {
+-	if !native.IsAvailable() {
++	if !IsAvailable() {
+ 		return nil, ErrNotAvailable
+ 	}
+ 
+@@ -303,7 +293,7 @@ func makeAttestationData(ceremony protocol.CeremonyType, origin, rpID string, ch
+ // It returns the assertion response and the user that owns the credential to
+ // sign it.
+ func Login(origin, user string, assertion *wanlib.CredentialAssertion) (*wanlib.CredentialAssertionResponse, string, error) {
+-	if !native.IsAvailable() {
++	if !IsAvailable() {
+ 		return nil, "", ErrNotAvailable
+ 	}
+ 
+diff --git a/lib/auth/touchid/api_darwin.go b/lib/auth/touchid/api_darwin.go
+index 6fb09d169..2175a663a 100644
+--- a/lib/auth/touchid/api_darwin.go
++++ b/lib/auth/touchid/api_darwin.go
+@@ -78,12 +78,6 @@ var native nativeTID = &touchIDImpl{}
+ 
+ type touchIDImpl struct{}
+ 
+-func (touchIDImpl) IsAvailable() bool {
+-	// TODO(codingllama): Write a deeper check that looks at binary
+-	//  signature/entitlements/etc.
+-	return true
+-}
+-
+ func (touchIDImpl) Register(rpID, user string, userHandle []byte) (*CredentialInfo, error) {
+ 	credentialID := uuid.NewString()
+ 	userHandleB64 := base64.RawURLEncoding.EncodeToString(userHandle)
+diff --git a/lib/auth/touchid/api_other.go b/lib/auth/touchid/api_other.go
+index 91440196f..1cd3ca21a 100644
+--- a/lib/auth/touchid/api_other.go
++++ b/lib/auth/touchid/api_other.go
+@@ -21,8 +21,8 @@ var native nativeTID = noopNative{}
+ 
+ type noopNative struct{}
+ 
+-func (noopNative) IsAvailable() bool {
+-	return false
++func (noopNative) Diag() (*DiagResult, error) {
++	return &DiagResult{}, nil
+ }
+ 
+ func (noopNative) Register(rpID, user string, userHandle []byte) (*CredentialInfo, error) {
+diff --git a/lib/auth/touchid/api_test.go b/lib/auth/touchid/api_test.go
+index d25b52424..621a254ed 100644
+--- a/lib/auth/touchid/api_test.go
++++ b/lib/auth/touchid/api_test.go
+@@ -146,8 +146,15 @@ func (f *fakeNative) DeleteCredential(credentialID string) error {
+ 	return errors.New("not implemented")
+ }
+ 
+-func (f *fakeNative) IsAvailable() bool {
+-	return true
++func (f *fakeNative) Diag() (*touchid.DiagResult, error) {
++	return &touchid.DiagResult{
++		HasCompileSupport:       true,
++		HasSignature:            true,
++		HasEntitlements:         true,
++		PassedLAPolicyTest:      true,
++		PassedSecureEnclaveTest: true,
++		IsAvailable:             true,
++	}, nil
+ }
+ 
+ func (f *fakeNative) FindCredentials(rpID, user string) ([]touchid.CredentialInfo, error) {
+diff --git a/lib/auth/touchid/diag.go b/lib/auth/touchid/diag.go
+new file mode 100644
+index 000000000..02da0585c
+--- /dev/null
++++ b/lib/auth/touchid/diag.go
+@@ -0,0 +1,41 @@
++package touchid
++
++import (
++	"github.com/gravitational/trace"
++	log "github.com/sirupsen/logrus"
++)
++
++// DiagResult holds Touch ID diagnostic information.
++type DiagResult struct {
++	// HasCompileSupport is true if the binary was compiled with Touch ID support.
++	HasCompileSupport bool
++	// HasSignature is true if the binary has a valid code signature.
++	HasSignature bool
++	// HasEntitlements is true if the binary has the required entitlements.
++	HasEntitlements bool
++	// PassedLAPolicyTest is true if the LocalAuthentication policy test passed.
++	PassedLAPolicyTest bool
++	// PassedSecureEnclaveTest is true if the Secure Enclave test passed.
++	PassedSecureEnclaveTest bool
++	// IsAvailable is true if Touch ID is available.
++	IsAvailable bool
++}
++
++// Diag runs Touch ID diagnostics and returns the result.
++func Diag() (*DiagResult, error) {
++	res, err := native.Diag()
++	if err != nil {
++		return nil, trace.Wrap(err)
++	}
++	return res, nil
++}
++
++// IsAvailable returns true if Touch ID is available in the system.
++func IsAvailable() bool {
++	res, err := Diag()
++	if err != nil {
++		log.WithError(err).Debug("Touch ID diagnostics failed")
++		return false
++	}
++	return res != nil && res.IsAvailable
++}
+diff --git a/lib/auth/touchid/diag.h b/lib/auth/touchid/diag.h
+new file mode 100644
+index 000000000..cf1e27632
+--- /dev/null
++++ b/lib/auth/touchid/diag.h
+@@ -0,0 +1,17 @@
++#ifndef DIAG_H_
++#define DIAG_H_
++
++// DiagResult holds the result of Touch ID diagnostics.
++typedef struct DiagResult {
++  int has_compile_support;
++  int has_signature;
++  int has_entitlements;
++  int passed_la_policy_test;
++  int passed_secure_enclave_test;
++} DiagResult;
++
++// Diag runs Touch ID diagnostics and fills result.
++// Returns zero on success, non-zero otherwise.
++int Diag(DiagResult *result, char **errOut);
++
++#endif // DIAG_H_
+diff --git a/lib/auth/touchid/diag.m b/lib/auth/touchid/diag.m
+new file mode 100644
+index 000000000..45881e540
+--- /dev/null
++++ b/lib/auth/touchid/diag.m
+@@ -0,0 +1,139 @@
++//go:build touchid
++// +build touchid
++
++#include "diag.h"
++
++#import <Foundation/Foundation.h>
++#import <LocalAuthentication/LocalAuthentication.h>
++#import <Security/Security.h>
++
++#include <limits.h>
++#include <mach-o/dyld.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "common.h"
++
++static NSURL *ExecutableURL(void) {
++  char path[PATH_MAX];
++  uint32_t size = sizeof(path);
++  if (_NSGetExecutablePath(path, &size) != 0) {
++    return nil;
++  }
++
++  char resolved[PATH_MAX];
++  const char *finalPath = path;
++  if (realpath(path, resolved) != NULL) {
++    finalPath = resolved;
++  }
++  return [NSURL fileURLWithPath:[NSString stringWithUTF8String:finalPath]];
++}
++
++static BOOL HasSignature(NSURL *exeURL) {
++  if (exeURL == nil) {
++    return NO;
++  }
++
++  SecStaticCodeRef code = NULL;
++  OSStatus status = SecStaticCodeCreateWithPath(
++      (__bridge CFURLRef)exeURL, kSecCSDefaultFlags, &code);
++  if (code == NULL) {
++    return NO;
++  }
++  if (status != errSecSuccess) {
++    CFRelease(code);
++    return NO;
++  }
++
++  status = SecStaticCodeCheckValidity(code, kSecCSDoNotValidateResources, NULL);
++  CFRelease(code);
++  return status == errSecSuccess;
++}
++
++static BOOL HasEntitlements(NSURL *exeURL) {
++  if (exeURL == nil) {
++    return NO;
++  }
++
++  SecStaticCodeRef code = NULL;
++  OSStatus status = SecStaticCodeCreateWithPath(
++      (__bridge CFURLRef)exeURL, kSecCSDefaultFlags, &code);
++  if (code == NULL) {
++    return NO;
++  }
++  if (status != errSecSuccess) {
++    CFRelease(code);
++    return NO;
++  }
++
++  CFDictionaryRef info = NULL;
++  status = SecCodeCopySigningInformation(code, kSecCSSigningInformation, &info);
++  BOOL hasEntitlements = NO;
++  if (status == errSecSuccess && info != NULL) {
++    CFTypeRef entitlements =
++        CFDictionaryGetValue(info, kSecCodeInfoEntitlementsDict);
++    if (entitlements != NULL &&
++        CFGetTypeID(entitlements) == CFDictionaryGetTypeID()) {
++      NSDictionary *entitlementsDict = (__bridge NSDictionary *)entitlements;
++      NSArray *keychainAccessGroups =
++          entitlementsDict[@"keychain-access-groups"];
++      hasEntitlements =
++          [keychainAccessGroups isKindOfClass:[NSArray class]] &&
++          keychainAccessGroups.count > 0;
++    }
++    CFRelease(info);
++  }
++
++  CFRelease(code);
++  return hasEntitlements;
++}
++
++static BOOL PassedLAPolicyTest(void) {
++  LAContext *ctx = [[LAContext alloc] init];
++  NSError *error = nil;
++  return [ctx canEvaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics
++                          error:&error];
++}
++
++static BOOL PassedSecureEnclaveTest(void) {
++  NSDictionary *attributes = @{
++    (id)kSecAttrKeyType : (id)kSecAttrKeyTypeECSECPrimeRandom,
++    (id)kSecAttrKeySizeInBits : @256,
++    (id)kSecAttrTokenID : (id)kSecAttrTokenIDSecureEnclave,
++    (id)kSecPrivateKeyAttrs : @{
++      (id)kSecAttrIsPermanent : @NO,
++    },
++  };
++
++  CFErrorRef error = NULL;
++  SecKeyRef key =
++      SecKeyCreateRandomKey((__bridge CFDictionaryRef)attributes, &error);
++  if (error != NULL) {
++    CFRelease(error);
++  }
++  if (key == NULL) {
++    return NO;
++  }
++
++  CFRelease(key);
++  return YES;
++}
++
++int Diag(DiagResult *result, char **errOut) {
++  if (result == NULL) {
++    if (errOut != NULL) {
++      *errOut = CopyNSString(@"nil diagnostics result");
++    }
++    return -1;
++  }
++
++  memset(result, 0, sizeof(*result));
++  NSURL *exeURL = ExecutableURL();
++
++  result->has_compile_support = 1;
++  result->has_signature = HasSignature(exeURL) ? 1 : 0;
++  result->has_entitlements = HasEntitlements(exeURL) ? 1 : 0;
++  result->passed_la_policy_test = PassedLAPolicyTest() ? 1 : 0;
++  result->passed_secure_enclave_test = PassedSecureEnclaveTest() ? 1 : 0;
++  return 0;
++}
+diff --git a/lib/auth/touchid/diag_darwin.go b/lib/auth/touchid/diag_darwin.go
+new file mode 100644
+index 000000000..fc1cac1e5
+--- /dev/null
++++ b/lib/auth/touchid/diag_darwin.go
+@@ -0,0 +1,43 @@
++//go:build touchid
++// +build touchid
++
++package touchid
++
++// #cgo CFLAGS: -Wall -xobjective-c -fblocks -fobjc-arc
++// #cgo LDFLAGS: -framework CoreFoundation -framework Foundation -framework LocalAuthentication -framework Security
++// #include <stdlib.h>
++// #include "diag.h"
++import "C"
++
++import (
++	"errors"
++	"unsafe"
++)
++
++func (touchIDImpl) Diag() (*DiagResult, error) {
++	var res C.DiagResult
++	var errMsgC *C.char
++	defer C.free(unsafe.Pointer(errMsgC))
++
++	if rc := C.Diag(&res, &errMsgC); rc != 0 {
++		errMsg := C.GoString(errMsgC)
++		if errMsg == "" {
++			errMsg = "touch ID diagnostics failed"
++		}
++		return nil, errors.New(errMsg)
++	}
++
++	diag := &DiagResult{
++		HasCompileSupport:       true,
++		HasSignature:            res.has_signature != 0,
++		HasEntitlements:         res.has_entitlements != 0,
++		PassedLAPolicyTest:      res.passed_la_policy_test != 0,
++		PassedSecureEnclaveTest: res.passed_secure_enclave_test != 0,
++	}
++	diag.IsAvailable = diag.HasCompileSupport &&
++		diag.HasSignature &&
++		diag.HasEntitlements &&
++		diag.PassedLAPolicyTest &&
++		diag.PassedSecureEnclaveTest
++	return diag, nil
++}

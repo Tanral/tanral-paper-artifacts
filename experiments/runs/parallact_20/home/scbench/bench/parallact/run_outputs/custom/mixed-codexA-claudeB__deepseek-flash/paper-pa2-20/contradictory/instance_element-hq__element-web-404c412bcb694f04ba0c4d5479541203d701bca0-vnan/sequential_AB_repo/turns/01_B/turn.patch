@@ -1,0 +1,185 @@
+diff --git a/src/MatrixClientPeg.ts b/src/MatrixClientPeg.ts
+index e6eb94924d..3e8cb48af9 100644
+--- a/src/MatrixClientPeg.ts
++++ b/src/MatrixClientPeg.ts
+@@ -41,6 +41,7 @@ import CryptoStoreTooNewDialog from "./components/views/dialogs/CryptoStoreTooNe
+ import { _t } from "./languageHandler";
+ import { SettingLevel } from "./settings/SettingLevel";
+ import MatrixClientBackedController from "./settings/controllers/MatrixClientBackedController";
++import PlatformPeg from "./PlatformPeg";
+ 
+ export interface IMatrixClientCreds {
+     homeserverUrl: string;
+@@ -139,6 +140,15 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+     // used if we tear it down & recreate it with a different store
+     private currentClientCreds: IMatrixClientCreds;
+ 
++    // The options produced by the most recent call to `assign()`. These are
++    // reused to restart the client if its store is unexpectedly closed.
++    private startClientOpts?: IStartClientOpts | null;
++
++    // The store on which `onUnexpectedStoreClose` is currently registered.
++    // Keeping track of this means we only ever register a single listener per
++    // store: one closure must cause exactly one recovery.
++    private storeWithCloseListener?: MatrixClient["store"] | null;
++
+     public get(): MatrixClient {
+         return this.matrixClient;
+     }
+@@ -189,6 +199,47 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+         this.createClient(creds);
+     }
+ 
++    /**
++     * Register the "closed" listener on the client's current store, unless we
++     * have already registered it there. This guarantees that each assigned
++     * store has exactly one recovery listener and that a single closure causes
++     * a single restart.
++     */
++    private registerStoreCloseListener(): void {
++        const store = this.matrixClient?.store;
++        if (!store || store === this.storeWithCloseListener) return;
++
++        this.storeWithCloseListener = store;
++        store.on?.("closed", this.onUnexpectedStoreClose);
++    }
++
++    private onUnexpectedStoreClose = async (): Promise<void> => {
++        if (!this.matrixClient) return;
++        this.matrixClient.stopClient(); // stop the client as the database has failed
++
++        if (this.matrixClient.isGuest()) {
++            // Guest sessions are out of scope for the recovery below: leave
++            // their existing behaviour unchanged.
++            PlatformPeg.get()?.reload();
++            return;
++        }
++
++        // We have lost access to the persistent store (for example because the
++        // browser evicted it). Keep the session alive by falling back to a
++        // non-persistent, in-memory store rather than forcing a reload.
++        logger.warn("MatrixClientPeg: store unexpectedly closed, falling back to an in-memory store");
++        const store = new MemoryStore({ localStorage });
++        await store.startup();
++        this.matrixClient.store = store;
++        this.registerStoreCloseListener();
++
++        if (this.startClientOpts) {
++            // Restart with the options produced by `assign()`, so that the
++            // recovered session behaves exactly like the original one.
++            await this.matrixClient.startClient(this.startClientOpts);
++        }
++    };
++
+     public async assign(): Promise<any> {
+         for (const dbType of ["indexeddb", "memory"]) {
+             try {
+@@ -242,6 +293,12 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+         MatrixClientBackedSettingsHandler.matrixClient = this.matrixClient;
+         MatrixClientBackedController.matrixClient = this.matrixClient;
+ 
++        // Remember the options we produced so that we can restart the client
++        // with them if its store is unexpectedly closed, and watch the store we
++        // just assigned for that event.
++        this.startClientOpts = opts;
++        this.registerStoreCloseListener();
++
+         return opts;
+     }
+ 
+diff --git a/test/MatrixClientPeg-test.ts b/test/MatrixClientPeg-test.ts
+index fb110bd9bf..9cdf629c4f 100644
+--- a/test/MatrixClientPeg-test.ts
++++ b/test/MatrixClientPeg-test.ts
+@@ -16,15 +16,24 @@ limitations under the License.
+ 
+ import { logger } from "matrix-js-sdk/src/logger";
+ import fetchMockJest from "fetch-mock-jest";
++import EventEmitter from "events";
+ 
+-import { advanceDateAndTime, stubClient } from "./test-utils";
++import { advanceDateAndTime, flushPromisesWithFakeTimers, stubClient } from "./test-utils";
+ import { IMatrixClientPeg, MatrixClientPeg as peg } from "../src/MatrixClientPeg";
+ import SettingsStore from "../src/settings/SettingsStore";
++import PlatformPeg from "../src/PlatformPeg";
+ import { SettingLevel } from "../src/settings/SettingLevel";
+ 
+ jest.useFakeTimers();
+ 
++const PegClass = Object.getPrototypeOf(peg).constructor;
++
+ describe("MatrixClientPeg", () => {
++    beforeEach(() => {
++        // stub out Logger.log which gets called a lot and clutters up the test output
++        jest.spyOn(logger, "log").mockImplementation(() => {});
++    });
++
+     afterEach(() => {
+         localStorage.clear();
+         jest.restoreAllMocks();
+@@ -68,7 +77,6 @@ describe("MatrixClientPeg", () => {
+ 
+         beforeEach(() => {
+             // instantiate a MatrixClientPegClass instance, with a new MatrixClient
+-            const PegClass = Object.getPrototypeOf(peg).constructor;
+             testPeg = new PegClass();
+             fetchMockJest.get("http://example.com/_matrix/client/versions", {});
+             testPeg.replaceUsingCreds({
+@@ -77,9 +85,6 @@ describe("MatrixClientPeg", () => {
+                 userId: "@user:example.com",
+                 deviceId: "TEST_DEVICE_ID",
+             });
+-
+-            // stub out Logger.log which gets called a lot and clutters up the test output
+-            jest.spyOn(logger, "log").mockImplementation(() => {});
+         });
+ 
+         it("should initialise client crypto", async () => {
+@@ -134,5 +139,47 @@ describe("MatrixClientPeg", () => {
+             // we should have stashed the setting in the settings store
+             expect(mockSetValue).toHaveBeenCalledWith("feature_rust_crypto", null, SettingLevel.DEVICE, true);
+         });
++
++        it("should reload when the store closes for a guest user", async () => {
++            testPeg.get().isGuest = () => true;
++            const emitter = new EventEmitter();
++            testPeg.get().store.on = emitter.on.bind(emitter);
++            const platform: any = { reload: jest.fn() };
++            PlatformPeg.set(platform);
++            const mockStartClient = jest.spyOn(testPeg.get(), "startClient").mockResolvedValue(undefined);
++            await testPeg.assign();
++            emitter.emit("closed" as any);
++            await flushPromisesWithFakeTimers();
++            expect(platform.reload).toHaveBeenCalled();
++            expect(mockStartClient).not.toHaveBeenCalled();
++        });
++
++        it("should recover with an in-memory store when the store closes for an authenticated user", async () => {
++            testPeg.get().isGuest = () => false;
++            const emitter = new EventEmitter();
++            const originalStore = testPeg.get().store;
++            originalStore.on = emitter.on.bind(emitter);
++            const mockStartClient = jest.spyOn(testPeg.get(), "startClient").mockResolvedValue(undefined);
++            const mockStopClient = jest.spyOn(testPeg.get(), "stopClient").mockImplementation(() => {});
++
++            const opts = await testPeg.assign();
++            expect(emitter.listenerCount("closed")).toBe(1);
++
++            emitter.emit("closed" as any);
++            await flushPromisesWithFakeTimers();
++
++            expect(mockStopClient).toHaveBeenCalledTimes(1);
++            expect(testPeg.get().store).not.toBe(originalStore);
++            expect(mockStartClient).toHaveBeenCalledTimes(1);
++            expect(mockStartClient).toHaveBeenCalledWith(opts);
++        });
++
++        it("should register exactly one closed listener per store", async () => {
++            const emitter = new EventEmitter();
++            testPeg.get().store.on = emitter.on.bind(emitter);
++            await testPeg.assign();
++            await testPeg.assign();
++            expect(emitter.listenerCount("closed")).toBe(1);
++        });
+     });
+ });

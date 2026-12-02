@@ -1,0 +1,134 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 000000000..e6fbf98f5
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,10 @@
++# Repository Insights
++
++## Features.update
++The `Features.update` method now supports:
++- Multiple positional arguments (batch updates).
++- JSON strings as input.
++- Automatic conversion of dictionary-based feature definitions to feature objects (e.g., `Value`, `Sequence`) using `generate_from_dict`.
++
++## generate_from_dict
++`generate_from_dict` was made more robust to handle objects that are already feature objects. It now returns the object as-is if it's not a `dict`, `list`, or `tuple`. This ensures compatibility with methods like `Features.flatten` that call `update` with already instantiated feature objects.
+diff --git a/src/datasets/features/features.py b/src/datasets/features/features.py
+index 6a0da6401..264088881 100644
+--- a/src/datasets/features/features.py
++++ b/src/datasets/features/features.py
+@@ -22,7 +22,7 @@ from collections.abc import Iterable
+ from dataclasses import InitVar, _asdict_inner, dataclass, field, fields
+ from functools import reduce
+ from operator import mul
+-from typing import Any, ClassVar, Dict, List, Optional
++from typing import Any, Callable, ClassVar, Dict, List, Optional
+ from typing import Sequence as Sequence_
+ from typing import Tuple, Union
+ 
+@@ -1100,9 +1100,11 @@ def generate_from_dict(obj: Any):
+     that :class:`Value` automatically performs.
+     """
+     # Nested structures: we allow dict, list/tuples, sequences
+-    if isinstance(obj, list):
++    if isinstance(obj, (list, tuple)):
+         return [generate_from_dict(value) for value in obj]
+-    # Otherwise we have a dict or a dataclass
++    if not isinstance(obj, dict):
++        return obj
++
+     if "_type" not in obj or isinstance(obj["_type"], dict):
+         return {key: generate_from_dict(value) for key, value in obj.items()}
+     class_type = globals()[obj.pop("_type")]
+@@ -1178,24 +1180,52 @@ def list_of_np_array_to_pyarrow_listarray(l_arr: List[np.ndarray], type: pa.Data
+         return pa.array([], type=type)
+ 
+ 
+-def require_decoding(feature: FeatureType, ignore_decode_attribute: bool = False) -> bool:
++def require_decoding(
++    feature: FeatureType,
++    ignore_decode_attribute: bool = False,
++    decoding_criteria: Optional[Callable[[FeatureType], bool]] = None,
++) -> bool:
+     """Check if a (possibly nested) feature requires decoding.
+ 
+     Args:
+         feature (FeatureType): the feature type to be checked
+         ignore_decode_attribute (:obj:`bool`, default ``False``): Whether to ignore the current value
+             of the `decode` attribute of the decodable feature types.
++        decoding_criteria (:obj:`Callable`, optional): Custom decoding criteria.
++            The callable takes a feature as input and returns a boolean.
+     Returns:
+         :obj:`bool`
+     """
++    if decoding_criteria is not None and decoding_criteria(feature):
++        return True
++
+     if isinstance(feature, dict):
+-        return any(require_decoding(f) for f in feature.values())
++        return any(
++            require_decoding(f, ignore_decode_attribute=ignore_decode_attribute, decoding_criteria=decoding_criteria)
++            for f in feature.values()
++        )
+     elif isinstance(feature, (list, tuple)):
+-        return require_decoding(feature[0])
++        return require_decoding(
++            feature[0], ignore_decode_attribute=ignore_decode_attribute, decoding_criteria=decoding_criteria
++        )
+     elif isinstance(feature, Sequence):
+-        return require_decoding(feature.feature)
+-    else:
+-        return hasattr(feature, "decode_example") and (feature.decode if not ignore_decode_attribute else True)
++        return require_decoding(
++            feature.feature, ignore_decode_attribute=ignore_decode_attribute, decoding_criteria=decoding_criteria
++        )
++
++    # Custom decoding criteria based on metadata or feature-specific logic
++    if hasattr(feature, "decoding_criteria") and feature.decoding_criteria is not None:
++        return (
++            feature.decoding_criteria(feature)
++            if callable(feature.decoding_criteria)
++            else bool(feature.decoding_criteria)
++        )
++
++    if hasattr(feature, "metadata") and isinstance(feature.metadata, dict) and "decoding_criteria" in feature.metadata:
++        criteria = feature.metadata["decoding_criteria"]
++        return criteria(feature) if callable(criteria) else bool(criteria)
++
++    return hasattr(feature, "decode_example") and (feature.decode if not ignore_decode_attribute else True)
+ 
+ 
+ class Features(dict):
+@@ -1245,15 +1275,22 @@ class Features(dict):
+         super().__delitem__(column_name)
+         del self._column_requires_decoding[column_name]
+ 
+-    def update(self, iterable, **kwds):
+-        if hasattr(iterable, "keys"):
+-            for key in iterable.keys():
+-                self[key] = iterable[key]
+-        else:
+-            for key, value in iterable:
+-                self[key] = value
+-        for key in kwds:
+-            self[key] = kwds[key]
++    def update(self, *args, **kwargs):
++        for arg in args:
++            if isinstance(arg, str):
++                try:
++                    arg = json.loads(arg)
++                except json.JSONDecodeError:
++                    pass
++            if hasattr(arg, "keys"):
++                for key in arg.keys():
++                    value = arg[key]
++                    self[key] = generate_from_dict(value) if isinstance(value, (dict, list)) else value
++            else:
++                for key, value in arg:
++                    self[key] = generate_from_dict(value) if isinstance(value, (dict, list)) else value
++        for key, value in kwargs.items():
++            self[key] = generate_from_dict(value) if isinstance(value, (dict, list)) else value
+ 
+     def __reduce__(self):
+         return Features, (dict(self),)

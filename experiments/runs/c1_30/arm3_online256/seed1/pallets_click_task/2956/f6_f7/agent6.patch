@@ -1,0 +1,437 @@
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..e2c118b 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -1196,6 +1196,64 @@ class Command:
+         for param in iter_params_for_processing(param_order, self.get_params(ctx)):
+             value, args = param.handle_parse_result(ctx, opts, args)
+ 
++        # Second pass for dynamic defaults
++        for param in self.get_params(ctx):
++            if not isinstance(param, Option) or not isinstance(param.default, dict):
++                continue
++
++            source = ctx.get_parameter_source(param.name)
++
++            if source != ParameterSource.DEFAULT:
++                continue
++
++            new_default = None
++
++            for source_opt_name, mapping in param.default.items():
++                source_value = None
++                found = False
++                c: Context | None = ctx
++
++                while c is not None:
++                    for p in c.command.get_params(c):
++                        if source_opt_name in p.opts:
++                            if p.name in c.params:
++                                source_value = c.params[p.name]
++                                found = True
++                                break
++
++                    if found:
++                        break
++
++                    c = c.parent
++
++                if not found:
++                    continue
++
++                if source_value is True:
++                    source_value_str = "True"
++                elif source_value is False:
++                    source_value_str = "False"
++                else:
++                    source_value_str = str(source_value)
++
++                if source_value_str in mapping:
++                    new_default = mapping[source_value_str]
++
++            if new_default is not None:
++                try:
++                    processed_value = param.process_value(ctx, new_default)
++                except Exception:
++                    if not ctx.resilient_parsing:
++                        raise
++
++                    processed_value = None
++
++                if param.expose_value:
++                    ctx.params[param.name] = processed_value  # type: ignore
++            else:
++                if param.expose_value:
++                    ctx.params[param.name] = None  # type: ignore
++
+         if args and not ctx.allow_extra_args and not ctx.resilient_parsing:
+             ctx.fail(
+                 ngettext(
+@@ -2413,7 +2471,12 @@ class Parameter:
+             ctx.set_parameter_source(self.name, source)  # type: ignore
+ 
+             try:
+-                value = self.process_value(ctx, value)
++                if not (
++                    self.param_type_name == "option"
++                    and isinstance(self.default, dict)
++                    and source == ParameterSource.DEFAULT
++                ):
++                    value = self.process_value(ctx, value)
+             except Exception:
+                 if not ctx.resilient_parsing:
+                     raise
+@@ -2548,12 +2611,23 @@ class Option(Parameter):
+         hidden: bool = False,
+         show_choices: bool = True,
+         show_envvar: bool = False,
++        conflicts_with: cabc.Sequence[str] | None = None,
+         deprecated: bool | str = False,
+         **attrs: t.Any,
+     ) -> None:
+         if help:
+             help = inspect.cleandoc(help)
+ 
++        default = attrs.get("default")
++
++        if isinstance(default, dict):
++            for k, v in default.items():
++                if not isinstance(k, str):
++                    raise TypeError("Dynamic default keys must be strings")
++
++                if not isinstance(v, dict):
++                    raise TypeError("Dynamic default values must be dictionaries")
++
+         default_is_missing = "default" not in attrs
+         super().__init__(
+             param_decls, type=type, multiple=multiple, deprecated=deprecated, **attrs
+@@ -2636,6 +2710,7 @@ class Option(Parameter):
+         self.show_default = show_default
+         self.show_choices = show_choices
+         self.show_envvar = show_envvar
++        self.conflicts_with = list(conflicts_with or [])
+ 
+         if __debug__:
+             if deprecated and prompt:
+@@ -2671,9 +2746,69 @@ class Option(Parameter):
+             flag_value=self.flag_value,
+             count=self.count,
+             hidden=self.hidden,
++            conflicts_with=self.conflicts_with,
+         )
+         return info_dict
+ 
++    def handle_parse_result(
++        self, ctx: Context, opts: cabc.Mapping[str, t.Any], args: list[str]
++    ) -> tuple[t.Any, list[str]]:
++        value, args = super().handle_parse_result(ctx, opts, args)
++
++        if ctx.resilient_parsing:
++            return value, args
++
++        source = ctx.get_parameter_source(self.name)
++
++        if source not in (ParameterSource.COMMANDLINE, ParameterSource.PROMPT):
++            return value, args
++
++        # Check if this option conflicts with other options.
++        for other_name in self.conflicts_with:
++            other_source = ctx.get_parameter_source(other_name)
++
++            if (
++                other_name in opts
++                or other_source in (ParameterSource.COMMANDLINE, ParameterSource.PROMPT)
++            ):
++                other_param = next(p for p in ctx.command.params if p.name == other_name)
++                raise UsageError(
++                    _(
++                        "Option {option1} cannot be used together with"
++                        " {option2}."
++                    ).format(
++                        option1=self.get_error_hint(ctx),
++                        option2=other_param.get_error_hint(ctx),
++                    ),
++                    ctx=ctx,
++                )
++
++        # Check if other options conflict with this option.
++        for param in ctx.command.params:
++            if (
++                param is not self
++                and isinstance(param, Option)
++                and self.name in param.conflicts_with
++            ):
++                other_source = ctx.get_parameter_source(param.name)
++
++                if (
++                    param.name in opts
++                    or other_source in (ParameterSource.COMMANDLINE, ParameterSource.PROMPT)
++                ):
++                    raise UsageError(
++                        _(
++                            "Option {option1} cannot be used together with"
++                            " {option2}."
++                        ).format(
++                            option1=self.get_error_hint(ctx),
++                            option2=param.get_error_hint(ctx),
++                        ),
++                        ctx=ctx,
++                    )
++
++        return value, args
++
+     def get_error_hint(self, ctx: Context) -> str:
+         result = super().get_error_hint(ctx)
+         if self.show_envvar:
+@@ -2866,7 +3001,9 @@ class Option(Parameter):
+                 default_string = f"({self.show_default})"
+             elif isinstance(default_value, (list, tuple)):
+                 default_string = ", ".join(str(d) for d in default_value)
+-            elif inspect.isfunction(default_value):
++            elif inspect.isfunction(default_value) or isinstance(
++                self.default, dict
++            ):
+                 default_string = _("(dynamic)")
+             elif self.is_bool_flag and self.secondary_opts:
+                 # For boolean flags that have distinct True/False opts,
+diff --git a/src/click/types.py b/src/click/types.py
+index 684cb3b..a013ab2 100644
+--- a/src/click/types.py
++++ b/src/click/types.py
+@@ -1163,3 +1163,4 @@ class OptionHelpExtra(t.TypedDict, total=False):
+     default: str
+     range: str
+     required: str
++    conflicts_with: cabc.Sequence[str]
+diff --git a/tests/test_conflicts_with.py b/tests/test_conflicts_with.py
+new file mode 100644
+index 0000000..af32d57
+--- /dev/null
++++ b/tests/test_conflicts_with.py
+@@ -0,0 +1,97 @@
++import click
++import pytest
++from click.testing import CliRunner
++
++def test_conflicts_with_basic():
++    @click.command()
++    @click.option("--a", conflicts_with=["b"])
++    @click.option("--b", conflicts_with=["a"])
++    def cli(a, b):
++        click.echo(f"a={a}, b={b}")
++
++    runner = CliRunner()
++    
++    # Only a
++    result = runner.invoke(cli, ["--a", "1"])
++    assert result.exit_code == 0
++    assert "a=1, b=None" in result.output
++
++    # Only b
++    result = runner.invoke(cli, ["--b", "2"])
++    assert result.exit_code == 0
++    assert "a=None, b=2" in result.output
++
++    # Both
++    result = runner.invoke(cli, ["--a", "1", "--b", "2"])
++    assert result.exit_code != 0
++    assert "Option '--a' cannot be used together with '--b'." in result.output
++
++def test_conflicts_with_one_way():
++    @click.command()
++    @click.option("--a", conflicts_with=["b"])
++    @click.option("--b")
++    def cli(a, b):
++        click.echo(f"a={a}, b={b}")
++
++    runner = CliRunner()
++    
++    result = runner.invoke(cli, ["--a", "1", "--b", "2"])
++    assert result.exit_code != 0
++    # Here --a is processed first, it doesn't see --b in ctx.sources yet, but it should see it in opts
++    # or if --b is processed first, it doesn't have conflicts_with.
++    # Actually, in my implementation, handle_parse_result checks if other_name in opts.
++    assert "Option '--a' cannot be used together with '--b'." in result.output
++
++def test_conflicts_with_multiple():
++    @click.command()
++    @click.option("--json", is_flag=True, conflicts_with=["xml", "yaml"])
++    @click.option("--xml", is_flag=True, conflicts_with=["json", "yaml"])
++    @click.option("--yaml", is_flag=True, conflicts_with=["json", "xml"])
++    def cli(json, xml, yaml):
++        pass
++
++    runner = CliRunner()
++    result = runner.invoke(cli, ["--json", "--xml"])
++    assert result.exit_code != 0
++    assert "Option '--json' cannot be used together with '--xml'." in result.output
++
++def test_conflicts_with_source_handling():
++    @click.command()
++    @click.option("--a", conflicts_with=["b"])
++    @click.option("--b", envvar="B_VAR")
++    def cli(a, b):
++        click.echo(f"a={a}, b={b}")
++
++    runner = CliRunner()
++    
++    # a on command line, b via env var -> should NOT conflict
++    result = runner.invoke(cli, ["--a", "1"], env={"B_VAR": "2"})
++    assert result.exit_code == 0
++    assert "a=1, b=2" in result.output
++
++    # both on command line -> should conflict
++    result = runner.invoke(cli, ["--a", "1", "--b", "2"])
++    assert result.exit_code != 0
++
++def test_conflicts_with_prompt():
++    @click.command()
++    @click.option("--a", conflicts_with=["b"])
++    @click.option("--b", prompt=True)
++    def cli(a, b):
++        click.echo(f"a={a}, b={b}")
++
++    runner = CliRunner()
++    
++    # a on command line, b prompted
++    result = runner.invoke(cli, ["--a", "1"], input="2\n")
++    assert result.exit_code != 0
++    assert "Option '--b' cannot be used together with '--a'." in result.output
++
++def test_to_info_dict():
++    opt = click.Option(["--a"], conflicts_with=["b"])
++    info = opt.to_info_dict()
++    assert info["conflicts_with"] == ["b"]
++
++    opt2 = click.Option(["--b"])
++    info2 = opt2.to_info_dict()
++    assert info2["conflicts_with"] == []
+diff --git a/tests/test_dynamic_defaults.py b/tests/test_dynamic_defaults.py
+new file mode 100644
+index 0000000..80e30ed
+--- /dev/null
++++ b/tests/test_dynamic_defaults.py
+@@ -0,0 +1,95 @@
++import click
++import pytest
++from click.testing import CliRunner
++
++def test_basic_dynamic_default():
++    @click.command()
++    @click.option("--protocol", type=click.Choice(["http", "https"]), default="http")
++    @click.option("--port", default={"--protocol": {"http": 80, "https": 443}}, type=int)
++    def serve(protocol, port):
++        click.echo(f"{protocol}://localhost:{port}")
++
++    runner = CliRunner()
++    
++    # Default protocol is http, so port should be 80
++    result = runner.invoke(serve, [])
++    assert result.exit_code == 0
++    assert result.output.strip() == "http://localhost:80"
++
++    # Explicit protocol https, port should be 443
++    result = runner.invoke(serve, ["--protocol", "https"])
++    assert result.exit_code == 0
++    assert result.output.strip() == "https://localhost:443"
++
++    # Explicit port should override dynamic default
++    result = runner.invoke(serve, ["--protocol", "https", "--port", "8080"])
++    assert result.exit_code == 0
++    assert result.output.strip() == "https://localhost:8080"
++
++def test_multiple_dependencies():
++    @click.command()
++    @click.option("--env", type=click.Choice(["dev", "staging", "prod"]), default="dev")
++    @click.option("--debug", is_flag=True)
++    @click.option(
++        "--log-level",
++        default={
++            "--env": {"dev": "DEBUG", "staging": "INFO", "prod": "ERROR"},
++            "--debug": {"True": "DEBUG"},
++        },
++    )
++    def deploy(env, debug, log_level):
++        click.echo(f"env={env}, debug={debug}, log_level={log_level}")
++
++    runner = CliRunner()
++
++    # env=dev, debug=False -> log_level=DEBUG (from env)
++    result = runner.invoke(deploy, [])
++    assert result.output.strip() == "env=dev, debug=False, log_level=DEBUG"
++
++    # env=prod, debug=False -> log_level=ERROR (from env)
++    result = runner.invoke(deploy, ["--env", "prod"])
++    assert result.output.strip() == "env=prod, debug=False, log_level=ERROR"
++
++    # env=prod, debug=True -> log_level=DEBUG (from debug, which takes precedence)
++    result = runner.invoke(deploy, ["--env", "prod", "--debug"])
++    assert result.output.strip() == "env=prod, debug=True, log_level=DEBUG"
++
++def test_no_match_fallback():
++    @click.command()
++    @click.option("--env", default="unknown")
++    @click.option("--port", default={"--env": {"dev": 80, "prod": 443}})
++    def serve(env, port):
++        click.echo(f"env={env}, port={port}")
++
++    runner = CliRunner()
++    result = runner.invoke(serve, [])
++    assert result.output.strip() == "env=unknown, port=None"
++
++def test_validation_errors():
++    with pytest.raises(TypeError, match="Dynamic default keys must be strings"):
++        click.Option(["--port"], default={1: {"http": 80}})
++    
++    with pytest.raises(TypeError, match="Dynamic default values must be dictionaries"):
++        click.Option(["--port"], default={"--protocol": 80})
++
++def test_help_text():
++    @click.command()
++    @click.option("--protocol", default="http")
++    @click.option("--port", default={"--protocol": {"http": 80}}, show_default=True)
++    def serve(protocol, port):
++        pass
++
++    runner = CliRunner()
++    result = runner.invoke(serve, ["--help"])
++    assert "[default: (dynamic)]" in result.output
++
++def test_env_var_integration():
++    @click.command()
++    @click.option("--protocol", envvar="PROTOCOL", default="http")
++    @click.option("--port", default={"--protocol": {"http": 80, "https": 443}}, type=int)
++    def serve(protocol, port):
++        click.echo(f"{protocol}://localhost:{port}")
++
++    runner = CliRunner()
++    result = runner.invoke(serve, [], env={"PROTOCOL": "https"})
++    assert result.output.strip() == "https://localhost:443"
+diff --git a/tests/test_info_dict.py b/tests/test_info_dict.py
+index 20fe68c..a62646f 100644
+--- a/tests/test_info_dict.py
++++ b/tests/test_info_dict.py
+@@ -25,6 +25,7 @@ HELP_OPTION = (
+         "flag_value": True,
+         "count": False,
+         "hidden": False,
++        "conflicts_with": [],
+     },
+ )
+ NAME_ARGUMENT = (
+@@ -61,6 +62,7 @@ NUMBER_OPTION = (
+         "flag_value": None,
+         "count": False,
+         "hidden": False,
++        "conflicts_with": [],
+     },
+ )
+ HELLO_COMMAND = (
+@@ -202,6 +204,7 @@ HELLO_GROUP = (
+                 "flag_value": True,
+                 "count": False,
+                 "hidden": False,
++                "conflicts_with": [],
+             },
+             id="Flag Option",
+         ),

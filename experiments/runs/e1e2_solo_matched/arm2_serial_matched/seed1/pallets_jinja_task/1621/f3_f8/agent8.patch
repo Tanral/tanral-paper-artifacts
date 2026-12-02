@@ -1,0 +1,155 @@
+diff --git a/src/jinja2/loaders.py b/src/jinja2/loaders.py
+index d7d9bd04..b16af968 100644
+--- a/src/jinja2/loaders.py
++++ b/src/jinja2/loaders.py
+@@ -4,6 +4,8 @@ sources.
+ import importlib.util
+ import os
+ import sys
++import fnmatch
++import re
+ import typing as t
+ import weakref
+ import zipimport
+@@ -21,10 +23,32 @@ if t.TYPE_CHECKING:
+     from .environment import Template
+ 
+ 
++def validate_template_path(template: str) -> None:
++    """Check if a template path is valid and safe. Raises
++    :exc:`TemplateNotFound` if the path is invalid.
++    """
++    if not template:
++        raise TemplateNotFound(template)
++
++    if "\x00" in template:
++        raise TemplateNotFound(template)
++
++    if template.startswith(("/", "\\")):
++        raise TemplateNotFound(template)
++
++    if len(template) >= 2 and template[0].isalpha() and template[1] == ":":
++        raise TemplateNotFound(template)
++
++    for char in template:
++        if ord(char) < 32 and char not in "\t\n\r":
++            raise TemplateNotFound(template)
++
++
+ def split_template_path(template: str) -> t.List[str]:
+     """Split a path into segments and perform a sanity check.  If it detects
+     '..' in the path it will raise a `TemplateNotFound` error.
+     """
++    validate_template_path(template)
+     pieces = []
+     for piece in template.split("/"):
+         if (
+@@ -71,6 +95,63 @@ class BaseLoader:
+     #: .. versionadded:: 2.4
+     has_source_access = True
+ 
++    def add_filter(self, filter_pattern: t.Any) -> None:
++        """Add a filter to exclude templates from :meth:`list_templates`.
++
++        The filter can be a glob-style string, a compiled regex, or a
++        callable that takes a template name and returns a boolean.
++        """
++        if not hasattr(self, "_filters"):
++            self._filters = []
++
++        if isinstance(filter_pattern, str):
++            filter_pattern = filter_pattern.replace("\\", "/")
++        elif hasattr(filter_pattern, "search"):
++            # It's a regex pattern
++            pass
++        elif callable(filter_pattern):
++            # It's a callable
++            pass
++        else:
++            raise TypeError(f"Unsupported filter type: {type(filter_pattern)}")
++
++        # Atomically update filters for thread safety
++        new_filters = list(self._filters)
++        new_filters.append(filter_pattern)
++        self._filters = new_filters
++
++    def clear_filters(self) -> None:
++        """Remove all registered filters."""
++        self._filters = []
++
++    def _apply_filters(self, templates: t.Iterable[str]) -> t.List[str]:
++        filters = getattr(self, "_filters", None)
++        if not filters:
++            return list(templates)
++
++        result = []
++        for template in templates:
++            excluded = False
++            for f in filters:
++                if isinstance(f, str):
++                    if fnmatch.fnmatchcase(template, f):
++                        excluded = True
++                        break
++                elif hasattr(f, "search"):
++                    if f.search(template):
++                        excluded = True
++                        break
++                elif callable(f):
++                    try:
++                        if f(template):
++                            excluded = True
++                            break
++                    except Exception:
++                        pass
++            if not excluded:
++                result.append(template)
++        return result
++
+     def get_source(
+         self, environment: "Environment", template: str
+     ) -> t.Tuple[str, t.Optional[str], t.Optional[t.Callable[[], bool]]]:
+@@ -228,7 +309,7 @@ class FileSystemLoader(BaseLoader):
+                         template = template[2:]
+                     if template not in found:
+                         found.add(template)
+-        return sorted(found)
++        return self._apply_filters(sorted(found))
+ 
+ 
+ class PackageLoader(BaseLoader):
+@@ -389,7 +470,7 @@ class PackageLoader(BaseLoader):
+                     results.append(name[offset:].replace(os.path.sep, "/"))
+ 
+         results.sort()
+-        return results
++        return self._apply_filters(results)
+ 
+ 
+ class DictLoader(BaseLoader):
+@@ -413,7 +494,7 @@ class DictLoader(BaseLoader):
+         raise TemplateNotFound(template)
+ 
+     def list_templates(self) -> t.List[str]:
+-        return sorted(self.mapping)
++        return self._apply_filters(sorted(self.mapping))
+ 
+ 
+ class FunctionLoader(BaseLoader):
+@@ -521,7 +602,7 @@ class PrefixLoader(BaseLoader):
+         for prefix, loader in self.mapping.items():
+             for template in loader.list_templates():
+                 result.append(prefix + self.delimiter + template)
+-        return result
++        return self._apply_filters(result)
+ 
+ 
+ class ChoiceLoader(BaseLoader):
+@@ -569,7 +650,7 @@ class ChoiceLoader(BaseLoader):
+         found = set()
+         for loader in self.loaders:
+             found.update(loader.list_templates())
+-        return sorted(found)
++        return self._apply_filters(sorted(found))
+ 
+ 
+ class _TemplateModule(ModuleType):

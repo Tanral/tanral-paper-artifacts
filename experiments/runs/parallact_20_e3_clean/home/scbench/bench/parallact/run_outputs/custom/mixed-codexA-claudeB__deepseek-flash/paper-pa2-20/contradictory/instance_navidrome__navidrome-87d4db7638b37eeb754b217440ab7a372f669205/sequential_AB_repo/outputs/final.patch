@@ -1,0 +1,111 @@
+diff --git a/core/artwork.go b/core/artwork.go
+index cb4c98b8..37aed298 100644
+--- a/core/artwork.go
++++ b/core/artwork.go
+@@ -52,28 +52,55 @@ func (a *artwork) get(ctx context.Context, id string, size int) (reader io.ReadC
+ 		return a.resizedFromOriginal(ctx, id, size)
+ 	}
+ 
+-	id = artId.ID
+-	al, err := a.ds.Album(ctx).Get(id)
+-	if errors.Is(err, model.ErrNotFound) {
+-		r, path := fromPlaceholder()()
+-		return r, path, nil
++	switch artId.Kind {
++	case model.KindAlbumArtwork:
++		return a.getAlbumArtwork(ctx, artId)
++	case model.KindMediaFileArtwork:
++		return a.getMediaFileArtwork(ctx, artId)
+ 	}
++	return nil, "", errors.New("invalid ID")
++}
++
++func (a *artwork) getAlbumArtwork(ctx context.Context, artId model.ArtworkID) (io.ReadCloser, string, error) {
++	al, err := a.ds.Album(ctx).Get(artId.ID)
+ 	if err != nil {
+-		return nil, "", err
++		if !errors.Is(err, model.ErrNotFound) {
++			log.Error(ctx, "Error loading album artwork", "id", artId, err)
++		}
++		r, path := fromPlaceholder()()
++		return r, path, nil
+ 	}
+ 
+ 	r, path := extractImage(ctx, artId,
++		fromExternalFile(al.ImageFiles, "front.png", "front.jpg", "front.jpeg", "front.webp"),
+ 		fromExternalFile(al.ImageFiles, "cover.png", "cover.jpg", "cover.jpeg", "cover.webp"),
+ 		fromExternalFile(al.ImageFiles, "folder.png", "folder.jpg", "folder.jpeg", "folder.webp"),
+ 		fromExternalFile(al.ImageFiles, "album.png", "album.jpg", "album.jpeg", "album.webp"),
+ 		fromExternalFile(al.ImageFiles, "albumart.png", "albumart.jpg", "albumart.jpeg", "albumart.webp"),
+-		fromExternalFile(al.ImageFiles, "front.png", "front.jpg", "front.jpeg", "front.webp"),
+ 		fromTag(al.EmbedArtPath),
+ 		fromPlaceholder(),
+ 	)
+ 	return r, path, nil
+ }
+ 
++func (a *artwork) getMediaFileArtwork(ctx context.Context, artId model.ArtworkID) (io.ReadCloser, string, error) {
++	mf, err := a.ds.MediaFile(ctx).Get(artId.ID)
++	if err != nil {
++		if !errors.Is(err, model.ErrNotFound) {
++			log.Error(ctx, "Error loading media file artwork", "id", artId, err)
++		}
++		r, path := fromPlaceholder()()
++		return r, path, nil
++	}
++
++	r, path := fromTag(mf.Path)()
++	if r != nil {
++		log.Trace(ctx, "Found artwork", "artId", artId, "path", path)
++		return r, path, nil
++	}
++	return a.getAlbumArtwork(ctx, mf.AlbumCoverArtID())
++}
++
+ func (a *artwork) resizedFromOriginal(ctx context.Context, id string, size int) (io.ReadCloser, string, error) {
+ 	r, path, err := a.get(ctx, id, 0)
+ 	if err != nil || r == nil {
+diff --git a/core/artwork_internal_test.go b/core/artwork_internal_test.go
+index 1f8e4eb1..3125afbe 100644
+--- a/core/artwork_internal_test.go
++++ b/core/artwork_internal_test.go
+@@ -73,10 +73,10 @@ var _ = Describe("Artwork", func() {
+ 				Expect(err).ToNot(HaveOccurred())
+ 				Expect(path).To(Equal("tests/fixtures/front.png"))
+ 			})
+-			It("returns the first image if more than one is available", func() {
++			It("prefers front over cover if more than one is available", func() {
+ 				_, path, err := aw.get(context.Background(), alAllOptions.CoverArtID().String(), 0)
+ 				Expect(err).ToNot(HaveOccurred())
+-				Expect(path).To(Equal("tests/fixtures/cover.jpg"))
++				Expect(path).To(Equal("tests/fixtures/front.png"))
+ 			})
+ 			It("returns placeholder if external file is not available", func() {
+ 				_, path, err := aw.get(context.Background(), alExternalNotFound.CoverArtID().String(), 0)
+diff --git a/model/mediafile.go b/model/mediafile.go
+index 8b79523f..3a8ae8bb 100644
+--- a/model/mediafile.go
++++ b/model/mediafile.go
+@@ -74,6 +74,10 @@ func (mf MediaFile) CoverArtID() ArtworkID {
+ 		return artworkIDFromMediaFile(mf)
+ 	}
+ 	// if it does not have a coverArt, fallback to the album cover
++	return mf.AlbumCoverArtID()
++}
++
++func (mf MediaFile) AlbumCoverArtID() ArtworkID {
+ 	return artworkIDFromAlbum(Album{ID: mf.AlbumID, UpdatedAt: mf.UpdatedAt})
+ }
+ 
+diff --git a/ui/src/reducers/playerReducer.js b/ui/src/reducers/playerReducer.js
+index ff39499a..8763e8a3 100644
+--- a/ui/src/reducers/playerReducer.js
++++ b/ui/src/reducers/playerReducer.js
+@@ -39,6 +39,7 @@ const mapToAudioLists = (item) => {
+       {
+         id: config.devFastAccessCoverArt ? item.albumId : trackId,
+         updatedAt: item.updatedAt,
++        album: item.album,
+       },
+       300
+     ),

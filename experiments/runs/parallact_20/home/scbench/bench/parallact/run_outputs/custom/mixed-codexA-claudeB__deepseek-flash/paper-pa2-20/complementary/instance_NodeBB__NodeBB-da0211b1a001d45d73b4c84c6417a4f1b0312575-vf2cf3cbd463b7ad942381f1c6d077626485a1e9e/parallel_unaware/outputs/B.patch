@@ -1,0 +1,79 @@
+diff --git a/src/activitypub/helpers.js b/src/activitypub/helpers.js
+index fefeb8be06..60695b918d 100644
+--- a/src/activitypub/helpers.js
++++ b/src/activitypub/helpers.js
+@@ -94,12 +94,30 @@ Helpers.resolveLocalUid = async (input) => {
+ 		const { host, pathname } = new URL(input);
+ 
+ 		if (host === nconf.get('url_parsed').host) {
+-			slug = pathname.replace(nconf.get('relative_path'), '').split('/').filter(Boolean)[1];
++			const [type, value] = pathname.replace(nconf.get('relative_path'), '').split('/').filter(Boolean);
++
++			// The base site URL represents the application actor (uid 0)
++			if (!type) {
++				return 0;
++			}
++
++			if (type !== 'user') {
++				return null;
++			}
++
++			slug = value;
+ 		} else {
+ 			throw new Error('[[error:activitypub.invalid-id]]');
+ 		}
+ 	} else if (input.indexOf('@') !== -1) { // Webfinger
+ 		([slug] = input.replace(/^acct:/, '').split('@'));
++
++		// The application actor is also addressable via a hostname-style
++		// local account identifier (e.g. `hostname@host`)
++		const { hostname, host } = nconf.get('url_parsed');
++		if (slug === hostname || slug === host) {
++			return 0;
++		}
+ 	} else {
+ 		throw new Error('[[error:activitypub.invalid-id]]');
+ 	}
+diff --git a/src/activitypub/inbox.js b/src/activitypub/inbox.js
+index 9434c29688..c6e538516c 100644
+--- a/src/activitypub/inbox.js
++++ b/src/activitypub/inbox.js
+@@ -38,7 +38,7 @@ inbox.update = async (req) => {
+ inbox.follow = async (req) => {
+ 	// Sanity checks
+ 	const localUid = await helpers.resolveLocalUid(req.body.object);
+-	if (!localUid) {
++	if (localUid === null || localUid === undefined) {
+ 		throw new Error('[[error:invalid-uid]]');
+ 	}
+ 
+@@ -68,7 +68,7 @@ inbox.follow = async (req) => {
+ };
+ 
+ inbox.isFollowed = async (actorId, uid) => {
+-	if (actorId.indexOf('@') === -1 || parseInt(uid, 10) <= 0) {
++	if (!actorId || parseInt(uid, 10) < 0 || Number.isNaN(parseInt(uid, 10))) {
+ 		return false;
+ 	}
+ 	return await db.isSortedSetMember(`followersRemote:${uid}`, actorId);
+diff --git a/src/activitypub/index.js b/src/activitypub/index.js
+index 57227a2e20..898b8572b1 100644
+--- a/src/activitypub/index.js
++++ b/src/activitypub/index.js
+@@ -217,12 +217,14 @@ ActivityPub.send = async (uid, targets, payload) => {
+ 		targets = [targets];
+ 	}
+ 
+-	const userslug = await user.getUserField(uid, 'userslug');
++	// uid 0 is the application actor, whose id is the base site URL
++	const userslug = uid > 0 ? await user.getUserField(uid, 'userslug') : null;
++	const actor = uid > 0 ? `${nconf.get('url')}/user/${userslug}` : `${nconf.get('url')}`;
+ 	const inboxes = await ActivityPub.resolveInboxes(uid, targets);
+ 
+ 	payload = {
+ 		'@context': 'https://www.w3.org/ns/activitystreams',
+-		actor: `${nconf.get('url')}/user/${userslug}`,
++		actor,
+ 		...payload,
+ 	};
+ 

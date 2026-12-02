@@ -1,0 +1,57 @@
+diff --git a/internal/storage/fs/object/file.go b/internal/storage/fs/object/file.go
+index 54297cc16..4daefdabf 100644
+--- a/internal/storage/fs/object/file.go
++++ b/internal/storage/fs/object/file.go
+@@ -3,6 +3,7 @@ package object
+ import (
+ 	"io"
+ 	"io/fs"
++	"path"
+ 	"time"
+ )
+ 
+@@ -18,9 +19,9 @@ var _ fs.File = &File{}
+ 
+ func (f *File) Stat() (fs.FileInfo, error) {
+ 	return &FileInfo{
+-		name:    f.key,
++		name:    path.Base(f.key),
+ 		size:    f.length,
+-		modTime: f.lastModified,
++		modTime: f.lastModified.UTC(),
+ 	}, nil
+ }
+ 
+diff --git a/internal/storage/fs/object/file_test.go b/internal/storage/fs/object/file_test.go
+index 08cb2d248..4998873ba 100644
+--- a/internal/storage/fs/object/file_test.go
++++ b/internal/storage/fs/object/file_test.go
+@@ -9,6 +9,19 @@ import (
+ 	"github.com/stretchr/testify/require"
+ )
+ 
++func TestNewFileStatNormalizesMetadata(t *testing.T) {
++	loc := time.FixedZone("Test/Zone", 5*60*60)
++	modTime := time.Date(2024, time.January, 2, 3, 4, 5, 0, loc)
++	r := io.NopCloser(strings.NewReader("data"))
++	f := NewFile("environments/production/features.yaml", 4, r, modTime)
++	fi, err := f.Stat()
++	require.NoError(t, err)
++	require.Equal(t, "features.yaml", fi.Name())
++	require.Equal(t, int64(4), fi.Size())
++	require.Equal(t, modTime.UTC(), fi.ModTime())
++	require.Equal(t, time.UTC, fi.ModTime().Location())
++}
++
+ func TestNewFile(t *testing.T) {
+ 	modTime := time.Now()
+ 	r := io.NopCloser(strings.NewReader("hello"))
+@@ -17,7 +30,7 @@ func TestNewFile(t *testing.T) {
+ 	require.NoError(t, err)
+ 	require.Equal(t, "f.txt", fi.Name())
+ 	require.Equal(t, int64(5), fi.Size())
+-	require.Equal(t, modTime, fi.ModTime())
++	require.Equal(t, modTime.UTC(), fi.ModTime())
+ 	buf := make([]byte, fi.Size())
+ 	n, err := f.Read(buf)
+ 	require.NoError(t, err)

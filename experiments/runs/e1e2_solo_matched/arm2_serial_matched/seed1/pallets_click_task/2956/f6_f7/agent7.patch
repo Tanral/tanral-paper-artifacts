@@ -1,0 +1,185 @@
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..07f4544 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -1360,6 +1360,39 @@ class Command:
+         try:
+             try:
+                 with self.make_context(prog_name, args, **extra) as ctx:
++                    for param in self.get_params(ctx):
++                        if (
++                            isinstance(param, Option)
++                            and isinstance(param.default, dict)
++                            and ctx.get_parameter_source(param.name)
++                            == ParameterSource.DEFAULT
++                        ):
++                            new_default = None
++
++                            for src_opt_name, mapping in param.default.items():
++                                for p in self.get_params(ctx):
++                                    if src_opt_name in p.opts:
++                                        src_value = ctx.params.get(p.name)  # type: ignore
++                                        src_value_str = (
++                                            "True"
++                                            if src_value is True
++                                            else "False"
++                                            if src_value is False
++                                            else str(src_value)
++                                        )
++
++                                        if src_value_str in mapping:
++                                            new_default = mapping[src_value_str]
++
++                                        break
++
++                            if new_default is not None:
++                                ctx.params[param.name] = param.process_value(  # type: ignore
++                                    ctx, new_default
++                                )
++                            elif param.required:
++                                raise MissingParameter(ctx=ctx, param=param)
++
+                     rv = self.invoke(ctx)
+                     if not standalone_mode:
+                         return rv
+@@ -2348,7 +2381,11 @@ class Parameter:
+     def process_value(self, ctx: Context, value: t.Any) -> t.Any:
+         value = self.type_cast_value(ctx, value)
+ 
+-        if self.required and self.value_is_missing(value):
++        if (
++            self.required
++            and self.value_is_missing(value)
++            and not (self.param_type_name == "option" and isinstance(self.default, dict))
++        ):
+             raise MissingParameter(ctx=ctx, param=self)
+ 
+         if self.callback is not None:
+@@ -2637,6 +2674,13 @@ class Option(Parameter):
+         self.show_choices = show_choices
+         self.show_envvar = show_envvar
+ 
++        if isinstance(self.default, dict):
++            for k, v in self.default.items():
++                if not isinstance(k, str):
++                    raise TypeError("Dynamic default keys must be strings")
++                if not isinstance(v, dict):
++                    raise TypeError("Dynamic default values must be dictionaries")
++
+         if __debug__:
+             if deprecated and prompt:
+                 raise ValueError("`deprecated` options cannot use `prompt`.")
+@@ -2861,9 +2905,13 @@ class Option(Parameter):
+         elif ctx.show_default is not None:
+             show_default = ctx.show_default
+ 
+-        if show_default_is_str or (show_default and (default_value is not None)):
++        if show_default_is_str or (
++            show_default and (default_value is not None or isinstance(self.default, dict))
++        ):
+             if show_default_is_str:
+                 default_string = f"({self.show_default})"
++            elif isinstance(self.default, dict):
++                default_string = _("(dynamic)")
+             elif isinstance(default_value, (list, tuple)):
+                 default_string = ", ".join(str(d) for d in default_value)
+             elif inspect.isfunction(default_value):
+@@ -2912,6 +2960,9 @@ class Option(Parameter):
+     def get_default(
+         self, ctx: Context, call: bool = True
+     ) -> t.Any | t.Callable[[], t.Any] | None:
++        if isinstance(self.default, dict):
++            return None
++
+         # If we're a non boolean flag our default is more complex because
+         # we need to look at all flags in the same group to figure out
+         # if we're the default one in which case we return the flag
+diff --git a/tests/reproduce/test_conflicts.py b/tests/reproduce/test_conflicts.py
+new file mode 100644
+index 0000000..c91a4ea
+--- /dev/null
++++ b/tests/reproduce/test_conflicts.py
+@@ -0,0 +1,83 @@
++import click
++import pytest
++from click.testing import CliRunner
++
++def test_conflicts_with_basic():
++    @click.command()
++    @click.option("--input-file", conflicts_with=["input_text"])
++    @click.option("--input-text", conflicts_with=["input_file"])
++    def process(input_file, input_text):
++        click.echo("Success")
++
++    runner = CliRunner()
++    
++    # Test no conflict
++    result = runner.invoke(process, ["--input-file", "file.txt"])
++    assert result.exit_code == 0
++    assert "Success" in result.output
++
++    # Test conflict
++    result = runner.invoke(process, ["--input-file", "file.txt", "--input-text", "some text"])
++    assert result.exit_code != 0
++    assert "Option '--input-file' cannot be used together with '--input-text'." in result.output
++
++def test_conflicts_with_multiple():
++    @click.command()
++    @click.option("--json", conflicts_with=["xml", "yaml"])
++    @click.option("--xml", conflicts_with=["json", "yaml"])
++    @click.option("--yaml", conflicts_with=["json", "xml"])
++    def export(json, xml, yaml):
++        click.echo("Exported")
++
++    runner = CliRunner()
++    result = runner.invoke(export, ["--json", "--xml"])
++    assert result.exit_code != 0
++    assert "Option '--json' cannot be used together with '--xml'." in result.output
++
++def test_conflicts_with_source_handling():
++    @click.command()
++    @click.option("--input-file", conflicts_with=["input_text"])
++    @click.option("--input-text", conflicts_with=["input_file"], default="default text")
++    def process(input_file, input_text):
++        click.echo(f"file={input_file}, text={input_text}")
++
++    runner = CliRunner()
++
++    # Default value should NOT trigger conflict
++    result = runner.invoke(process, ["--input-file", "file.txt"])
++    assert result.exit_code == 0
++    assert "file=file.txt, text=default text" in result.output
++
++    # Environment variable should NOT trigger conflict
++    @click.command()
++    @click.option("--input-file", conflicts_with=["input_text"])
++    @click.option("--input-text", conflicts_with=["input_file"], envvar="INPUT_TEXT")
++    def process_env(input_file, input_text):
++        click.echo(f"file={input_file}, text={input_text}")
++
++    result = runner.invoke(process_env, ["--input-file", "file.txt"], env={"INPUT_TEXT": "env text"})
++    assert result.exit_code == 0
++    assert "file=file.txt, text=env text" in result.output
++
++def test_to_info_dict():
++    @click.command()
++    @click.option("--input-file", conflicts_with=["input_text"])
++    def process(input_file):
++        pass
++
++    ctx = click.Context(process)
++    info = process.to_info_dict(ctx)
++    option_info = info["params"][0]
++    assert "conflicts_with" in option_info
++    assert option_info["conflicts_with"] == ["input_text"]
++
++    @click.command()
++    @click.option("--no-conflict")
++    def process_no_conflict(no_conflict):
++        pass
++
++    ctx = click.Context(process_no_conflict)
++    info = process_no_conflict.to_info_dict(ctx)
++    option_info = info["params"][0]
++    assert "conflicts_with" in option_info
++    assert option_info["conflicts_with"] == []

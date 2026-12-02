@@ -1,0 +1,82 @@
+diff --git a/src/MatrixClientPeg.ts b/src/MatrixClientPeg.ts
+index e6eb94924d..06ee07dbcb 100644
+--- a/src/MatrixClientPeg.ts
++++ b/src/MatrixClientPeg.ts
+@@ -41,6 +41,9 @@ import CryptoStoreTooNewDialog from "./components/views/dialogs/CryptoStoreTooNe
+ import { _t } from "./languageHandler";
+ import { SettingLevel } from "./settings/SettingLevel";
+ import MatrixClientBackedController from "./settings/controllers/MatrixClientBackedController";
++import PlatformPeg from "./PlatformPeg";
++import SdkConfig from "./SdkConfig";
++import ErrorDialog from "./components/views/dialogs/ErrorDialog";
+ 
+ export interface IMatrixClientCreds {
+     homeserverUrl: string;
+@@ -209,6 +212,10 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+             }
+         }
+ 
++        // If the store closes unexpectedly then we can no longer persist the session, so
++        // stop the client and either reload or tell the user to reload.
++        this.matrixClient.store?.on?.("closed", this.onStoreClose);
++
+         // try to initialise e2e on the new client
+         if (!SettingsStore.getValue("lowBandwidth")) {
+             await this.initClientCrypto();
+@@ -245,6 +252,42 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+         return opts;
+     }
+ 
++    private onStoreClose = (): void => {
++        const client = this.matrixClient;
++        if (!client) {
++            return;
++        }
++
++        logger.error("MatrixClientPeg: the store was closed unexpectedly");
++
++        // The session type needs to be checked now rather than when the listener was attached,
++        // as a client can be assigned different credentials over its lifetime.
++        const isGuest = client.isGuest?.() ?? false;
++        client.stopClient?.();
++
++        if (isGuest) {
++            // If the user is a guest then this will probably be because they are in the middle
++            // of registration, so just reload rather than interrupting the flow with a dialog.
++            PlatformPeg.get()?.reload();
++            return;
++        }
++
++        Modal.createDialog(ErrorDialog, {
++            title: _t("Something went wrong"),
++            description: _t(
++                "Your browser did not allow %(brand)s to access its local storage, which is needed to " +
++                    "store your session. This can happen if you are in private browsing mode, or if you " +
++                    "have disabled local storage. Please allow %(brand)s to access local storage and reload " +
++                    "the page.",
++                { brand: SdkConfig.get().brand },
++            ),
++            button: _t("Reload"),
++            onFinished: () => {
++                PlatformPeg.get()?.reload();
++            },
++        });
++    };
++
+     /**
+      * Attempt to initialize the crypto layer on a newly-created MatrixClient
+      */
+diff --git a/src/i18n/strings/en_EN.json b/src/i18n/strings/en_EN.json
+index c070fa40d3..cc34bbc633 100644
+--- a/src/i18n/strings/en_EN.json
++++ b/src/i18n/strings/en_EN.json
+@@ -3052,6 +3052,9 @@
+     "Missing session data": "Missing session data",
+     "Some session data, including encrypted message keys, is missing. Sign out and sign in to fix this, restoring keys from backup.": "Some session data, including encrypted message keys, is missing. Sign out and sign in to fix this, restoring keys from backup.",
+     "Your browser likely removed this data when running low on disk space.": "Your browser likely removed this data when running low on disk space.",
++    "Something went wrong": "Something went wrong",
++    "Your browser did not allow %(brand)s to access its local storage, which is needed to store your session. This can happen if you are in private browsing mode, or if you have disabled local storage. Please allow %(brand)s to access local storage and reload the page.": "Your browser did not allow %(brand)s to access its local storage, which is needed to store your session. This can happen if you are in private browsing mode, or if you have disabled local storage. Please allow %(brand)s to access local storage and reload the page.",
++    "Reload": "Reload",
+     "Find others by phone or email": "Find others by phone or email",
+     "Be found by phone or email": "Be found by phone or email",
+     "Use bots, bridges, widgets and sticker packs": "Use bots, bridges, widgets and sticker packs",

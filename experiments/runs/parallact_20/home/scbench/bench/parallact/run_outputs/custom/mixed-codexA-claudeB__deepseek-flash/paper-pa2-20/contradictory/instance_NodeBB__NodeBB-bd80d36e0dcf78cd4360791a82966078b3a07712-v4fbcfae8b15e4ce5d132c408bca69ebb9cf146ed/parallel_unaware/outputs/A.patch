@@ -1,0 +1,99 @@
+diff --git a/src/controllers/index.js b/src/controllers/index.js
+index 1523c7073d..0053c44a1e 100644
+--- a/src/controllers/index.js
++++ b/src/controllers/index.js
+@@ -222,6 +222,14 @@ Controllers.registerInterstitial = async function (req, res, next) {
+ Controllers.confirmEmail = async (req, res, next) => {
+ 	try {
+ 		await user.email.confirmByCode(req.params.code, req.session.id);
++		if (req.session.registration) {
++			// After confirmation, no need to send user back to email change form
++			delete req.session.registration.updateEmail;
++		}
++
++		res.render('confirm', {
++			title: '[[pages:confirm]]',
++		});
+ 	} catch (e) {
+ 		if (e.message === '[[error:invalid-data]]') {
+ 			return next();
+@@ -229,10 +237,6 @@ Controllers.confirmEmail = async (req, res, next) => {
+ 
+ 		throw e;
+ 	}
+-
+-	res.render('confirm', {
+-		title: '[[pages:confirm]]',
+-	});
+ };
+ 
+ Controllers.robots = function (req, res) {
+diff --git a/src/middleware/user.js b/src/middleware/user.js
+index 57c1db8296..6170c8cc00 100644
+--- a/src/middleware/user.js
++++ b/src/middleware/user.js
+@@ -239,30 +239,34 @@ module.exports = function (middleware) {
+ 		 */
+ 		const path = req.path.startsWith('/api/') ? req.path.replace('/api', '') : req.path;
+ 
+-		if (!req.session.hasOwnProperty('registration')) {
+-			if (req.uid && !path.endsWith('/edit/email')) {
+-				const [confirmed, isAdmin] = await Promise.all([
+-					user.getUserField(req.uid, 'email:confirmed'),
+-					user.isAdministrator(req.uid),
+-				]);
+-				if (meta.config.requireEmailAddress && !confirmed && !isAdmin) {
+-					controllers.helpers.redirect(res, '/me/edit/email');
+-				}
++		if (req.uid && !(path.endsWith('/edit/email') || path.startsWith('/confirm/'))) {
++			const [confirmed, isAdmin] = await Promise.all([
++				user.getUserField(req.uid, 'email:confirmed'),
++				user.isAdministrator(req.uid),
++			]);
++			if (meta.config.requireEmailAddress && !confirmed && !isAdmin) {
++				req.session.registration = {
++					...req.session.registration,
++					uid: req.uid,
++					updateEmail: true,
++				};
+ 			}
++		}
+ 
++		if (!req.session.hasOwnProperty('registration')) {
+ 			return setImmediate(next);
+ 		}
+ 
+ 		const { allowed } = await plugins.hooks.fire('filter:middleware.registrationComplete', {
+-			allowed: ['/register/complete'],
++			allowed: ['/register/complete', '/confirm/'],
+ 		});
+-		if (!allowed.includes(path)) {
+-			// Append user data if present
+-			req.session.registration.uid = req.session.registration.uid || req.uid;
+-
+-			controllers.helpers.redirect(res, '/register/complete');
+-		} else {
+-			setImmediate(next);
++		if (allowed.includes(path) || allowed.some(p => path.startsWith(p))) {
++			return setImmediate(next);
+ 		}
++
++		// Append user data if present
++		req.session.registration.uid = req.session.registration.uid || req.uid;
++
++		controllers.helpers.redirect(res, '/register/complete');
+ 	};
+ };
+diff --git a/test/controllers.js b/test/controllers.js
+index 211bb60b81..893d4892e8 100644
+--- a/test/controllers.js
++++ b/test/controllers.js
+@@ -620,7 +620,7 @@ describe('Controllers', () => {
+ 					});
+ 
+ 					assert.strictEqual(res.statusCode, 307);
+-					assert.strictEqual(res.headers.location, `${nconf.get('relative_path')}/me/edit/email`);
++					assert.strictEqual(res.headers.location, `${nconf.get('relative_path')}/register/complete`);
+ 				});
+ 			});
+ 		});

@@ -1,0 +1,411 @@
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..99e890d 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -17,6 +17,9 @@ from gettext import gettext as _
+ from gettext import ngettext
+ from itertools import repeat
+ from types import TracebackType
++import re
++import subprocess
++
+ 
+ from . import types
+ from .exceptions import Abort
+@@ -2188,6 +2191,7 @@ class Parameter:
+             "multiple": self.multiple,
+             "default": self.default,
+             "envvar": self.envvar,
++            "auto_complete": False,
+         }
+ 
+     def __repr__(self) -> str:
+@@ -2462,6 +2466,73 @@ class Parameter:
+         return self.type.shell_complete(ctx, self, incomplete)
+ 
+ 
++def _complete_usernames(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    from .shell_completion import CompletionItem
++
++    try:
++        import pwd
++    except ImportError:
++        return []
++
++    return [
++        CompletionItem(u.pw_name)
++        for u in pwd.getpwall()
++        if u.pw_name.startswith(incomplete)
++    ]
++
++
++def _complete_git_branches(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    from .shell_completion import CompletionItem
++
++    try:
++        out = subprocess.check_output(
++            ["git", "branch", "-a", "--format=%(refname:short)"],
++            stderr=subprocess.DEVNULL,
++            encoding="utf-8",
++        )
++        return [
++            CompletionItem(line.strip())
++            for line in out.splitlines()
++            if line.strip().startswith(incomplete)
++        ]
++    except (subprocess.CalledProcessError, FileNotFoundError):
++        return []
++
++
++def _complete_paths(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    return param.type.shell_complete(ctx, param, incomplete) or types.Path().shell_complete(
++        ctx, param, incomplete
++    )
++
++
++def _complete_env_vars(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    from .shell_completion import CompletionItem
++
++    return [CompletionItem(name) for name in os.environ if name.startswith(incomplete)]
++
++
++_SMART_COMPLETION_REGISTRY: dict[
++    str, t.Callable[[Context, Parameter, str], list[CompletionItem]]
++] = {
++    "user": _complete_usernames,
++    "username": _complete_usernames,
++    "branch": _complete_git_branches,
++    "revision": _complete_git_branches,
++    "file": _complete_paths,
++    "path": _complete_paths,
++    "env": _complete_env_vars,
++}
++
++
++
+ class Option(Parameter):
+     """Options are usually optional values on the command line and
+     have some extra features that arguments don't have.
+@@ -2506,6 +2577,7 @@ class Option(Parameter):
+                                context.
+     :param help: the help string.
+     :param hidden: hide this option from help outputs.
++    :param auto_complete: Enable smart context-aware auto-completion suggestions.
+     :param attrs: Other command arguments described in :class:`Parameter`.
+ 
+     .. versionchanged:: 8.2
+@@ -2549,6 +2621,7 @@ class Option(Parameter):
+         show_choices: bool = True,
+         show_envvar: bool = False,
+         deprecated: bool | str = False,
++        auto_complete: bool = False,
+         **attrs: t.Any,
+     ) -> None:
+         if help:
+@@ -2582,6 +2655,7 @@ class Option(Parameter):
+         self.prompt_required = prompt_required
+         self.hide_input = hide_input
+         self.hidden = hidden
++        self.auto_complete = auto_complete
+ 
+         # If prompt is enabled but not required, then the option can be
+         # used as a flag to indicate using prompt or flag_value.
+@@ -2671,9 +2745,37 @@ class Option(Parameter):
+             flag_value=self.flag_value,
+             count=self.count,
+             hidden=self.hidden,
++            auto_complete=self.auto_complete,
+         )
+         return info_dict
+ 
++    def _smart_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
++        if self.name is None:
++            return []
++
++        name = self.name.replace("_", "-")
++
++        if name in _SMART_COMPLETION_REGISTRY:
++            return _SMART_COMPLETION_REGISTRY[name](ctx, self, incomplete)
++
++        if name.startswith("env-") or name.endswith("-env"):
++            return _complete_env_vars(ctx, self, incomplete)
++
++        return []
++
++    def shell_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
++        if self._custom_shell_complete is not None:
++            return super().shell_complete(ctx, incomplete)
++
++        if self.auto_complete:
++            smart_results = self._smart_complete(ctx, incomplete)
++
++            if smart_results:
++                return smart_results
++
++        return super().shell_complete(ctx, incomplete)
++
++
+     def get_error_hint(self, ctx: Context) -> str:
+         result = super().get_error_hint(ctx)
+         if self.show_envvar:
+diff --git a/src/click/types.py b/src/click/types.py
+index 684cb3b..d89bbf6 100644
+--- a/src/click/types.py
++++ b/src/click/types.py
+@@ -78,7 +78,7 @@ class ParamType:
+         else:
+             name = param_type
+ 
+-        return {"param_type": param_type, "name": name}
++        return {"param_type": param_type, "name": name, "auto_complete": False}
+ 
+     def __call__(
+         self,
+diff --git a/tests/test_info_dict.py b/tests/test_info_dict.py
+index 20fe68c..5df3859 100644
+--- a/tests/test_info_dict.py
++++ b/tests/test_info_dict.py
+@@ -3,9 +3,9 @@ import pytest
+ import click.types
+ 
+ # Common (obj, expect) pairs used to construct multiple tests.
+-STRING_PARAM_TYPE = (click.STRING, {"param_type": "String", "name": "text"})
+-INT_PARAM_TYPE = (click.INT, {"param_type": "Int", "name": "integer"})
+-BOOL_PARAM_TYPE = (click.BOOL, {"param_type": "Bool", "name": "boolean"})
++STRING_PARAM_TYPE = (click.STRING, {"param_type": "String", "auto_complete": False, "name": "text", "auto_complete": False})
++INT_PARAM_TYPE = (click.INT, {"param_type": "Int", "auto_complete": False, "name": "integer", "auto_complete": False})
++BOOL_PARAM_TYPE = (click.BOOL, {"param_type": "Bool", "auto_complete": False, "name": "boolean", "auto_complete": False})
+ HELP_OPTION = (
+     None,
+     {
+@@ -19,6 +19,7 @@ HELP_OPTION = (
+         "multiple": False,
+         "default": False,
+         "envvar": None,
++        "auto_complete": False,
+         "help": "Show this message and exit.",
+         "prompt": None,
+         "is_flag": True,
+@@ -40,6 +41,7 @@ NAME_ARGUMENT = (
+         "multiple": False,
+         "default": None,
+         "envvar": None,
++        "auto_complete": False,
+     },
+ )
+ NUMBER_OPTION = (
+@@ -55,6 +57,7 @@ NUMBER_OPTION = (
+         "multiple": False,
+         "default": 1,
+         "envvar": None,
++        "auto_complete": False,
+         "help": None,
+         "prompt": None,
+         "is_flag": False,
+@@ -96,19 +99,19 @@ HELLO_GROUP = (
+     [
+         pytest.param(
+             click.types.FuncParamType(range),
+-            {"param_type": "Func", "name": "range", "func": range},
++            {"param_type": "Func", "auto_complete": False, "name": "range", "func": range},
+             id="Func ParamType",
+         ),
+         pytest.param(
+             click.UNPROCESSED,
+-            {"param_type": "Unprocessed", "name": "text"},
++            {"param_type": "Unprocessed", "auto_complete": False, "name": "text"},
+             id="UNPROCESSED ParamType",
+         ),
+         pytest.param(*STRING_PARAM_TYPE, id="STRING ParamType"),
+         pytest.param(
+             click.Choice(("a", "b")),
+             {
+-                "param_type": "Choice",
++                "param_type": "Choice", "auto_complete": False,
+                 "name": "choice",
+                 "choices": ("a", "b"),
+                 "case_sensitive": True,
+@@ -117,14 +120,14 @@ HELLO_GROUP = (
+         ),
+         pytest.param(
+             click.DateTime(["%Y-%m-%d"]),
+-            {"param_type": "DateTime", "name": "datetime", "formats": ["%Y-%m-%d"]},
++            {"param_type": "DateTime", "auto_complete": False, "name": "datetime", "formats": ["%Y-%m-%d"]},
+             id="DateTime ParamType",
+         ),
+         pytest.param(*INT_PARAM_TYPE, id="INT ParamType"),
+         pytest.param(
+             click.IntRange(0, 10, clamp=True),
+             {
+-                "param_type": "IntRange",
++                "param_type": "IntRange", "auto_complete": False,
+                 "name": "integer range",
+                 "min": 0,
+                 "max": 10,
+@@ -135,12 +138,12 @@ HELLO_GROUP = (
+             id="IntRange ParamType",
+         ),
+         pytest.param(
+-            click.FLOAT, {"param_type": "Float", "name": "float"}, id="FLOAT ParamType"
++            click.FLOAT, {"param_type": "Float", "auto_complete": False, "name": "float"}, id="FLOAT ParamType"
+         ),
+         pytest.param(
+             click.FloatRange(-0.5, 0.5),
+             {
+-                "param_type": "FloatRange",
++                "param_type": "FloatRange", "auto_complete": False,
+                 "name": "float range",
+                 "min": -0.5,
+                 "max": 0.5,
+@@ -152,17 +155,17 @@ HELLO_GROUP = (
+         ),
+         pytest.param(*BOOL_PARAM_TYPE, id="Bool ParamType"),
+         pytest.param(
+-            click.UUID, {"param_type": "UUID", "name": "uuid"}, id="UUID ParamType"
++            click.UUID, {"param_type": "UUID", "auto_complete": False, "name": "uuid"}, id="UUID ParamType"
+         ),
+         pytest.param(
+             click.File(),
+-            {"param_type": "File", "name": "filename", "mode": "r", "encoding": None},
++            {"param_type": "File", "auto_complete": False, "name": "filename", "mode": "r", "encoding": None},
+             id="File ParamType",
+         ),
+         pytest.param(
+             click.Path(),
+             {
+-                "param_type": "Path",
++                "param_type": "Path", "auto_complete": False,
+                 "name": "path",
+                 "exists": False,
+                 "file_okay": True,
+@@ -176,7 +179,7 @@ HELLO_GROUP = (
+         pytest.param(
+             click.Tuple((click.STRING, click.INT)),
+             {
+-                "param_type": "Tuple",
++                "param_type": "Tuple", "auto_complete": False,
+                 "name": "<text integer>",
+                 "types": [STRING_PARAM_TYPE[1], INT_PARAM_TYPE[1]],
+             },
+@@ -195,7 +198,7 @@ HELLO_GROUP = (
+                 "nargs": 1,
+                 "multiple": False,
+                 "default": False,
+-                "envvar": None,
++                "envvar": None, "auto_complete": False,
+                 "help": None,
+                 "prompt": None,
+                 "is_flag": True,
+diff --git a/tests/test_smart_completion.py b/tests/test_smart_completion.py
+new file mode 100644
+index 0000000..0cd1cb3
+--- /dev/null
++++ b/tests/test_smart_completion.py
+@@ -0,0 +1,99 @@
++
++import click
++import os
++import subprocess
++from click.shell_completion import CompletionItem
++
++def test_smart_completion_usernames(monkeypatch):
++    @click.command()
++    @click.option("--user", auto_complete=True)
++    def cli(user):
++        pass
++
++    ctx = click.Context(cli)
++    param = cli.params[0]
++    
++    # Mock pwd if on Unix
++    try:
++        import pwd
++        completions = param.shell_complete(ctx, "")
++        # Just check it returns something or at least doesn't crash
++        assert isinstance(completions, list)
++    except ImportError:
++        # On Windows, it should return an empty list
++        completions = param.shell_complete(ctx, "")
++        assert completions == []
++
++def test_smart_completion_git_branches(monkeypatch):
++    @click.command()
++    @click.option("--branch", auto_complete=True)
++    def cli(branch):
++        pass
++
++    ctx = click.Context(cli)
++    param = cli.params[0]
++
++    def mock_check_output(*args, **kwargs):
++        return "main\nfeature-branch\n"
++
++    monkeypatch.setattr(subprocess, "check_output", mock_check_output)
++    
++    completions = param.shell_complete(ctx, "feat")
++    assert len(completions) == 1
++    assert completions[0].value == "feature-branch"
++
++def test_smart_completion_paths():
++    @click.command()
++    @click.option("--file", auto_complete=True)
++    def cli(file):
++        pass
++
++    ctx = click.Context(cli)
++    param = cli.params[0]
++    
++    completions = param.shell_complete(ctx, "test")
++    assert len(completions) == 1
++    assert completions[0].type == "file"
++
++def test_smart_completion_env_vars(monkeypatch):
++    @click.command()
++    @click.option("--env-var", auto_complete=True)
++    def cli(env_var):
++        pass
++
++    ctx = click.Context(cli)
++    param = cli.params[0]
++    
++    monkeypatch.setitem(os.environ, "CLICK_TEST_VAR", "1")
++    
++    completions = param.shell_complete(ctx, "CLICK_TEST")
++    assert len(completions) == 1
++    assert completions[0].value == "CLICK_TEST_VAR"
++
++def test_smart_completion_disabled():
++    @click.command()
++    @click.option("--user")
++    def cli(user):
++        pass
++
++    ctx = click.Context(cli)
++    param = cli.params[0]
++    
++    completions = param.shell_complete(ctx, "")
++    assert completions == []
++
++def test_info_dict_auto_complete():
++    @click.command()
++    @click.option("--user", auto_complete=True)
++    @click.argument("name")
++    def cli(user, name):
++        pass
++
++    ctx = click.Context(cli)
++    info = cli.to_info_dict(ctx)
++    
++    user_info = [p for p in info["params"] if p["name"] == "user"][0]
++    assert user_info["auto_complete"] is True
++    
++    name_info = [p for p in info["params"] if p["name"] == "name"][0]
++    assert name_info["auto_complete"] is False

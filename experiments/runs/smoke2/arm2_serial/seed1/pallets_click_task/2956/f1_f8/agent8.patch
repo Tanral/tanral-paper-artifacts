@@ -1,0 +1,678 @@
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..7c6b0d1 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -17,6 +17,11 @@ from gettext import gettext as _
+ from gettext import ngettext
+ from itertools import repeat
+ from types import TracebackType
++import re
++import subprocess
++
++import time
++
+ 
+ from . import types
+ from .exceptions import Abort
+@@ -139,30 +144,7 @@ def iter_params_for_processing(
+     return sorted(declaration_order, key=sort_key)
+ 
+ 
+-class ParameterSource(enum.Enum):
+-    """This is an :class:`~enum.Enum` that indicates the source of a
+-    parameter's value.
+-
+-    Use :meth:`click.Context.get_parameter_source` to get the
+-    source for a parameter by name.
+-
+-    .. versionchanged:: 8.0
+-        Use :class:`~enum.Enum` and drop the ``validate`` method.
+-
+-    .. versionchanged:: 8.0
+-        Added the ``PROMPT`` value.
+-    """
+-
+-    COMMANDLINE = enum.auto()
+-    """The value was provided by the command line args."""
+-    ENVIRONMENT = enum.auto()
+-    """The value was provided with an environment variable."""
+-    DEFAULT = enum.auto()
+-    """Used the default specified by the parameter."""
+-    DEFAULT_MAP = enum.auto()
+-    """Used a default provided by :attr:`Context.default_map`."""
+-    PROMPT = enum.auto()
+-    """Used a prompt to confirm a default or provide a value."""
++ParameterSource = types.ParameterSource
+ 
+ 
+ class Context:
+@@ -437,6 +419,8 @@ class Context:
+         self._close_callbacks: list[t.Callable[[], t.Any]] = []
+         self._depth = 0
+         self._parameter_source: dict[str, ParameterSource] = {}
++        self._track_changes = command.track_changes
++        self._option_history: dict[str, list[dict[str, t.Any]]] = {}
+         self._exit_stack = ExitStack()
+ 
+     @property
+@@ -839,6 +823,46 @@ class Context:
+         """
+         return self._parameter_source.get(name)
+ 
++    def _record_option_history(
++        self, name: str, value: t.Any, source: ParameterSource
++    ) -> None:
++        """Internal method to record the history of an option value.
++
++        :param name: the name of the parameter.
++        :param value: the value being set.
++        :param source: the source of the value.
++        """
++        if not self._track_changes:
++            return
++
++        if name not in self._option_history:
++            self._option_history[name] = []
++
++        self._option_history[name].append(
++            {
++                "value": value,
++                "source": source,
++                "timestamp": time.time(),
++            }
++        )
++
++    def get_option_history(self, name: str) -> list[dict[str, t.Any]] | None:
++        """Retrieves the history of an option value if tracking is enabled.
++
++        :param name: the name of the parameter or the option flag.
++        """
++        if not self._track_changes:
++            return None
++
++        param_name = name
++        if name.startswith("-"):
++            for param in self.command.params:
++                if isinstance(param, Option) and name in param.opts:
++                    param_name = param.name
++                    break
++
++        return self._option_history.get(param_name, [])
++
+ 
+ class Command:
+     """Commands are the basic building block of command line interfaces in
+@@ -916,12 +940,14 @@ class Command:
+         no_args_is_help: bool = False,
+         hidden: bool = False,
+         deprecated: bool | str = False,
++        track_changes: bool = False,
+     ) -> None:
+         #: the name the command thinks it has.  Upon registering a command
+         #: on a :class:`Group` the group will default the command name
+         #: with this information.  You should instead use the
+         #: :class:`Context`\'s :attr:`~Context.info_name` attribute.
+         self.name = name
++        self.track_changes = track_changes
+ 
+         if context_settings is None:
+             context_settings = {}
+@@ -1521,9 +1547,10 @@ class Group(Command):
+         subcommand_metavar: str | None = None,
+         chain: bool = False,
+         result_callback: t.Callable[..., t.Any] | None = None,
++        track_changes: bool = False,
+         **kwargs: t.Any,
+     ) -> None:
+-        super().__init__(name, **kwargs)
++        super().__init__(name, track_changes=track_changes, **kwargs)
+ 
+         if commands is None:
+             commands = {}
+@@ -2188,6 +2215,7 @@ class Parameter:
+             "multiple": self.multiple,
+             "default": self.default,
+             "envvar": self.envvar,
++            "auto_complete": False,
+         }
+ 
+     def __repr__(self) -> str:
+@@ -2422,6 +2450,7 @@ class Parameter:
+ 
+         if self.expose_value:
+             ctx.params[self.name] = value  # type: ignore
++            ctx._record_option_history(self.name, value, source)
+ 
+         return value, args
+ 
+@@ -2462,6 +2491,73 @@ class Parameter:
+         return self.type.shell_complete(ctx, self, incomplete)
+ 
+ 
++def _complete_usernames(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    from .shell_completion import CompletionItem
++
++    try:
++        import pwd
++    except ImportError:
++        return []
++
++    return [
++        CompletionItem(u.pw_name)
++        for u in pwd.getpwall()
++        if u.pw_name.startswith(incomplete)
++    ]
++
++
++def _complete_git_branches(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    from .shell_completion import CompletionItem
++
++    try:
++        out = subprocess.check_output(
++            ["git", "branch", "-a", "--format=%(refname:short)"],
++            stderr=subprocess.DEVNULL,
++            encoding="utf-8",
++        )
++        return [
++            CompletionItem(line.strip())
++            for line in out.splitlines()
++            if line.strip().startswith(incomplete)
++        ]
++    except (subprocess.CalledProcessError, FileNotFoundError):
++        return []
++
++
++def _complete_paths(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    return param.type.shell_complete(ctx, param, incomplete) or types.Path().shell_complete(
++        ctx, param, incomplete
++    )
++
++
++def _complete_env_vars(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    from .shell_completion import CompletionItem
++
++    return [CompletionItem(name) for name in os.environ if name.startswith(incomplete)]
++
++
++_SMART_COMPLETION_REGISTRY: dict[
++    str, t.Callable[[Context, Parameter, str], list[CompletionItem]]
++] = {
++    "user": _complete_usernames,
++    "username": _complete_usernames,
++    "branch": _complete_git_branches,
++    "revision": _complete_git_branches,
++    "file": _complete_paths,
++    "path": _complete_paths,
++    "env": _complete_env_vars,
++}
++
++
++
+ class Option(Parameter):
+     """Options are usually optional values on the command line and
+     have some extra features that arguments don't have.
+@@ -2506,6 +2602,7 @@ class Option(Parameter):
+                                context.
+     :param help: the help string.
+     :param hidden: hide this option from help outputs.
++    :param auto_complete: Enable smart context-aware auto-completion suggestions.
+     :param attrs: Other command arguments described in :class:`Parameter`.
+ 
+     .. versionchanged:: 8.2
+@@ -2549,6 +2646,7 @@ class Option(Parameter):
+         show_choices: bool = True,
+         show_envvar: bool = False,
+         deprecated: bool | str = False,
++        auto_complete: bool = False,
+         **attrs: t.Any,
+     ) -> None:
+         if help:
+@@ -2582,6 +2680,7 @@ class Option(Parameter):
+         self.prompt_required = prompt_required
+         self.hide_input = hide_input
+         self.hidden = hidden
++        self.auto_complete = auto_complete
+ 
+         # If prompt is enabled but not required, then the option can be
+         # used as a flag to indicate using prompt or flag_value.
+@@ -2671,9 +2770,37 @@ class Option(Parameter):
+             flag_value=self.flag_value,
+             count=self.count,
+             hidden=self.hidden,
++            auto_complete=self.auto_complete,
+         )
+         return info_dict
+ 
++    def _smart_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
++        if self.name is None:
++            return []
++
++        name = self.name.replace("_", "-")
++
++        if name in _SMART_COMPLETION_REGISTRY:
++            return _SMART_COMPLETION_REGISTRY[name](ctx, self, incomplete)
++
++        if name.startswith("env-") or name.endswith("-env"):
++            return _complete_env_vars(ctx, self, incomplete)
++
++        return []
++
++    def shell_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
++        if self._custom_shell_complete is not None:
++            return super().shell_complete(ctx, incomplete)
++
++        if self.auto_complete:
++            smart_results = self._smart_complete(ctx, incomplete)
++
++            if smart_results:
++                return smart_results
++
++        return super().shell_complete(ctx, incomplete)
++
++
+     def get_error_hint(self, ctx: Context) -> str:
+         result = super().get_error_hint(ctx)
+         if self.show_envvar:
+diff --git a/src/click/decorators.py b/src/click/decorators.py
+index 21f4c34..07eb268 100644
+--- a/src/click/decorators.py
++++ b/src/click/decorators.py
+@@ -144,6 +144,7 @@ def command(name: _AnyCallable) -> Command: ...
+ def command(
+     name: str | None,
+     cls: type[CmdType],
++    track_changes: bool = ...,
+     **attrs: t.Any,
+ ) -> t.Callable[[_AnyCallable], CmdType]: ...
+ 
+@@ -154,6 +155,7 @@ def command(
+     name: None = None,
+     *,
+     cls: type[CmdType],
++    track_changes: bool = ...,
+     **attrs: t.Any,
+ ) -> t.Callable[[_AnyCallable], CmdType]: ...
+ 
+@@ -161,13 +163,17 @@ def command(
+ # variant: with optional string name, no cls argument provided.
+ @t.overload
+ def command(
+-    name: str | None = ..., cls: None = None, **attrs: t.Any
++    name: str | None = ...,
++    cls: None = None,
++    track_changes: bool = ...,
++    **attrs: t.Any,
+ ) -> t.Callable[[_AnyCallable], Command]: ...
+ 
+ 
+ def command(
+     name: str | _AnyCallable | None = None,
+     cls: type[CmdType] | None = None,
++    track_changes: bool = False,
+     **attrs: t.Any,
+ ) -> Command | t.Callable[[_AnyCallable], Command | CmdType]:
+     r"""Creates a new :class:`Command` and uses the decorated function as
+@@ -190,6 +196,7 @@ def command(
+     :param name: The name of the command. Defaults to modifying the function's
+         name as described above.
+     :param cls: The command class to create. Defaults to :class:`Command`.
++    :param track_changes: Enable history tracking for option values.
+ 
+     .. versionchanged:: 8.2
+         The suffixes ``_command``, ``_cmd``, ``_group``, and ``_grp`` are
+@@ -232,6 +239,8 @@ def command(
+         if attrs.get("help") is None:
+             attrs["help"] = f.__doc__
+ 
++        attrs["track_changes"] = track_changes
++
+         if t.TYPE_CHECKING:
+             assert cls is not None
+             assert not callable(name)
+@@ -269,6 +278,7 @@ def group(name: _AnyCallable) -> Group: ...
+ def group(
+     name: str | None,
+     cls: type[GrpType],
++    track_changes: bool = ...,
+     **attrs: t.Any,
+ ) -> t.Callable[[_AnyCallable], GrpType]: ...
+ 
+@@ -279,6 +289,7 @@ def group(
+     name: None = None,
+     *,
+     cls: type[GrpType],
++    track_changes: bool = ...,
+     **attrs: t.Any,
+ ) -> t.Callable[[_AnyCallable], GrpType]: ...
+ 
+@@ -286,25 +297,35 @@ def group(
+ # variant: with optional string name, no cls argument provided.
+ @t.overload
+ def group(
+-    name: str | None = ..., cls: None = None, **attrs: t.Any
++    name: str | None = ...,
++    cls: None = None,
++    track_changes: bool = ...,
++    **attrs: t.Any,
+ ) -> t.Callable[[_AnyCallable], Group]: ...
+ 
+ 
+ def group(
+     name: str | _AnyCallable | None = None,
+     cls: type[GrpType] | None = None,
++    track_changes: bool = False,
+     **attrs: t.Any,
+ ) -> Group | t.Callable[[_AnyCallable], Group | GrpType]:
+     """Creates a new :class:`Group` with a function as callback.  This
+     works otherwise the same as :func:`command` just that the `cls`
+     parameter is set to :class:`Group`.
+ 
++    :param name: The name of the group command.
++    :param cls: The group class to create. Defaults to :class:`Group`.
++    :param track_changes: Enable history tracking for option values.
++
+     .. versionchanged:: 8.1
+         This decorator can be applied without parentheses.
+     """
+     if cls is None:
+         cls = t.cast("type[GrpType]", Group)
+ 
++    attrs["track_changes"] = track_changes
++
+     if callable(name):
+         return command(cls=cls, **attrs)(name)
+ 
+diff --git a/src/click/types.py b/src/click/types.py
+index 684cb3b..3d858de 100644
+--- a/src/click/types.py
++++ b/src/click/types.py
+@@ -27,6 +27,32 @@ if t.TYPE_CHECKING:
+ ParamTypeValue = t.TypeVar("ParamTypeValue")
+ 
+ 
++class ParameterSource(enum.Enum):
++    """This is an :class:`~enum.Enum` that indicates the source of a
++    parameter's value.
++
++    Use :meth:`click.Context.get_parameter_source` to get the
++    source for a parameter by name.
++
++    .. versionchanged:: 8.0
++        Use :class:`~enum.Enum` and drop the ``validate`` method.
++
++    .. versionchanged:: 8.0
++        Added the ``PROMPT`` value.
++    """
++
++    COMMANDLINE = enum.auto()
++    """The value was provided by the command line args."""
++    ENVIRONMENT = enum.auto()
++    """The value was provided with an environment variable."""
++    DEFAULT = enum.auto()
++    """Used the default specified by the parameter."""
++    DEFAULT_MAP = enum.auto()
++    """Used a default provided by :attr:`Context.default_map`."""
++    PROMPT = enum.auto()
++    """Used a prompt to confirm a default or provide a value."""
++
++
+ class ParamType:
+     """Represents the type of a parameter. Validates and converts values
+     from the command line or Python into the correct type.
+@@ -78,7 +104,7 @@ class ParamType:
+         else:
+             name = param_type
+ 
+-        return {"param_type": param_type, "name": name}
++        return {"param_type": param_type, "name": name, "auto_complete": False}
+ 
+     def __call__(
+         self,
+diff --git a/tests/test_info_dict.py b/tests/test_info_dict.py
+index 20fe68c..5df3859 100644
+--- a/tests/test_info_dict.py
++++ b/tests/test_info_dict.py
+@@ -3,9 +3,9 @@ import pytest
+ import click.types
+ 
+ # Common (obj, expect) pairs used to construct multiple tests.
+-STRING_PARAM_TYPE = (click.STRING, {"param_type": "String", "name": "text"})
+-INT_PARAM_TYPE = (click.INT, {"param_type": "Int", "name": "integer"})
+-BOOL_PARAM_TYPE = (click.BOOL, {"param_type": "Bool", "name": "boolean"})
++STRING_PARAM_TYPE = (click.STRING, {"param_type": "String", "auto_complete": False, "name": "text", "auto_complete": False})
++INT_PARAM_TYPE = (click.INT, {"param_type": "Int", "auto_complete": False, "name": "integer", "auto_complete": False})
++BOOL_PARAM_TYPE = (click.BOOL, {"param_type": "Bool", "auto_complete": False, "name": "boolean", "auto_complete": False})
+ HELP_OPTION = (
+     None,
+     {
+@@ -19,6 +19,7 @@ HELP_OPTION = (
+         "multiple": False,
+         "default": False,
+         "envvar": None,
++        "auto_complete": False,
+         "help": "Show this message and exit.",
+         "prompt": None,
+         "is_flag": True,
+@@ -40,6 +41,7 @@ NAME_ARGUMENT = (
+         "multiple": False,
+         "default": None,
+         "envvar": None,
++        "auto_complete": False,
+     },
+ )
+ NUMBER_OPTION = (
+@@ -55,6 +57,7 @@ NUMBER_OPTION = (
+         "multiple": False,
+         "default": 1,
+         "envvar": None,
++        "auto_complete": False,
+         "help": None,
+         "prompt": None,
+         "is_flag": False,
+@@ -96,19 +99,19 @@ HELLO_GROUP = (
+     [
+         pytest.param(
+             click.types.FuncParamType(range),
+-            {"param_type": "Func", "name": "range", "func": range},
++            {"param_type": "Func", "auto_complete": False, "name": "range", "func": range},
+             id="Func ParamType",
+         ),
+         pytest.param(
+             click.UNPROCESSED,
+-            {"param_type": "Unprocessed", "name": "text"},
++            {"param_type": "Unprocessed", "auto_complete": False, "name": "text"},
+             id="UNPROCESSED ParamType",
+         ),
+         pytest.param(*STRING_PARAM_TYPE, id="STRING ParamType"),
+         pytest.param(
+             click.Choice(("a", "b")),
+             {
+-                "param_type": "Choice",
++                "param_type": "Choice", "auto_complete": False,
+                 "name": "choice",
+                 "choices": ("a", "b"),
+                 "case_sensitive": True,
+@@ -117,14 +120,14 @@ HELLO_GROUP = (
+         ),
+         pytest.param(
+             click.DateTime(["%Y-%m-%d"]),
+-            {"param_type": "DateTime", "name": "datetime", "formats": ["%Y-%m-%d"]},
++            {"param_type": "DateTime", "auto_complete": False, "name": "datetime", "formats": ["%Y-%m-%d"]},
+             id="DateTime ParamType",
+         ),
+         pytest.param(*INT_PARAM_TYPE, id="INT ParamType"),
+         pytest.param(
+             click.IntRange(0, 10, clamp=True),
+             {
+-                "param_type": "IntRange",
++                "param_type": "IntRange", "auto_complete": False,
+                 "name": "integer range",
+                 "min": 0,
+                 "max": 10,
+@@ -135,12 +138,12 @@ HELLO_GROUP = (
+             id="IntRange ParamType",
+         ),
+         pytest.param(
+-            click.FLOAT, {"param_type": "Float", "name": "float"}, id="FLOAT ParamType"
++            click.FLOAT, {"param_type": "Float", "auto_complete": False, "name": "float"}, id="FLOAT ParamType"
+         ),
+         pytest.param(
+             click.FloatRange(-0.5, 0.5),
+             {
+-                "param_type": "FloatRange",
++                "param_type": "FloatRange", "auto_complete": False,
+                 "name": "float range",
+                 "min": -0.5,
+                 "max": 0.5,
+@@ -152,17 +155,17 @@ HELLO_GROUP = (
+         ),
+         pytest.param(*BOOL_PARAM_TYPE, id="Bool ParamType"),
+         pytest.param(
+-            click.UUID, {"param_type": "UUID", "name": "uuid"}, id="UUID ParamType"
++            click.UUID, {"param_type": "UUID", "auto_complete": False, "name": "uuid"}, id="UUID ParamType"
+         ),
+         pytest.param(
+             click.File(),
+-            {"param_type": "File", "name": "filename", "mode": "r", "encoding": None},
++            {"param_type": "File", "auto_complete": False, "name": "filename", "mode": "r", "encoding": None},
+             id="File ParamType",
+         ),
+         pytest.param(
+             click.Path(),
+             {
+-                "param_type": "Path",
++                "param_type": "Path", "auto_complete": False,
+                 "name": "path",
+                 "exists": False,
+                 "file_okay": True,
+@@ -176,7 +179,7 @@ HELLO_GROUP = (
+         pytest.param(
+             click.Tuple((click.STRING, click.INT)),
+             {
+-                "param_type": "Tuple",
++                "param_type": "Tuple", "auto_complete": False,
+                 "name": "<text integer>",
+                 "types": [STRING_PARAM_TYPE[1], INT_PARAM_TYPE[1]],
+             },
+@@ -195,7 +198,7 @@ HELLO_GROUP = (
+                 "nargs": 1,
+                 "multiple": False,
+                 "default": False,
+-                "envvar": None,
++                "envvar": None, "auto_complete": False,
+                 "help": None,
+                 "prompt": None,
+                 "is_flag": True,
+diff --git a/tests/test_smart_completion.py b/tests/test_smart_completion.py
+new file mode 100644
+index 0000000..0cd1cb3
+--- /dev/null
++++ b/tests/test_smart_completion.py
+@@ -0,0 +1,99 @@
++
++import click
++import os
++import subprocess
++from click.shell_completion import CompletionItem
++
++def test_smart_completion_usernames(monkeypatch):
++    @click.command()
++    @click.option("--user", auto_complete=True)
++    def cli(user):
++        pass
++
++    ctx = click.Context(cli)
++    param = cli.params[0]
++    
++    # Mock pwd if on Unix
++    try:
++        import pwd
++        completions = param.shell_complete(ctx, "")
++        # Just check it returns something or at least doesn't crash
++        assert isinstance(completions, list)
++    except ImportError:
++        # On Windows, it should return an empty list
++        completions = param.shell_complete(ctx, "")
++        assert completions == []
++
++def test_smart_completion_git_branches(monkeypatch):
++    @click.command()
++    @click.option("--branch", auto_complete=True)
++    def cli(branch):
++        pass
++
++    ctx = click.Context(cli)
++    param = cli.params[0]
++
++    def mock_check_output(*args, **kwargs):
++        return "main\nfeature-branch\n"
++
++    monkeypatch.setattr(subprocess, "check_output", mock_check_output)
++    
++    completions = param.shell_complete(ctx, "feat")
++    assert len(completions) == 1
++    assert completions[0].value == "feature-branch"
++
++def test_smart_completion_paths():
++    @click.command()
++    @click.option("--file", auto_complete=True)
++    def cli(file):
++        pass
++
++    ctx = click.Context(cli)
++    param = cli.params[0]
++    
++    completions = param.shell_complete(ctx, "test")
++    assert len(completions) == 1
++    assert completions[0].type == "file"
++
++def test_smart_completion_env_vars(monkeypatch):
++    @click.command()
++    @click.option("--env-var", auto_complete=True)
++    def cli(env_var):
++        pass
++
++    ctx = click.Context(cli)
++    param = cli.params[0]
++    
++    monkeypatch.setitem(os.environ, "CLICK_TEST_VAR", "1")
++    
++    completions = param.shell_complete(ctx, "CLICK_TEST")
++    assert len(completions) == 1
++    assert completions[0].value == "CLICK_TEST_VAR"
++
++def test_smart_completion_disabled():
++    @click.command()
++    @click.option("--user")
++    def cli(user):
++        pass
++
++    ctx = click.Context(cli)
++    param = cli.params[0]
++    
++    completions = param.shell_complete(ctx, "")
++    assert completions == []
++
++def test_info_dict_auto_complete():
++    @click.command()
++    @click.option("--user", auto_complete=True)
++    @click.argument("name")
++    def cli(user, name):
++        pass
++
++    ctx = click.Context(cli)
++    info = cli.to_info_dict(ctx)
++    
++    user_info = [p for p in info["params"] if p["name"] == "user"][0]
++    assert user_info["auto_complete"] is True
++    
++    name_info = [p for p in info["params"] if p["name"] == "name"][0]
++    assert name_info["auto_complete"] is False

@@ -1,0 +1,81 @@
+diff --git a/src/datasets/features/image.py b/src/datasets/features/image.py
+index 7555e160a..455a26d23 100644
+--- a/src/datasets/features/image.py
++++ b/src/datasets/features/image.py
+@@ -82,6 +82,7 @@ class Image:
+     """
+ 
+     mode: Optional[str] = None
++    crop_margin: Optional[int] = None
+     decode: bool = True
+     id: Optional[str] = None
+     # Automatically constructed
+@@ -186,8 +187,15 @@ class Image:
+         else:
+             image = PIL.Image.open(BytesIO(bytes_))
+         image.load()  # to avoid "Too many open files" errors
++        if self.crop_margin:
++            width, height = image.size
++            if self.crop_margin * 2 >= width or self.crop_margin * 2 >= height:
++                raise ValueError(f"Crop margin {self.crop_margin} is too large for image size {image.size}")
++            image = image.crop((self.crop_margin, self.crop_margin, width - self.crop_margin, height - self.crop_margin))
+         if self.mode and self.mode != image.mode:
+             image = image.convert(self.mode)
++        elif image.mode == "CMYK":
++            image = image.convert("RGB")
+         return image
+ 
+     def flatten(self) -> Union["FeatureType", Dict[str, "FeatureType"]]:
+diff --git a/tests/features/test_image.py b/tests/features/test_image.py
+index 9a6f1f294..f682d40df 100644
+--- a/tests/features/test_image.py
++++ b/tests/features/test_image.py
+@@ -1,6 +1,7 @@
+ import os
+ import tarfile
+ import warnings
++from io import BytesIO
+ 
+ import numpy as np
+ import pandas as pd
+@@ -103,6 +104,40 @@ def test_image_change_mode(shared_datadir):
+     assert decoded_example.size == (640, 480)
+     assert decoded_example.mode == "YCbCr"
+ 
++@require_pil
++def test_image_crop_margin():
++    import PIL.Image
++    # Create an image 100x100
++    rgb_data = np.zeros((100, 100, 3), dtype=np.uint8)
++    # Draw a border
++    rgb_data[0:5, :, :] = 255 # Top
++    rgb_data[95:100, :, :] = 255 # Bottom
++    rgb_data[:, 0:5, :] = 255 # Left
++    rgb_data[:, 95:100, :] = 255 # Right
++    
++    rgb_image = PIL.Image.fromarray(rgb_data)
++    buffer = BytesIO()
++    rgb_image.save(buffer, format="PNG")
++    image_bytes = buffer.getvalue()
++    
++    # Decode without crop
++    image_feature = Image()
++    decoded_example = image_feature.decode_example({"path": None, "bytes": image_bytes})
++    assert decoded_example.size == (100, 100)
++    assert np.array(decoded_example)[0, 0, 0] == 255
++    
++    # Decode with crop margin 5
++    image_feature_crop = Image(crop_margin=5)
++    decoded_example_crop = image_feature_crop.decode_example({"path": None, "bytes": image_bytes})
++    assert decoded_example_crop.size == (90, 90)
++    assert np.array(decoded_example_crop)[0, 0, 0] == 0 # The border should be gone
++    
++    # Test margin too large
++    image_feature_too_large = Image(crop_margin=50)
++    with pytest.raises(ValueError, match="Crop margin 50 is too large"):
++        image_feature_too_large.decode_example({"path": None, "bytes": image_bytes})
++
++
+ 
+ @require_pil
+ def test_dataset_with_image_feature(shared_datadir):

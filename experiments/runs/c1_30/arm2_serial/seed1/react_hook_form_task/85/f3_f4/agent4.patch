@@ -1,0 +1,130 @@
+diff --git a/src/logic/createFormControl.ts b/src/logic/createFormControl.ts
+index fb589b9a..b6f5a056 100644
+--- a/src/logic/createFormControl.ts
++++ b/src/logic/createFormControl.ts
+@@ -129,6 +129,8 @@ export function createFormControl<
+     action: false,
+     mount: false,
+     watch: false,
++    isDebouncingValues: false,
++    hasResolvedInitialDefaults: false,
+   };
+   let _names: Names = {
+     mount: new Set(),
+@@ -1389,14 +1391,23 @@ export function createFormControl<
+     };
+   };
+ 
+-  const _resetDefaultValues = () =>
+-    isFunction(_options.defaultValues) &&
+-    _options.defaultValues().then((values: TFieldValues) => {
+-      reset(values, _options.resetOptions);
+-      _subjects.state.next({
+-        isLoading: false,
++  const _resetDefaultValues = () => {
++    if (isFunction(_options.defaultValues)) {
++      _options.defaultValues().then((values: TFieldValues) => {
++        reset(values, _options.resetOptions);
++        _subjects.state.next({
++          isLoading: false,
++        });
++        if (!_state.hasResolvedInitialDefaults) {
++          _options.onDefaultValuesResolved?.(values);
++          _state.hasResolvedInitialDefaults = true;
++        }
+       });
+-    });
++    } else if (!_state.hasResolvedInitialDefaults) {
++      _options.onDefaultValuesResolved?.(_defaultValues as TFieldValues);
++      _state.hasResolvedInitialDefaults = true;
++    }
++  };
+ 
+   return {
+     control: {
+diff --git a/src/types/form.ts b/src/types/form.ts
+index c25c1387..a294fca0 100644
+--- a/src/types/form.ts
++++ b/src/types/form.ts
+@@ -124,6 +124,8 @@ export type UseFormProps<
+   progressive: boolean;
+   criteriaMode: CriteriaMode;
+   delayError: number;
++  debounceValuesMs: number;
++  onDefaultValuesResolved?: (defaultValues: TFieldValues) => void;
+ }>;
+ 
+ export type FieldNamesMarkedBoolean<TFieldValues extends FieldValues> = DeepMap<
+@@ -777,6 +779,8 @@ export type Control<
+     mount: boolean;
+     action: boolean;
+     watch: boolean;
++    isDebouncingValues: boolean;
++    hasResolvedInitialDefaults: boolean;
+   };
+   _reset: UseFormReset<TFieldValues>;
+   _options: UseFormProps<TFieldValues, TContext>;
+diff --git a/src/useForm.ts b/src/useForm.ts
+index 27cc6f29..5cbc50fb 100644
+--- a/src/useForm.ts
++++ b/src/useForm.ts
+@@ -50,10 +50,14 @@ export function useForm<
+ >(
+   props: UseFormProps<TFieldValues, TContext> = {},
+ ): UseFormReturn<TFieldValues, TContext, TTransformedValues> {
++  const { values, onDefaultValuesResolved, debounceValuesMs } = props;
+   const _formControl = React.useRef<
+     UseFormReturn<TFieldValues, TContext, TTransformedValues> | undefined
+   >();
+   const _values = React.useRef<typeof props.values>();
++  const resetValuesTimeoutRef = React.useRef<ReturnType<
++    typeof setTimeout
++  > | null>(null);
+   const [formState, updateFormState] = React.useState<FormState<TFieldValues>>({
+     isDirty: false,
+     isValidating: false,
+@@ -118,14 +122,39 @@ export function useForm<
+   }, [control, formState.isDirty]);
+ 
+   React.useEffect(() => {
+-    if (props.values && !deepEqual(props.values, _values.current)) {
+-      control._reset(props.values, control._options.resetOptions);
+-      _values.current = props.values;
+-      updateFormState((state) => ({ ...state }));
++    if (values && !deepEqual(values, _values.current)) {
++      if (debounceValuesMs && debounceValuesMs > 0) {
++        resetValuesTimeoutRef.current &&
++          clearTimeout(resetValuesTimeoutRef.current);
++        control._state.isDebouncingValues = true;
++        resetValuesTimeoutRef.current = setTimeout(() => {
++          control._state.isDebouncingValues = false;
++          control._reset(values, control._options.resetOptions);
++          _values.current = values;
++          updateFormState((state) => ({ ...state }));
++        }, debounceValuesMs);
++      } else {
++        control._reset(values, control._options.resetOptions);
++        _values.current = values;
++        updateFormState((state) => ({ ...state }));
++      }
++      if (!control._state.hasResolvedInitialDefaults) {
++        onDefaultValuesResolved?.(values);
++        control._state.hasResolvedInitialDefaults = true;
++      }
+     } else {
+       control._resetDefaultValues();
+     }
+-  }, [props.values, control]);
++  }, [values, control, onDefaultValuesResolved, debounceValuesMs]);
++
++  React.useEffect(
++    () => () => {
++      if (resetValuesTimeoutRef.current) {
++        clearTimeout(resetValuesTimeoutRef.current);
++      }
++    },
++    [],
++  );
+ 
+   React.useEffect(() => {
+     if (props.errors) {

@@ -1,0 +1,173 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..6a2b6749
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,8 @@
++# Repository Insights
++
++## Jinja2 Loaders
++- `FileSystemLoader` now supports environment variable expansion (e.g., `$HOME`, `${TEMPLATE_DIR}`) and user home directory shortcuts (e.g., `~/templates`) in its search paths.
++- Expansion is performed using `os.path.expandvars()` followed by `os.path.expanduser()`.
++- This expansion happens during loader initialization.
++- `FileSystemLoader` also supports search path priority. Path items can be tuples of `(path, priority)`. Higher priority paths are searched first. Paths without explicit priority default to 0. Stable sorting is used for paths with the same priority.
++
+diff --git a/src/jinja2/loaders.py b/src/jinja2/loaders.py
+index d7d9bd04..25f79ea9 100644
+--- a/src/jinja2/loaders.py
++++ b/src/jinja2/loaders.py
+@@ -165,26 +165,62 @@ class FileSystemLoader(BaseLoader):
+ 
+         loader = FileSystemLoader(["/override/templates", "/default/templates"])
+ 
++    Path items can also be tuples in the form ``(path, priority)`` to
++    control search order independently of registration order. Higher
++    priority values are searched first. Paths without explicit priority
++    default to 0.
++
++    .. code-block:: python
++
++        loader = FileSystemLoader([
++            ("/high/priority/themes", 100),
++            ("/medium/priority/plugins", 50),
++            "/default/templates",
++            ("/low/priority/fallback", -10)
++        ])
++
++    .. versionchanged:: 2.8
++        Added the ``followlinks`` parameter.
++
++    .. versionchanged:: 3.2
++        Added support for search path priority.
++
+     :param searchpath: A path, or list of paths, to the directory that
+         contains the templates.
+     :param encoding: Use this encoding to read the text from template
+         files.
+     :param followlinks: Follow symbolic links in the path.
+-
+-    .. versionchanged:: 2.8
+-        Added the ``followlinks`` parameter.
+     """
+ 
+     def __init__(
+         self,
+-        searchpath: t.Union[str, os.PathLike, t.Sequence[t.Union[str, os.PathLike]]],
++        searchpath: t.Union[
++            str,
++            os.PathLike,
++            t.Sequence[
++                t.Union[str, os.PathLike, t.Tuple[t.Union[str, os.PathLike], int]]
++            ],
++        ],
+         encoding: str = "utf-8",
+         followlinks: bool = False,
+     ) -> None:
+         if not isinstance(searchpath, abc.Iterable) or isinstance(searchpath, str):
+             searchpath = [searchpath]
+ 
+-        self.searchpath = [os.fspath(p) for p in searchpath]
++        processed_paths = []
++
++        for i, item in enumerate(searchpath):
++            if isinstance(item, tuple) and len(item) == 2:
++                path, priority = item
++            else:
++                path, priority = item, 0
++
++            path = os.path.expanduser(os.path.expandvars(os.fspath(path)))
++            processed_paths.append((path, priority, i))
++
++        # Sort by priority descending, then by original index to maintain stability
++        processed_paths.sort(key=lambda x: (-x[1], x[2]))
++        self.searchpath = [p for p, prio, idx in processed_paths]
+         self.encoding = encoding
+         self.followlinks = followlinks
+ 
+diff --git a/tests/test_loader.py b/tests/test_loader.py
+index b300c8f2..5f3305a2 100644
+--- a/tests/test_loader.py
++++ b/tests/test_loader.py
+@@ -172,6 +172,82 @@ class TestFileSystemLoader:
+         assert t.render() == expect
+ 
+ 
++    def test_expand_vars(self, monkeypatch, tmp_path):
++        (tmp_path / "test.html").write_text("VAR")
++        monkeypatch.setenv("T_DIR", str(tmp_path))
++        loader = loaders.FileSystemLoader("$T_DIR")
++        assert loader.searchpath == [str(tmp_path)]
++        env = Environment(loader=loader)
++        assert env.get_template("test.html").render() == "VAR"
++
++    def test_expand_user(self, monkeypatch, tmp_path):
++        (tmp_path / "test.html").write_text("USER")
++        monkeypatch.setenv("HOME", str(tmp_path))
++        monkeypatch.setenv("USERPROFILE", str(tmp_path))
++        loader = loaders.FileSystemLoader("~/")
++        assert loader.searchpath == [os.path.expanduser("~/")]
++        env = Environment(loader=loader)
++        assert env.get_template("test.html").render() == "USER"
++
++    def test_expand_mixed(self, monkeypatch, tmp_path):
++        dir1 = tmp_path / "dir1"
++        dir1.mkdir()
++        dir2 = tmp_path / "dir2"
++        dir2.mkdir()
++        monkeypatch.setenv("D1", str(dir1))
++        loader = loaders.FileSystemLoader(["$D1", str(dir2)])
++        assert loader.searchpath == [str(dir1), str(dir2)]
++
++    def test_priority(self, tmp_path):
++        d1 = tmp_path / "d1"
++        d1.mkdir()
++        (d1 / "test.html").write_text("d1")
++        d2 = tmp_path / "d2"
++        d2.mkdir()
++        (d2 / "test.html").write_text("d2")
++        d3 = tmp_path / "d3"
++        d3.mkdir()
++        (d3 / "test.html").write_text("d3")
++
++        loader = loaders.FileSystemLoader([(str(d1), 10), (str(d2), 20), str(d3)])
++        assert loader.searchpath == [str(d2), str(d1), str(d3)]
++        env = Environment(loader=loader)
++        assert env.get_template("test.html").render() == "d2"
++
++    def test_priority_stable_sort(self, tmp_path):
++        d1 = tmp_path / "d1"
++        d1.mkdir()
++        d2 = tmp_path / "d2"
++        d2.mkdir()
++        loader = loaders.FileSystemLoader([(str(d1), 10), (str(d2), 10)])
++        assert loader.searchpath == [str(d1), str(d2)]
++
++    def test_priority_negative(self, tmp_path):
++        d1 = tmp_path / "d1"
++        d1.mkdir()
++        d2 = tmp_path / "d2"
++        d2.mkdir()
++        loader = loaders.FileSystemLoader([(str(d1), -10), str(d2)])
++        assert loader.searchpath == [str(d2), str(d1)]
++
++    def test_priority_with_expansion(self, monkeypatch, tmp_path):
++        prio_dir = tmp_path / "prio"
++        prio_dir.mkdir()
++        (prio_dir / "test.html").write_text("prio")
++        reg_dir = tmp_path / "reg"
++        reg_dir.mkdir()
++        (reg_dir / "test.html").write_text("reg")
++
++        monkeypatch.setenv("PRIO_PATH", str(prio_dir))
++        monkeypatch.setenv("REG_PATH", str(reg_dir))
++
++        loader = loaders.FileSystemLoader([("$REG_PATH", 0), ("$PRIO_PATH", 10)])
++        assert loader.searchpath == [str(prio_dir), str(reg_dir)]
++        env = Environment(loader=loader)
++        assert env.get_template("test.html").render() == "prio"
++
++
++
+ class TestModuleLoader:
+     archive = None
+ 

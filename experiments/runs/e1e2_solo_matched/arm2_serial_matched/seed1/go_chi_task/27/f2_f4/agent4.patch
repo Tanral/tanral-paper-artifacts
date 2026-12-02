@@ -1,0 +1,225 @@
+diff --git a/mux.go b/mux.go
+index 56fa4d2..0ddacfe 100644
+--- a/mux.go
++++ b/mux.go
+@@ -107,27 +107,57 @@ func (mx *Mux) Use(middlewares ...func(http.Handler) http.Handler) {
+ // Handle adds the route `pattern` that matches any http method to
+ // execute the `handler` http.Handler.
+ func (mx *Mux) Handle(pattern string, handler http.Handler) {
++	method := mALL
++	path := pattern
++
+ 	parts := strings.SplitN(pattern, " ", 2)
+ 	if len(parts) == 2 {
+ 		methodStr := strings.ToUpper(parts[0])
+-		path := parts[1]
++		path = parts[1]
+ 
+-		method, ok := methodMap[methodStr]
++		var ok bool
++		method, ok = methodMap[methodStr]
+ 		if !ok {
+ 			panic("chi: invalid HTTP method specified in pattern: " + methodStr)
+ 		}
+-
+-		mx.handle(method, path, handler)
+-		return
+ 	}
+ 
+-	mx.handle(mALL, pattern, handler)
++	if strings.HasSuffix(path, "/*") {
++		prefix := path[:len(path)-2]
++		if len(prefix) > 0 && prefix[len(prefix)-1] != '/' {
++			mx.handle(method, prefix, handler)
++			mx.handle(method, prefix+"/", handler)
++		}
++	}
++	mx.handle(method, path, handler)
+ }
+ 
+ // HandleFunc adds the route `pattern` that matches any http method to
+ // execute the `handlerFn` http.HandlerFunc.
+ func (mx *Mux) HandleFunc(pattern string, handlerFn http.HandlerFunc) {
+-	mx.handle(mALL, pattern, handlerFn)
++	method := mALL
++	path := pattern
++
++	parts := strings.SplitN(pattern, " ", 2)
++	if len(parts) == 2 {
++		methodStr := strings.ToUpper(parts[0])
++		path = parts[1]
++
++		var ok bool
++		method, ok = methodMap[methodStr]
++		if !ok {
++			panic("chi: invalid HTTP method specified in pattern: " + methodStr)
++		}
++	}
++
++	if strings.HasSuffix(path, "/*") {
++		prefix := path[:len(path)-2]
++		if len(prefix) > 0 && prefix[len(prefix)-1] != '/' {
++			mx.handle(method, prefix, handlerFn)
++			mx.handle(method, prefix+"/", handlerFn)
++		}
++	}
++	mx.handle(method, path, handlerFn)
+ }
+ 
+ // Method adds the route `pattern` that matches `method` http method to
+@@ -365,7 +395,7 @@ func (mx *Mux) Middlewares() Middlewares {
+ // Note: the *Context state is updated during execution, so manage
+ // the state carefully or make a NewRouteContext().
+ func (mx *Mux) Match(rctx *Context, method, path string) bool {
+-	m, ok := methodMap[method]
++	m, ok := methodMap[strings.ToUpper(method)]
+ 	if !ok {
+ 		return false
+ 	}
+@@ -446,7 +476,7 @@ func (mx *Mux) routeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	if rctx.RouteMethod == "" {
+ 		rctx.RouteMethod = r.Method
+ 	}
+-	method, ok := methodMap[rctx.RouteMethod]
++	method, ok := methodMap[strings.ToUpper(rctx.RouteMethod)]
+ 	if !ok {
+ 		mx.MethodNotAllowedHandler().ServeHTTP(w, r)
+ 		return
+diff --git a/mux_test.go b/mux_test.go
+index 9190cb5..9dd631c 100644
+--- a/mux_test.go
++++ b/mux_test.go
+@@ -669,6 +669,16 @@ func TestMuxHandlePatternValidation(t *testing.T) {
+ 			expectedBody:   "with-prefix POST",
+ 			expectedStatus: http.StatusOK,
+ 		},
++		{
++			name:           "Valid pattern with HTTP DEL",
++			pattern:        "DEL /products/{id}",
++			shouldPanic:    false,
++			method:         "DELETE",
++			path:           "/products/456",
++			expectedBody:   "with-prefix DEL",
++			expectedStatus: http.StatusOK,
++		},
++
+ 		// Invalid patterns
+ 		{
+ 			name:        "Invalid pattern with no method",
+@@ -715,6 +725,38 @@ func TestMuxHandlePatternValidation(t *testing.T) {
+ 	}
+ }
+ 
++func TestMuxHandleFuncPattern(t *testing.T) {
++	r := NewRouter()
++	r.HandleFunc("GET /path", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("get path"))
++	})
++	r.HandleFunc("POST /path", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("post path"))
++	})
++	r.HandleFunc("DEL /path", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("delete path"))
++	})
++	r.HandleFunc("get /case", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("get case"))
++	})
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	if _, body := testRequest(t, ts, "GET", "/path", nil); body != "get path" {
++		t.Errorf("expected 'get path', got '%s'", body)
++	}
++	if _, body := testRequest(t, ts, "POST", "/path", nil); body != "post path" {
++		t.Errorf("expected 'post path', got '%s'", body)
++	}
++	if _, body := testRequest(t, ts, "DELETE", "/path", nil); body != "delete path" {
++		t.Errorf("expected 'delete path', got '%s'", body)
++	}
++	if _, body := testRequest(t, ts, "GET", "/case", nil); body != "get case" {
++		t.Errorf("expected 'get case', got '%s'", body)
++	}
++}
++
+ func TestRouterFromMuxWith(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -1923,3 +1965,55 @@ func BenchmarkMux(b *testing.B) {
+ 		})
+ 	}
+ }
++
++func TestMethodPathPrefix(t *testing.T) {
++	r := NewRouter()
++
++	catchAll := func(w http.ResponseWriter, r *http.Request) {
++		w.WriteHeader(200)
++		w.Write([]byte("catchall"))
++	}
++
++	r.HandleFunc("GET /admin/*", catchAll)
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	if _, body := testRequest(t, ts, "GET", "/admin/any", nil); body != "catchall" {
++		t.Errorf("Expected catchall for /admin/any, got %s", body)
++	}
++	if _, body := testRequest(t, ts, "GET", "/admin/", nil); body != "catchall" {
++		t.Errorf("Expected catchall for /admin/, got %s", body)
++	}
++	if _, body := testRequest(t, ts, "GET", "/admin", nil); body != "catchall" {
++		t.Errorf("Expected catchall for /admin, got %s", body)
++	}
++
++	if resp, body := testRequest(t, ts, "POST", "/admin/any", nil); resp.StatusCode != 405 {
++		t.Errorf("Expected 405 for POST, got %d %s", resp.StatusCode, body)
++	}
++}
++
++func TestHandlePrefix(t *testing.T) {
++	r := NewRouter()
++
++	catchAll := func(w http.ResponseWriter, r *http.Request) {
++		w.WriteHeader(200)
++		w.Write([]byte("catchall"))
++	}
++
++	r.Handle("/admin/*", http.HandlerFunc(catchAll))
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	if _, body := testRequest(t, ts, "GET", "/admin/any", nil); body != "catchall" {
++		t.Errorf("Expected catchall for /admin/any, got %s", body)
++	}
++	if _, body := testRequest(t, ts, "GET", "/admin/", nil); body != "catchall" {
++		t.Errorf("Expected catchall for /admin/, got %s", body)
++	}
++	if _, body := testRequest(t, ts, "GET", "/admin", nil); body != "catchall" {
++		t.Errorf("Expected catchall for /admin, got %s", body)
++	}
++}
+diff --git a/tree.go b/tree.go
+index c7d3bc5..7c779c1 100644
+--- a/tree.go
++++ b/tree.go
+@@ -34,6 +34,7 @@ var mALL = mCONNECT | mDELETE | mGET | mHEAD |
+ var methodMap = map[string]methodTyp{
+ 	http.MethodConnect: mCONNECT,
+ 	http.MethodDelete:  mDELETE,
++	"DEL":              mDELETE,
+ 	http.MethodGet:     mGET,
+ 	http.MethodHead:    mHEAD,
+ 	http.MethodOptions: mOPTIONS,
+@@ -791,6 +792,9 @@ func longestPrefix(k1, k2 string) int {
+ }
+ 
+ func methodTypString(method methodTyp) string {
++	if s, ok := reverseMethodMap[method]; ok {
++		return s
++	}
+ 	for s, t := range methodMap {
+ 		if method == t {
+ 			return s

@@ -1,0 +1,148 @@
+diff --git a/doc/help/commands.asciidoc b/doc/help/commands.asciidoc
+index f570a3ffd..a48f92dc3 100644
+--- a/doc/help/commands.asciidoc
++++ b/doc/help/commands.asciidoc
+@@ -29,6 +29,7 @@ possible to run or bind multiple commands by separating them with `;;`.
+ [options="header",width="75%",cols="25%,75%"]
+ |==============
+ |Command|Description
++|<<adblock-check,adblock-check>>|Check whether the given URL is blocked by the hosts blocker.
+ |<<adblock-update,adblock-update>>|Update block lists for both the host- and the Brave ad blocker.
+ |<<back,back>>|Go back in the history of the current tab.
+ |<<bind,bind>>|Bind a key to a command.
+@@ -140,6 +141,15 @@ possible to run or bind multiple commands by separating them with `;;`.
+ |<<zoom-in,zoom-in>>|Increase the zoom level for the current tab.
+ |<<zoom-out,zoom-out>>|Decrease the zoom level for the current tab.
+ |==============
++[[adblock-check]]
++=== adblock-check
++Syntax: +:adblock-check 'url'+
++
++Check whether the given URL is blocked by the hosts blocker.
++
++==== positional arguments
++* +'url'+: The URL to check.
++
+ [[adblock-update]]
+ === adblock-update
+ Update block lists for both the host- and the Brave ad blocker.
+diff --git a/qutebrowser/components/adblockcommands.py b/qutebrowser/components/adblockcommands.py
+index 3b2cbe24d..18da2c53c 100644
+--- a/qutebrowser/components/adblockcommands.py
++++ b/qutebrowser/components/adblockcommands.py
+@@ -19,8 +19,9 @@
+ 
+ """Commands relating to ad blocking."""
+ 
+-from qutebrowser.api import cmdutils
++from qutebrowser.api import cmdutils, message
+ from qutebrowser.components import braveadblock, hostblock
++from qutebrowser.utils import urlutils
+ 
+ 
+ @cmdutils.register()
+@@ -29,3 +30,17 @@ def adblock_update() -> None:
+     if braveadblock.ad_blocker is not None:
+         braveadblock.ad_blocker.adblock_update()
+     hostblock.host_blocker.adblock_update()
++
++
++@cmdutils.register()
++def adblock_check(url: str) -> None:
++    """Check whether the given URL is blocked by the hosts blocker.
++
++    Args:
++        url: The URL to check.
++    """
++    qurl = urlutils.fuzzy_url(url)
++    if hostblock.host_blocker.is_blocked(qurl):
++        message.info("Blocked by hosts: {}".format(qurl.toDisplayString()))
++    else:
++        message.info("Not blocked by hosts: {}".format(qurl.toDisplayString()))
+diff --git a/qutebrowser/components/hostblock.py b/qutebrowser/components/hostblock.py
+index 8a0174584..83aa87348 100644
+--- a/qutebrowser/components/hostblock.py
++++ b/qutebrowser/components/hostblock.py
+@@ -111,6 +111,13 @@ class HostBlocker:
+ 
+         self._config_hosts_file = str(config_dir / "blocked-hosts")
+ 
++    def is_blocked(self, request_url: QUrl, first_party_url: QUrl = None) -> bool:
++        """Check whether the given request is blocked.
++
++        This is a read-only query: it doesn't modify the blocker's state.
++        """
++        return self._is_blocked(request_url, first_party_url)
++
+     def _is_blocked(self, request_url: QUrl, first_party_url: QUrl = None) -> bool:
+         """Check whether the given request is blocked."""
+         if not self.enabled:
+@@ -124,10 +131,16 @@ class HostBlocker:
+         if not config.get("content.blocking.enabled", url=first_party_url):
+             return False
+ 
++        if blockutils.is_whitelisted_url(request_url):
++            return False
++
+         host = request_url.host()
+-        return (
+-            host in self._blocked_hosts or host in self._config_blocked_hosts
+-        ) and not blockutils.is_whitelisted_url(request_url)
++        while host:
++            if host in self._blocked_hosts or host in self._config_blocked_hosts:
++                return True
++            host = host.partition(".")[2]
++
++        return False
+ 
+     def filter_request(self, info: interceptor.Request) -> None:
+         """Block the given request if necessary."""
+diff --git a/tests/unit/components/test_hostblock.py b/tests/unit/components/test_hostblock.py
+index 8dd8d6dda..50d8fb06a 100644
+--- a/tests/unit/components/test_hostblock.py
++++ b/tests/unit/components/test_hostblock.py
+@@ -288,6 +288,44 @@ def test_disabled_blocking_per_url(config_stub, host_blocker_factory):
+     assert not host_blocker._is_blocked(url, first_party_url=QUrl(example_com))
+ 
+ 
++@pytest.mark.parametrize("blocked_set", ["_blocked_hosts", "_config_blocked_hosts"])
++@pytest.mark.parametrize("url", [
++    "http://example.com/",
++    "http://sub.example.com/",
++    "http://a.b.example.com/",
++])
++def test_parent_domain_blocks_subdomains(
++    config_stub, host_blocker_factory, blocked_set, url
++):
++    """Ensure a blocked parent domain also blocks all its subdomains."""
++    config_stub.val.content.blocking.method = "hosts"
++    config_stub.val.content.blocking.enabled = True
++    config_stub.val.content.blocking.whitelist = None
++
++    host_blocker = host_blocker_factory()
++    getattr(host_blocker, blocked_set).add("example.com")
++
++    assert host_blocker.is_blocked(QUrl(url))
++
++
++@pytest.mark.parametrize("blocked_set", ["_blocked_hosts", "_config_blocked_hosts"])
++def test_whitelist_overrides_blocked_parent_domain(
++    config_stub, host_blocker_factory, blocked_set
++):
++    """Ensure whitelisting takes precedence over a blocked parent domain."""
++    config_stub.val.content.blocking.method = "hosts"
++    config_stub.val.content.blocking.enabled = True
++    config_stub.val.content.blocking.whitelist = [
++        "https://sub.example.com/*",
++    ]
++
++    host_blocker = host_blocker_factory()
++    getattr(host_blocker, blocked_set).add("example.com")
++
++    assert not host_blocker.is_blocked(QUrl("https://sub.example.com/page"))
++    assert host_blocker.is_blocked(QUrl("https://other.example.com/page"))
++
++
+ def test_no_blocklist_update(config_stub, download_stub, host_blocker_factory):
+     """Ensure no URL is blocked when no block list exists."""
+     config_stub.val.content.blocking.hosts.lists = None

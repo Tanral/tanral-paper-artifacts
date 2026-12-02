@@ -1,0 +1,138 @@
+diff --git a/src/datasets/features/features.py b/src/datasets/features/features.py
+index 6a0da6401..f17500f36 100644
+--- a/src/datasets/features/features.py
++++ b/src/datasets/features/features.py
+@@ -1178,7 +1178,7 @@ def list_of_np_array_to_pyarrow_listarray(l_arr: List[np.ndarray], type: pa.Data
+         return pa.array([], type=type)
+ 
+ 
+-def require_decoding(feature: FeatureType, ignore_decode_attribute: bool = False) -> bool:
++def require_decoding(feature: Any, ignore_decode_attribute: bool = False) -> bool:
+     """Check if a (possibly nested) feature requires decoding.
+ 
+     Args:
+@@ -1189,15 +1189,101 @@ def require_decoding(feature: FeatureType, ignore_decode_attribute: bool = False
+         :obj:`bool`
+     """
+     if isinstance(feature, dict):
+-        return any(require_decoding(f) for f in feature.values())
++        return any(require_decoding(f, ignore_decode_attribute=ignore_decode_attribute) for f in feature.values())
+     elif isinstance(feature, (list, tuple)):
+-        return require_decoding(feature[0])
++        return require_decoding(feature[0], ignore_decode_attribute=ignore_decode_attribute)
+     elif isinstance(feature, Sequence):
+-        return require_decoding(feature.feature)
++        return require_decoding(feature.feature, ignore_decode_attribute=ignore_decode_attribute)
++    elif hasattr(feature, "require_decoding"):
++        return feature.require_decoding(ignore_decode_attribute=ignore_decode_attribute)
+     else:
+-        return hasattr(feature, "decode_example") and (feature.decode if not ignore_decode_attribute else True)
++        return hasattr(feature, "decode_example") and (
++            getattr(feature, "decode", True) if not ignore_decode_attribute else True
++        )
++
++
++def keep_features_dicts_synced(cls):
++    """
++    Decorator to keep the secondary dictionary, `_column_requires_decoding`, synchronized with the main features dictionary.
++    """
++
++    def _sync_column_requires_decoding(self, key, feature):
++        if hasattr(self, "_column_requires_decoding"):
++            self._column_requires_decoding[key] = require_decoding(feature)
++
++    def _delete_column_requires_decoding(self, key):
++        if hasattr(self, "_column_requires_decoding"):
++            self._column_requires_decoding.pop(key, None)
++
++    def wrap_setitem(method):
++        def wrapper(self, key, value):
++            out = method(self, key, value)
++            _sync_column_requires_decoding(self, key, value)
++            return out
++
++        return wrapper
++
++    def wrap_delitem(method):
++        def wrapper(self, key):
++            out = method(self, key)
++            _delete_column_requires_decoding(self, key)
++            return out
++
++        return wrapper
++
++    def wrap_update(method):
++        def wrapper(self, *args, **kwargs):
++            out = method(self, *args, **kwargs)
++            if hasattr(self, "_column_requires_decoding"):
++                self._column_requires_decoding.update({col: require_decoding(feature) for col, feature in self.items()})
++            return out
+ 
++        return wrapper
+ 
++    def wrap_pop(method):
++        def wrapper(self, key, *args):
++            out = method(self, key, *args)
++            _delete_column_requires_decoding(self, key)
++            return out
++
++        return wrapper
++
++    def wrap_popitem(method):
++        def wrapper(self):
++            key, value = method(self)
++            _delete_column_requires_decoding(self, key)
++            return key, value
++
++        return wrapper
++
++    def wrap_clear(method):
++        def wrapper(self):
++            out = method(self)
++            if hasattr(self, "_column_requires_decoding"):
++                self._column_requires_decoding.clear()
++            return out
++
++        return wrapper
++
++    def wrap_setdefault(method):
++        def wrapper(self, key, default=None):
++            out = method(self, key, default)
++            _sync_column_requires_decoding(self, key, self[key])
++            return out
++
++        return wrapper
++
++    cls.__setitem__ = wrap_setitem(cls.__setitem__)
++    cls.__delitem__ = wrap_delitem(cls.__delitem__)
++    cls.update = wrap_update(cls.update)
++    cls.pop = wrap_pop(cls.pop if "pop" in cls.__dict__ else dict.pop)
++    cls.popitem = wrap_popitem(cls.popitem if "popitem" in cls.__dict__ else dict.popitem)
++    cls.clear = wrap_clear(cls.clear if "clear" in cls.__dict__ else dict.clear)
++    cls.setdefault = wrap_setdefault(cls.setdefault if "setdefault" in cls.__dict__ else dict.setdefault)
++    return cls
++
++
++@keep_features_dicts_synced
+ class Features(dict):
+     """A special dictionary that defines the internal structure of a dataset.
+ 
+@@ -1233,17 +1319,13 @@ class Features(dict):
+ 
+     def __init__(self, *args, **kwargs):
+         super().__init__(*args, **kwargs)
+-        self._column_requires_decoding: Dict[str, bool] = {
+-            col: require_decoding(feature) for col, feature in self.items()
+-        }
++        self._column_requires_decoding: Dict[str, bool] = {col: require_decoding(feature) for col, feature in self.items()}
+ 
+     def __setitem__(self, column_name: str, feature: FeatureType):
+         super().__setitem__(column_name, feature)
+-        self._column_requires_decoding[column_name] = require_decoding(feature)
+ 
+     def __delitem__(self, column_name: str):
+         super().__delitem__(column_name)
+-        del self._column_requires_decoding[column_name]
+ 
+     def update(self, iterable, **kwds):
+         if hasattr(iterable, "keys"):

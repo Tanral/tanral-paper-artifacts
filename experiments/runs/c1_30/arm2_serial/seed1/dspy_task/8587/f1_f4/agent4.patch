@@ -1,0 +1,137 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..2065254b
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,9 @@
++# Repository Specific Knowledge
++
++## Streaming Listener Idle Timeout
++The `StreamListener` now supports an optional idle timeout through `idle_timeout_s`. This prevents indefinitely stuck UIs when the backend stalls during streaming.
++
++- **Usage**: Pass `idle_timeout_s` (float) to `StreamListener` constructor.
++- **Monitoring**: The caller must periodically call `tick(now_ts=...)` on the listener.
++- **Behavior**: If the timeout is reached after the stream has started, `tick()` returns a `StreamResponse` with an empty `chunk` and `is_last_chunk=True`. The listener state is then unconditionally reset.
++- **Implementation details**: `receive()` updates `_last_chunk_ts` whenever a non-empty chunk is received.
+diff --git a/dspy/streaming/messages.py b/dspy/streaming/messages.py
+index 9a73f19b..4170a0a4 100644
+--- a/dspy/streaming/messages.py
++++ b/dspy/streaming/messages.py
+@@ -14,6 +14,7 @@ class StreamResponse:
+     predict_name: str
+     signature_field_name: str
+     chunk: str
++    is_last_chunk: bool
+ 
+ 
+ @dataclass
+diff --git a/dspy/streaming/streaming_listener.py b/dspy/streaming/streaming_listener.py
+index 98fd4aca..5f282711 100644
+--- a/dspy/streaming/streaming_listener.py
++++ b/dspy/streaming/streaming_listener.py
+@@ -1,4 +1,5 @@
+ import re
++import time
+ from collections import defaultdict
+ from queue import Queue
+ from typing import TYPE_CHECKING, Any
+@@ -26,6 +27,7 @@ class StreamListener:
+         predict: Any = None,
+         predict_name: str | None = None,
+         allow_reuse: bool = False,
++        idle_timeout_s: float | None = None,
+     ):
+         """
+         Args:
+@@ -36,6 +38,8 @@ class StreamListener:
+                 automatically look for the predictor that has the `signature_field_name` in its signature.
+             allow_reuse: If True, the stream listener can be reused for multiple streams. Please note that this could
+                 hurt the performance because the same stream chunk is sent to multiple listeners.
++            idle_timeout_s: The maximum time in seconds to wait for the next chunk. If the time exceeds this value,
++                the stream listening will be terminated.
+         """
+         self.signature_field_name = signature_field_name
+         self.predict = predict
+@@ -47,6 +51,8 @@ class StreamListener:
+         self.stream_end = False
+         self.cache_hit = False
+         self.allow_reuse = allow_reuse
++        self.idle_timeout_s = idle_timeout_s
++        self._last_chunk_ts = None
+ 
+         self.adapter_identifiers = {
+             "ChatAdapter": {
+@@ -98,6 +104,8 @@ class StreamListener:
+             chunk_message = chunk.choices[0].delta.content
+             if chunk_message is None:
+                 return
++            if chunk_message:
++                self._last_chunk_ts = time.time()
+         except Exception:
+             return
+ 
+@@ -112,7 +120,14 @@ class StreamListener:
+                 self.cache_hit = True
+                 self.stream_start = True
+                 self.stream_end = True
+-                return
++                self.field_end_queue.put(message_after_start_identifier)
++                token = self.flush()
++                return StreamResponse(
++                    self.predict_name,
++                    self.signature_field_name,
++                    token,
++                    is_last_chunk=True,
++                )
+ 
+         if len(self.field_start_queue) == 0 and not self.stream_start and start_indicator in chunk_message:
+             # We look for the pattern of start_identifier, i.e., "[[ ## {self.signature_field_name} ## ]]" for
+@@ -166,7 +181,47 @@ class StreamListener:
+                 token = token.rstrip()  # Remove the trailing \n\n
+ 
+             if token:
+-                return StreamResponse(self.predict_name, self.signature_field_name, token)
++                return StreamResponse(
++                    self.predict_name,
++                    self.signature_field_name,
++                    token,
++                    is_last_chunk=self.stream_end,
++                )
++
++    def tick(self, now_ts: float | None = None) -> StreamResponse | None:
++        """Check if the idle timeout has elapsed and terminate the stream if necessary.
++
++        This method should be called periodically by the streaming system to check for timeouts.
++
++        Args:
++            now_ts: The current timestamp. If None, `time.time()` will be used.
++
++        Returns:
++            A `StreamResponse` with an empty chunk and `is_last_chunk=True` if a timeout occurs, otherwise None.
++        """
++        if self.idle_timeout_s is None or not self.stream_start or self.stream_end:
++            return None
++
++        now_ts = now_ts or time.time()
++        if self._last_chunk_ts is not None and now_ts - self._last_chunk_ts > self.idle_timeout_s:
++            # Emit a timeout chunk.
++            response = StreamResponse(
++                self.predict_name,
++                self.signature_field_name,
++                chunk="",
++                is_last_chunk=True,
++            )
++
++            # Reset state unconditionally to avoid leaving the listener in a started state.
++            self.stream_end = False
++            self.cache_hit = False
++            self.field_start_queue = []
++            self.field_end_queue = Queue()
++            self.stream_start = False
++            self._last_chunk_ts = None
++
++            return response
++        return None
+ 
+     def flush(self) -> str:
+         """Flush all tokens in the field end queue.

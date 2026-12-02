@@ -1,0 +1,143 @@
+diff --git a/lib/utils/roles_test.go b/lib/utils/roles_test.go
+index 342be72068e..1a829e8fbd4 100644
+--- a/lib/utils/roles_test.go
++++ b/lib/utils/roles_test.go
+@@ -52,6 +52,12 @@ func (s *RolesTestSuite) TestBadRoles(c *check.C) {
+ 	c.Assert(badRoles.Check(), check.ErrorMatches, "role bad-role is not registered")
+ }
+ 
++func (s *RolesTestSuite) TestCheckDuplicates(c *check.C) {
++	c.Assert(teleport.Roles{}.Check(), check.IsNil)
++	c.Assert(teleport.Roles{teleport.RoleAuth, teleport.RoleAuth}.Check(),
++		check.ErrorMatches, "role Auth is duplicated")
++}
++
+ func (s *RolesTestSuite) TestEquivalence(c *check.C) {
+ 	nodeProxyRole := teleport.Roles{
+ 		teleport.RoleNode,
+@@ -68,3 +74,13 @@ func (s *RolesTestSuite) TestEquivalence(c *check.C) {
+ 	c.Assert(authRole.Equals(teleport.Roles{teleport.RoleAuth, teleport.RoleAdmin}),
+ 		check.Equals, true)
+ }
++
++func (s *RolesTestSuite) TestSetEquivalence(c *check.C) {
++	c.Assert(teleport.Roles(nil).Equals(teleport.Roles{}), check.Equals, true)
++	c.Assert(teleport.Roles{teleport.RoleAuth}.Equals(
++		teleport.Roles{teleport.RoleAuth, teleport.RoleAuth}), check.Equals, true)
++	c.Assert(teleport.Roles{teleport.RoleAuth, teleport.RoleAuth}.Equals(
++		teleport.Roles{teleport.RoleAuth, teleport.RoleNode}), check.Equals, false)
++	c.Assert(teleport.Roles{teleport.RoleAuth}.Equals(
++		teleport.Roles{teleport.RoleAuth, teleport.RoleNode}), check.Equals, false)
++}
+diff --git a/roles.go b/roles.go
+index bc03f6f3f02..715e0235935 100644
+--- a/roles.go
++++ b/roles.go
+@@ -57,6 +57,25 @@ const (
+ // this constant exists for backwards compatibility reasons, needed to upgrade to 2.3
+ const LegacyClusterTokenType Role = "Trustedcluster"
+ 
++// roleMappings maps a set of allowed lowercase role names to the proper
++// canonical role. Lookups are performed without regard to letter case so
++// that camelcase roles such as RemoteProxy can be supplied from CLI and
++// configuration paths.
++var roleMappings = map[string]Role{
++	"auth":            RoleAuth,
++	"web":             RoleWeb,
++	"node":            RoleNode,
++	"proxy":           RoleProxy,
++	"admin":           RoleAdmin,
++	"provisiontoken":  RoleProvisionToken,
++	"trusted_cluster": RoleTrustedCluster,
++	"trustedcluster":  RoleTrustedCluster,
++	"signup":          RoleSignup,
++	"nop":             RoleNop,
++	"remoteproxy":     RoleRemoteProxy,
++	"remote_proxy":    RoleRemoteProxy,
++}
++
+ // NewRoles return a list of roles from slice of strings
+ func NewRoles(in []string) (Roles, error) {
+ 	var roles Roles
+@@ -74,13 +93,14 @@ func NewRoles(in []string) (Roles, error) {
+ // of roles, or an error if parsing failed
+ func ParseRoles(str string) (roles Roles, err error) {
+ 	for _, s := range strings.Split(str, ",") {
+-		r := Role(strings.Title(strings.ToLower(strings.TrimSpace(s))))
+-		if err = r.Check(); err != nil {
+-			return nil, trace.Wrap(err)
++		cleaned := strings.ToLower(strings.TrimSpace(s))
++		r, ok := roleMappings[cleaned]
++		if !ok || r.Check() != nil {
++			return nil, trace.BadParameter("invalid role %q", s)
+ 		}
+ 		roles = append(roles, r)
+ 	}
+-	return roles, nil
++	return roles, roles.Check()
+ }
+ 
+ // Includes returns 'true' if a given list of roles includes a given role
+@@ -104,23 +124,36 @@ func (roles Roles) StringSlice() []string {
+ 
+ // Equals compares two sets of roles
+ func (roles Roles) Equals(other Roles) bool {
+-	if len(roles) != len(other) {
++	roleSet := make(map[Role]struct{}, len(roles))
++	for _, role := range roles {
++		roleSet[role] = struct{}{}
++	}
++	otherSet := make(map[Role]struct{}, len(other))
++	for _, role := range other {
++		otherSet[role] = struct{}{}
++	}
++	if len(roleSet) != len(otherSet) {
+ 		return false
+ 	}
+-	for _, r := range roles {
+-		if !other.Include(r) {
++	for role := range roleSet {
++		if _, ok := otherSet[role]; !ok {
+ 			return false
+ 		}
+ 	}
+ 	return true
+ }
+ 
+-// Check returns an error if the role set is incorrect (contains unknown roles)
++// Check returns an error if the role set is incorrect (contains unknown or duplicate roles)
+ func (roles Roles) Check() (err error) {
++	seen := make(map[Role]struct{}, len(roles))
+ 	for _, role := range roles {
+ 		if err = role.Check(); err != nil {
+ 			return trace.Wrap(err)
+ 		}
++		if _, ok := seen[role]; ok {
++			return trace.BadParameter("role %v is duplicated", role)
++		}
++		seen[role] = struct{}{}
+ 	}
+ 	return nil
+ }
+@@ -132,9 +165,9 @@ func (roles Roles) String() string {
+ 
+ // Set sets the value of the role from string, used to integrate with CLI tools
+ func (r *Role) Set(v string) error {
+-	val := Role(strings.Title(v))
+-	if err := val.Check(); err != nil {
+-		return trace.Wrap(err)
++	val, ok := roleMappings[strings.ToLower(strings.TrimSpace(v))]
++	if !ok || val.Check() != nil {
++		return trace.BadParameter("role %v is not registered", v)
+ 	}
+ 	*r = val
+ 	return nil
+@@ -159,7 +192,7 @@ func (r *Role) Check() error {
+ 	case RoleAuth, RoleWeb, RoleNode,
+ 		RoleAdmin, RoleProvisionToken,
+ 		RoleTrustedCluster, LegacyClusterTokenType,
+-		RoleSignup, RoleProxy, RoleNop:
++		RoleSignup, RoleProxy, RoleNop, RoleRemoteProxy:
+ 		return nil
+ 	}
+ 	return trace.BadParameter("role %v is not registered", *r)

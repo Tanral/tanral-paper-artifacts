@@ -1,0 +1,129 @@
+diff --git a/src/jinja2/loaders.py b/src/jinja2/loaders.py
+index d7d9bd04..b4870946 100644
+--- a/src/jinja2/loaders.py
++++ b/src/jinja2/loaders.py
+@@ -187,11 +187,40 @@ class FileSystemLoader(BaseLoader):
+         self.searchpath = [os.fspath(p) for p in searchpath]
+         self.encoding = encoding
+         self.followlinks = followlinks
++        self._path_cache: t.Dict[str, t.Optional[str]] = {}
+ 
+     def get_source(
+         self, environment: "Environment", template: str
+     ) -> t.Tuple[str, str, t.Callable[[], bool]]:
+         pieces = split_template_path(template)
++
++        if template in self._path_cache:
++            filename = self._path_cache[template]
++
++            if filename is None:
++                raise TemplateNotFound(template)
++
++            f = open_if_exists(filename)
++
++            if f is not None:
++                try:
++                    contents = f.read().decode(self.encoding)
++                finally:
++                    f.close()
++
++                mtime = os.path.getmtime(filename)
++
++                def uptodate() -> bool:
++                    try:
++                        return os.path.getmtime(filename) == mtime
++                    except OSError:
++                        return False
++
++                return contents, filename, uptodate
++
++            # stale entry
++            del self._path_cache[template]
++
+         for searchpath in self.searchpath:
+             filename = os.path.join(searchpath, *pieces)
+             f = open_if_exists(filename)
+@@ -210,7 +239,10 @@ class FileSystemLoader(BaseLoader):
+                 except OSError:
+                     return False
+ 
++            self._path_cache[template] = filename
+             return contents, filename, uptodate
++
++        self._path_cache[template] = None
+         raise TemplateNotFound(template)
+ 
+     def list_templates(self) -> t.List[str]:
+diff --git a/tests/test_loader.py b/tests/test_loader.py
+index b300c8f2..11e9e8eb 100644
+--- a/tests/test_loader.py
++++ b/tests/test_loader.py
+@@ -41,6 +41,68 @@ class TestLoaders:
+         # This would raise NotADirectoryError if "t2/foo" wasn't skipped.
+         e.get_template("foo/test.html")
+ 
++
++    def test_filesystem_loader_path_cache(self, tmp_path):
++        template_dir = tmp_path / "templates"
++        template_dir.mkdir()
++        template_file = template_dir / "test.html"
++        template_file.write_text("hello")
++
++        loader = loaders.FileSystemLoader(str(template_dir))
++        env = Environment(loader=loader)
++
++        # First access - cache miss
++        source, filename, uptodate = loader.get_source(env, "test.html")
++        assert source == "hello"
++        assert "test.html" in loader._path_cache
++        assert loader._path_cache["test.html"] == filename
++
++        # Second access - cache hit
++        source2, filename2, uptodate2 = loader.get_source(env, "test.html")
++        assert source2 == "hello"
++        assert filename2 == filename
++
++        # Cache hit for non-existent template
++        pytest.raises(TemplateNotFound, loader.get_source, env, "missing.html")
++        assert "missing.html" in loader._path_cache
++        assert loader._path_cache["missing.html"] is None
++
++        # Verify second access to missing template uses cache
++        pytest.raises(TemplateNotFound, loader.get_source, env, "missing.html")
++
++        # Verify cache invalidation when file is deleted
++        template_file.unlink()
++        pytest.raises(TemplateNotFound, loader.get_source, env, "test.html")
++        assert loader._path_cache["test.html"] is None
++
++    def test_filesystem_loader_path_cache_multiple_paths(self, tmp_path):
++        dir1 = tmp_path / "dir1"
++        dir1.mkdir()
++        dir2 = tmp_path / "dir2"
++        dir2.mkdir()
++
++        (dir2 / "test.html").write_text("dir2")
++
++        loader = loaders.FileSystemLoader([str(dir1), str(dir2)])
++        env = Environment(loader=loader)
++
++        source, filename, _ = loader.get_source(env, "test.html")
++        assert source == "dir2"
++        assert loader._path_cache["test.html"] == filename
++
++        # Now create it in dir1, which is earlier in search path
++        (dir1 / "test.html").write_text("dir1")
++
++        # Still gets from dir2 because of cache
++        source, filename, _ = loader.get_source(env, "test.html")
++        assert source == "dir2"
++
++        # If we delete from dir2, it should find it in dir1
++        os.remove(filename)
++        source, filename, _ = loader.get_source(env, "test.html")
++        assert source == "dir1"
++        assert loader._path_cache["test.html"] == filename
++
+     def test_choice_loader(self, choice_loader):
+         env = Environment(loader=choice_loader)
+         tmpl = env.get_template("justdict.html")

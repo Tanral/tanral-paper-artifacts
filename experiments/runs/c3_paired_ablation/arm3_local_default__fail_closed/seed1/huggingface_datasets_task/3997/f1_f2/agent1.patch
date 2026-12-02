@@ -1,0 +1,130 @@
+diff --git a/src/datasets/features/features.py b/src/datasets/features/features.py
+index 6a0da6401..0adac86c1 100644
+--- a/src/datasets/features/features.py
++++ b/src/datasets/features/features.py
+@@ -20,7 +20,7 @@ import re
+ import sys
+ from collections.abc import Iterable
+ from dataclasses import InitVar, _asdict_inner, dataclass, field, fields
+-from functools import reduce
++from functools import reduce, wraps
+ from operator import mul
+ from typing import Any, ClassVar, Dict, List, Optional
+ from typing import Sequence as Sequence_
+@@ -1198,6 +1198,91 @@ def require_decoding(feature: FeatureType, ignore_decode_attribute: bool = False
+         return hasattr(feature, "decode_example") and (feature.decode if not ignore_decode_attribute else True)
+ 
+ 
++def keep_features_dicts_synced(cls):
++    """
++    Decorator to keep the secondary dictionary `_column_requires_decoding` synchronized with the main features dictionary.
++    """
++
++    def _get_items(args, kwargs):
++        return dict(*args, **kwargs).items()
++
++    def wrap_setitem(method):
++        @wraps(method)
++        def wrapped(self, key, value):
++            method(self, key, value)
++            if hasattr(self, "_column_requires_decoding"):
++                self._column_requires_decoding[key] = require_decoding(value)
++
++        return wrapped
++
++    def wrap_delitem(method):
++        @wraps(method)
++        def wrapped(self, key):
++            method(self, key)
++            if hasattr(self, "_column_requires_decoding"):
++                del self._column_requires_decoding[key]
++
++        return wrapped
++
++    def wrap_clear(method):
++        @wraps(method)
++        def wrapped(self):
++            method(self)
++            if hasattr(self, "_column_requires_decoding"):
++                self._column_requires_decoding.clear()
++
++        return wrapped
++
++    def wrap_pop(method):
++        @wraps(method)
++        def wrapped(self, key, *args):
++            res = method(self, key, *args)
++            if hasattr(self, "_column_requires_decoding"):
++                self._column_requires_decoding.pop(key, *args)
++            return res
++
++        return wrapped
++
++    def wrap_popitem(method):
++        @wraps(method)
++        def wrapped(self):
++            key, value = method(self)
++            if hasattr(self, "_column_requires_decoding"):
++                self._column_requires_decoding.pop(key)
++            return key, value
++
++        return wrapped
++
++    def wrap_update(method):
++        @wraps(method)
++        def wrapped(self, *args, **kwargs):
++            method(self, *args, **kwargs)
++            if hasattr(self, "_column_requires_decoding"):
++                self._column_requires_decoding.update({k: require_decoding(v) for k, v in _get_items(args, kwargs)})
++
++        return wrapped
++
++    def wrap_setdefault(method):
++        @wraps(method)
++        def wrapped(self, key, default=None):
++            res = method(self, key, default)
++            if hasattr(self, "_column_requires_decoding"):
++                self._column_requires_decoding[key] = require_decoding(res)
++            return res
++
++        return wrapped
++
++    cls.__setitem__ = wrap_setitem(cls.__setitem__)
++    cls.__delitem__ = wrap_delitem(cls.__delitem__)
++    cls.clear = wrap_clear(cls.clear)
++    cls.pop = wrap_pop(cls.pop)
++    cls.popitem = wrap_popitem(cls.popitem)
++    cls.update = wrap_update(cls.update)
++    cls.setdefault = wrap_setdefault(cls.setdefault)
++    return cls
++
++
++@keep_features_dicts_synced
+ class Features(dict):
+     """A special dictionary that defines the internal structure of a dataset.
+ 
+@@ -1237,24 +1322,6 @@ class Features(dict):
+             col: require_decoding(feature) for col, feature in self.items()
+         }
+ 
+-    def __setitem__(self, column_name: str, feature: FeatureType):
+-        super().__setitem__(column_name, feature)
+-        self._column_requires_decoding[column_name] = require_decoding(feature)
+-
+-    def __delitem__(self, column_name: str):
+-        super().__delitem__(column_name)
+-        del self._column_requires_decoding[column_name]
+-
+-    def update(self, iterable, **kwds):
+-        if hasattr(iterable, "keys"):
+-            for key in iterable.keys():
+-                self[key] = iterable[key]
+-        else:
+-            for key, value in iterable:
+-                self[key] = value
+-        for key in kwds:
+-            self[key] = kwds[key]
+-
+     def __reduce__(self):
+         return Features, (dict(self),)
+ 

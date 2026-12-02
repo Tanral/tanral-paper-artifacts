@@ -1,0 +1,123 @@
+diff --git a/src/activitypub/helpers.js b/src/activitypub/helpers.js
+index fefeb8be06..83817f8a40 100644
+--- a/src/activitypub/helpers.js
++++ b/src/activitypub/helpers.js
+@@ -86,23 +86,53 @@ Helpers.generateKeys = async (uid) => {
+ 
+ Helpers.resolveLocalUid = async (input) => {
+ 	let slug;
++	const { host, hostname } = nconf.get('url_parsed');
+ 	const protocols = ['https'];
+ 	if (process.env.CI === 'true') {
+ 		protocols.push('http');
+ 	}
++
++	if (typeof input !== 'string') {
++		throw new Error('[[error:activitypub.invalid-id]]');
++	}
++
++	// The bare base site URL identifies the application actor (uid 0)
++	const baseUrl = `${nconf.get('url')}`.replace(/\/+$/, '');
++	if (input.replace(/\/+$/, '') === baseUrl) {
++		return 0;
++	}
++
+ 	if (Helpers.isUri(input)) {
+-		const { host, pathname } = new URL(input);
++		const { host: inputHost, pathname } = new URL(input);
+ 
+-		if (host === nconf.get('url_parsed').host) {
+-			slug = pathname.replace(nconf.get('relative_path'), '').split('/').filter(Boolean)[1];
+-		} else {
++		if (inputHost !== host) {
+ 			throw new Error('[[error:activitypub.invalid-id]]');
+ 		}
++
++		const path = pathname.replace(nconf.get('relative_path'), '');
++		if (!path.replace(/\/+$/, '')) {
++			// No path beyond the relative path, so this is the application actor
++			return 0;
++		}
++
++		slug = path.split('/').filter(Boolean)[1];
+ 	} else if (input.indexOf('@') !== -1) { // Webfinger
+ 		([slug] = input.replace(/^acct:/, '').split('@'));
++		if (slug === host || slug === hostname) {
++			// The application actor can be addressed using its hostname as the local part
++			return 0;
++		}
++	} else if (input === host || input === hostname) {
++		// The application actor can be addressed using just its hostname
++		return 0;
+ 	} else {
+ 		throw new Error('[[error:activitypub.invalid-id]]');
+ 	}
+ 
++	if (!slug) {
++		// Invalid or unknown local target
++		return null;
++	}
++
+ 	return await user.getUidByUserslug(slug);
+ };
+diff --git a/src/activitypub/inbox.js b/src/activitypub/inbox.js
+index 9434c29688..87a07be256 100644
+--- a/src/activitypub/inbox.js
++++ b/src/activitypub/inbox.js
+@@ -38,7 +38,7 @@ inbox.update = async (req) => {
+ inbox.follow = async (req) => {
+ 	// Sanity checks
+ 	const localUid = await helpers.resolveLocalUid(req.body.object);
+-	if (!localUid) {
++	if (!localUid && localUid !== 0) {
+ 		throw new Error('[[error:invalid-uid]]');
+ 	}
+ 
+@@ -68,7 +68,8 @@ inbox.follow = async (req) => {
+ };
+ 
+ inbox.isFollowed = async (actorId, uid) => {
+-	if (actorId.indexOf('@') === -1 || parseInt(uid, 10) <= 0) {
++	const parsedUid = parseInt(uid, 10);
++	if (!actorId || Number.isNaN(parsedUid) || parsedUid < 0) {
+ 		return false;
+ 	}
+ 	return await db.isSortedSetMember(`followersRemote:${uid}`, actorId);
+@@ -79,7 +80,7 @@ inbox.accept = async (req) => {
+ 	const { type } = object;
+ 
+ 	const uid = await helpers.resolveLocalUid(object.actor);
+-	if (!uid) {
++	if (!uid && uid !== 0) {
+ 		throw new Error('[[error:invalid-uid]]');
+ 	}
+ 
+@@ -99,7 +100,7 @@ inbox.undo = async (req) => {
+ 	const { type } = object;
+ 
+ 	const uid = await helpers.resolveLocalUid(object.object);
+-	if (!uid) {
++	if (!uid && uid !== 0) {
+ 		throw new Error('[[error:invalid-uid]]');
+ 	}
+ 
+diff --git a/src/activitypub/index.js b/src/activitypub/index.js
+index 57227a2e20..e31ba95968 100644
+--- a/src/activitypub/index.js
++++ b/src/activitypub/index.js
+@@ -217,12 +217,13 @@ ActivityPub.send = async (uid, targets, payload) => {
+ 		targets = [targets];
+ 	}
+ 
+-	const userslug = await user.getUserField(uid, 'userslug');
++	const parsedUid = parseInt(uid, 10);
++	const userslug = parsedUid > 0 ? await user.getUserField(uid, 'userslug') : null;
+ 	const inboxes = await ActivityPub.resolveInboxes(uid, targets);
+ 
+ 	payload = {
+ 		'@context': 'https://www.w3.org/ns/activitystreams',
+-		actor: `${nconf.get('url')}/user/${userslug}`,
++		actor: parsedUid > 0 ? `${nconf.get('url')}/user/${userslug}` : `${nconf.get('url')}`,
+ 		...payload,
+ 	};
+ 

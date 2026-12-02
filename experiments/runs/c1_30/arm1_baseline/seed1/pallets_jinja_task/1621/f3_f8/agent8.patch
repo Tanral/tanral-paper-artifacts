@@ -1,0 +1,120 @@
+diff --git a/src/jinja2/loaders.py b/src/jinja2/loaders.py
+index d7d9bd04..f7c03fd6 100644
+--- a/src/jinja2/loaders.py
++++ b/src/jinja2/loaders.py
+@@ -1,8 +1,10 @@
+ """API and implementations for loading templates from different data
+ sources.
+ """
++import fnmatch
+ import importlib.util
+ import os
++import re
+ import sys
+ import typing as t
+ import weakref
+@@ -71,6 +73,58 @@ class BaseLoader:
+     #: .. versionadded:: 2.4
+     has_source_access = True
+ 
++    def add_filter(
++        self, filter_pattern: t.Union[str, t.Callable[[str], bool], t.Pattern]
++    ) -> None:
++        """Add a filter to exclude templates from listing operations.
++
++        The filter can be:
++        - A glob-style string (e.g., "*.txt", "admin/*")
++        - A compiled regex pattern
++        - A callable function that takes a template path and returns True
++          if it should be excluded
++
++        A template is excluded if ANY filter matches.
++        """
++        if not hasattr(self, "_filters"):
++            self._filters = []
++
++        if isinstance(filter_pattern, str):
++            self._filters.append(("glob", filter_pattern))
++        elif hasattr(filter_pattern, "match"):
++            self._filters.append(("regex", filter_pattern))
++        elif callable(filter_pattern):
++            self._filters.append(("callable", filter_pattern))
++        else:
++            raise TypeError(f"Unsupported filter type: {type(filter_pattern)}")
++
++    def clear_filters(self) -> None:
++        """Remove all registered filters."""
++        self._filters = []
++
++    def _is_excluded(self, name: str) -> bool:
++        """Check if a template name is excluded by any of the registered
++        filters.
++        """
++        if not hasattr(self, "_filters") or not self._filters:
++            return False
++
++        for filter_type, pattern in self._filters:
++            try:
++                if filter_type == "glob":
++                    if fnmatch.fnmatchcase(name, pattern):
++                        return True
++                elif filter_type == "regex":
++                    if pattern.search(name):
++                        return True
++                elif filter_type == "callable":
++                    if pattern(name):
++                        return True
++            except Exception:
++                continue
++
++        return False
++
+     def get_source(
+         self, environment: "Environment", template: str
+     ) -> t.Tuple[str, t.Optional[str], t.Optional[t.Callable[[], bool]]]:
+@@ -226,7 +280,7 @@ class FileSystemLoader(BaseLoader):
+                     )
+                     if template[:2] == "./":
+                         template = template[2:]
+-                    if template not in found:
++                    if template not in found and not self._is_excluded(template):
+                         found.add(template)
+         return sorted(found)
+ 
+@@ -388,8 +442,7 @@ class PackageLoader(BaseLoader):
+                 if name.startswith(prefix) and name[-1] != os.path.sep:
+                     results.append(name[offset:].replace(os.path.sep, "/"))
+ 
+-        results.sort()
+-        return results
++        return sorted(name for name in results if not self._is_excluded(name))
+ 
+ 
+ class DictLoader(BaseLoader):
+@@ -413,7 +466,7 @@ class DictLoader(BaseLoader):
+         raise TemplateNotFound(template)
+ 
+     def list_templates(self) -> t.List[str]:
+-        return sorted(self.mapping)
++        return sorted(name for name in self.mapping if not self._is_excluded(name))
+ 
+ 
+ class FunctionLoader(BaseLoader):
+@@ -521,7 +574,7 @@ class PrefixLoader(BaseLoader):
+         for prefix, loader in self.mapping.items():
+             for template in loader.list_templates():
+                 result.append(prefix + self.delimiter + template)
+-        return result
++        return [name for name in result if not self._is_excluded(name)]
+ 
+ 
+ class ChoiceLoader(BaseLoader):
+@@ -569,7 +622,7 @@ class ChoiceLoader(BaseLoader):
+         found = set()
+         for loader in self.loaders:
+             found.update(loader.list_templates())
+-        return sorted(found)
++        return sorted(name for name in found if not self._is_excluded(name))
+ 
+ 
+ class _TemplateModule(ModuleType):

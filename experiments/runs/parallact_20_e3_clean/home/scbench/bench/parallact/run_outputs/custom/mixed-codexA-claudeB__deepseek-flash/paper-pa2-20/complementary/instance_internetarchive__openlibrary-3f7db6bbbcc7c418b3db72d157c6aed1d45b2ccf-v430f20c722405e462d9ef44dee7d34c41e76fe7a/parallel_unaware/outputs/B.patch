@@ -1,0 +1,62 @@
+diff --git a/openlibrary/core/imports.py b/openlibrary/core/imports.py
+index 25383ef2b..99740bae6 100644
+--- a/openlibrary/core/imports.py
++++ b/openlibrary/core/imports.py
+@@ -142,6 +142,25 @@ class ImportItem(web.storage):
+     def mark_modified(self, ol_key):
+         self.set_status(status='modified', ol_key=ol_key)
+ 
++    @classmethod
++    def promote_staged(cls, batch_id: int | None = None):
++        """Promote staged import items to pending.
++
++        When ``batch_id`` is provided, only items in that batch are promoted;
++        otherwise every staged item is promoted. Items in any other status are
++        left untouched.
++
++        :return: the database update result (number of rows affected)
++        """
++        where = "status='staged'"
++        data: dict[str, Any] = {}
++
++        if batch_id is not None:
++            data['batch_id'] = batch_id
++            where += ' AND batch_id=$batch_id'
++
++        return db.update('import_item', where=where, vars=data, status='pending')
++
+     @classmethod
+     def delete_items(
+         cls, ia_ids: list[str], batch_id: int | None = None, _test: bool = False
+diff --git a/openlibrary/tests/core/test_imports.py b/openlibrary/tests/core/test_imports.py
+index b82717009..028f85f1e 100644
+--- a/openlibrary/tests/core/test_imports.py
++++ b/openlibrary/tests/core/test_imports.py
+@@ -80,6 +80,27 @@ class TestImportItem:
+         ImportItem.delete_items(['unique_id_1'], batch_id=2)
+         assert len(list(import_item_db.select('import_item'))) == 1
+ 
++    def test_promote_staged(self, import_item_db):
++        import_item_db.query("update import_item set status='staged'")
++        import_item_db.query("update import_item set status='failed' where id=1")
++
++        assert ImportItem.promote_staged() == 2
++
++        statuses = {
++            row.id: row.status for row in import_item_db.select('import_item')
++        }
++        assert statuses == {1: 'failed', 2: 'pending', 3: 'pending'}
++
++    def test_promote_staged_with_batch_id(self, import_item_db):
++        import_item_db.query("update import_item set status='staged'")
++
++        assert ImportItem.promote_staged(batch_id=1) == 2
++
++        statuses = {
++            row.id: row.status for row in import_item_db.select('import_item')
++        }
++        assert statuses == {1: 'pending', 2: 'pending', 3: 'staged'}
++
+ 
+ @pytest.fixture(scope="module")
+ def setup_batch_db():

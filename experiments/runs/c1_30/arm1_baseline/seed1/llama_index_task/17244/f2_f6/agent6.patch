@@ -1,0 +1,77 @@
+diff --git a/llama-index-core/llama_index/core/base/llms/types.py b/llama-index-core/llama_index/core/base/llms/types.py
+index 00e30cf23..06f44b469 100644
+--- a/llama-index-core/llama_index/core/base/llms/types.py
++++ b/llama-index-core/llama_index/core/base/llms/types.py
+@@ -55,6 +55,8 @@ class ImageBlock(BaseModel):
+     url: AnyUrl | str | None = None
+     image_mimetype: str | None = None
+     detail: str | None = None
++    encoding: Literal["base64", "raw"] = "base64"
++    skip_mimetype_guess: bool = False
+ 
+     @field_validator("url", mode="after")
+     @classmethod
+@@ -75,11 +77,12 @@ class ImageBlock(BaseModel):
+         if not self.image:
+             return self
+ 
+-        if not self.image_mimetype:
++        if not self.image_mimetype and not self.skip_mimetype_guess:
+             guess = filetype.guess(self.image)
+             self.image_mimetype = guess.mime if guess else None
+ 
+-        self.image = base64.b64encode(self.image)
++        if self.encoding == "base64":
++            self.image = base64.b64encode(self.image)
+ 
+         return self
+ 
+@@ -90,9 +93,14 @@ class ImageBlock(BaseModel):
+             as_base64 (bool): whether the resolved image should be returned as base64-encoded bytes
+         """
+         if self.image is not None:
+-            if as_base64:
++            if self.encoding == "base64":
++                if as_base64:
++                    return BytesIO(self.image)
++                return BytesIO(base64.b64decode(self.image))
++            else:
++                if as_base64:
++                    return BytesIO(base64.b64encode(self.image))
+                 return BytesIO(self.image)
+-            return BytesIO(base64.b64decode(self.image))
+         elif self.path is not None:
+             img_bytes = self.path.read_bytes()
+             if as_base64:
+diff --git a/llama-index-core/tests/base/llms/test_types.py b/llama-index-core/tests/base/llms/test_types.py
+index 1a7b7479d..3d2041097 100644
+--- a/llama-index-core/tests/base/llms/test_types.py
++++ b/llama-index-core/tests/base/llms/test_types.py
+@@ -165,3 +165,27 @@ def test_image_block_store_as_anyurl():
+     url_str = "http://example.com"
+     b = ImageBlock(url=url_str)
+     assert b.url == AnyUrl(url=url_str)
++
++def test_image_block_encoding_raw(png_1px: bytes, png_1px_b64: bytes):
++    b = ImageBlock(image=png_1px, encoding="raw")
++    assert b.image == png_1px
++    assert b.encoding == "raw"
++
++    img = b.resolve_image()
++    assert isinstance(img, BytesIO)
++    assert img.read() == png_1px
++
++    img = b.resolve_image(as_base64=True)
++    assert isinstance(img, BytesIO)
++    assert img.read() == png_1px_b64
++
++
++def test_image_block_skip_mimetype_guess(png_1px: bytes):
++    # should guess mimetype by default
++    b = ImageBlock(image=png_1px)
++    assert b.image_mimetype == "image/png"
++
++    # should skip guessing if skip_mimetype_guess is True
++    b = ImageBlock(image=png_1px, skip_mimetype_guess=True)
++    assert b.image_mimetype is None
++

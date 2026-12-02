@@ -1,0 +1,69 @@
+diff --git a/lib/utils/roles_test.go b/lib/utils/roles_test.go
+index 342be720..bc009d41 100644
+--- a/lib/utils/roles_test.go
++++ b/lib/utils/roles_test.go
+@@ -67,4 +67,19 @@ func (s *RolesTestSuite) TestEquivalence(c *check.C) {
+ 	c.Assert(authRole.Equals(nodeProxyRole), check.Equals, false)
+ 	c.Assert(authRole.Equals(teleport.Roles{teleport.RoleAuth, teleport.RoleAdmin}),
+ 		check.Equals, true)
++	c.Assert(authRole.Equals(teleport.Roles{
++		teleport.RoleAuth,
++		teleport.RoleAdmin,
++		teleport.RoleAuth,
++	}), check.Equals, true)
++	c.Assert(teleport.Roles{teleport.RoleAuth, teleport.RoleAuth}.Equals(
++		teleport.Roles{teleport.RoleAuth, teleport.RoleNode}), check.Equals, false)
++	c.Assert(teleport.Roles(nil).Equals(teleport.Roles{}), check.Equals, true)
++	c.Assert(teleport.Roles{}.Equals(teleport.Roles(nil)), check.Equals, true)
++}
++
++func (s *RolesTestSuite) TestDuplicateRoles(c *check.C) {
++	roles := teleport.Roles{teleport.RoleAuth, teleport.RoleAuth}
++	c.Assert(roles.Check(), check.NotNil)
++	c.Assert(roles.Check(), check.ErrorMatches, "duplicate role Auth")
+ }
+diff --git a/roles.go b/roles.go
+index bc03f6f3..4487de9e 100644
+--- a/roles.go
++++ b/roles.go
+@@ -104,23 +104,36 @@ func (roles Roles) StringSlice() []string {
+ 
+ // Equals compares two sets of roles
+ func (roles Roles) Equals(other Roles) bool {
+-	if len(roles) != len(other) {
++	rolesSet := make(map[Role]struct{}, len(roles))
++	for _, role := range roles {
++		rolesSet[role] = struct{}{}
++	}
++	otherSet := make(map[Role]struct{}, len(other))
++	for _, role := range other {
++		otherSet[role] = struct{}{}
++	}
++	if len(rolesSet) != len(otherSet) {
+ 		return false
+ 	}
+-	for _, r := range roles {
+-		if !other.Include(r) {
++	for role := range rolesSet {
++		if _, ok := otherSet[role]; !ok {
+ 			return false
+ 		}
+ 	}
+ 	return true
+ }
+ 
+-// Check returns an error if the role set is incorrect (contains unknown roles)
++// Check returns an error if the role set is incorrect (contains unknown or duplicate roles)
+ func (roles Roles) Check() (err error) {
++	seen := make(map[Role]struct{}, len(roles))
+ 	for _, role := range roles {
+ 		if err = role.Check(); err != nil {
+ 			return trace.Wrap(err)
+ 		}
++		if _, ok := seen[role]; ok {
++			return trace.BadParameter("duplicate role %v", role)
++		}
++		seen[role] = struct{}{}
+ 	}
+ 	return nil
+ }

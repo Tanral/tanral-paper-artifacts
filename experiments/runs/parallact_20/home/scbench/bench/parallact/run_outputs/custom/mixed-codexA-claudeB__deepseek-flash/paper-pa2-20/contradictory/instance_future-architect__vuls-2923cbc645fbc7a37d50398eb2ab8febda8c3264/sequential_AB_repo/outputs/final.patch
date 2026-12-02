@@ -1,0 +1,101 @@
+diff --git a/oval/util.go b/oval/util.go
+index 569bcef8..d33f9db4 100644
+--- a/oval/util.go
++++ b/oval/util.go
+@@ -439,8 +439,8 @@ func lessThan(family, newVer string, packInOVAL ovalmodels.Package) (bool, error
+ 		constant.CentOS,
+ 		constant.Alma,
+ 		constant.Rocky:
+-		vera := rpmver.NewVersion(rhelDownStreamOSVersionToRHEL(newVer))
+-		verb := rpmver.NewVersion(rhelDownStreamOSVersionToRHEL(packInOVAL.Version))
++		vera := rpmver.NewVersion(rhelRebuildOSVersionToRHEL(newVer))
++		verb := rpmver.NewVersion(rhelRebuildOSVersionToRHEL(packInOVAL.Version))
+ 		return vera.LessThan(verb), nil
+ 
+ 	default:
+@@ -448,10 +448,23 @@ func lessThan(family, newVer string, packInOVAL ovalmodels.Package) (bool, error
+ 	}
+ }
+ 
+-var rhelDownStreamOSVerPattern = regexp.MustCompile(`\.[es]l(\d+)(?:_\d+)?(?:\.(centos|rocky|alma))?`)
++// A distro marker is only a decoration when it is a complete component, i.e.
++// it is followed by a component boundary (a non-alphanumeric character) or the
++// end of the version. The trailing boundary is captured so that it can be
++// emitted again verbatim; this prevents a marker prefix such as "alma" in the
++// custom tag ".almanac" from being stripped and corrupting the release.
++var rhelRebuildOSVerPattern = regexp.MustCompile(`\.[es]l(\d+)(?:(?:_\d+)|(?:\.(?:centos|rocky|alma)))*([^0-9A-Za-z]|$)`)
++
++// rhelRebuildOSVersionToRHEL strips RHEL rebuild decorations (the minor-release
++// suffix and the CentOS/Alma/Rocky marker) from a version string, leaving the
++// upstream RHEL .elN form.
++func rhelRebuildOSVersionToRHEL(ver string) string {
++	return rhelRebuildOSVerPattern.ReplaceAllString(ver, ".el$1$2")
++}
+ 
++// rhelDownStreamOSVersionToRHEL is kept as an alias for compatibility.
+ func rhelDownStreamOSVersionToRHEL(ver string) string {
+-	return rhelDownStreamOSVerPattern.ReplaceAllString(ver, ".el$1")
++	return rhelRebuildOSVersionToRHEL(ver)
+ }
+ 
+ // NewOVALClient returns a client for OVAL database
+diff --git a/oval/util_test.go b/oval/util_test.go
+index 18c1c0bb..a7e567f3 100644
+--- a/oval/util_test.go
++++ b/oval/util_test.go
+@@ -1830,6 +1830,55 @@ func Test_rhelDownStreamOSVersionToRHEL(t *testing.T) {
+ 			},
+ 			want: "sudo-1.8.23-10.el7.1",
+ 		},
++		{
++			name: "remove sole alma marker",
++			args: args{
++				ver: "foo-1.0-1.el8.alma",
++			},
++			want: "foo-1.0-1.el8",
++		},
++		{
++			name: "remove alma marker and keep release component",
++			args: args{
++				ver: "foo-1.0-1.el8.alma.1",
++			},
++			want: "foo-1.0-1.el8.1",
++		},
++		{
++			name: "keep custom tag starting with alma",
++			args: args{
++				ver: "foo-1.0-1.el8.almanac",
++			},
++			want: "foo-1.0-1.el8.almanac",
++		},
++		{
++			name: "keep custom tag starting with alma and release component",
++			args: args{
++				ver: "foo-1.0-1.el8.almanac.1",
++			},
++			want: "foo-1.0-1.el8.almanac.1",
++		},
++		{
++			name: "remove marker and keep following custom tag",
++			args: args{
++				ver: "foo-1.0-1.el8.centos.almanac",
++			},
++			want: "foo-1.0-1.el8.almanac",
++		},
++		{
++			name: "keep custom tag starting with rocky",
++			args: args{
++				ver: "foo-1.0-1.el8.rockylinux",
++			},
++			want: "foo-1.0-1.el8.rockylinux",
++		},
++		{
++			name: "keep custom tag starting with centos",
++			args: args{
++				ver: "foo-1.0-1.el8.centosstream",
++			},
++			want: "foo-1.0-1.el8.centosstream",
++		},
+ 	}
+ 	for _, tt := range tests {
+ 		t.Run(tt.name, func(t *testing.T) {

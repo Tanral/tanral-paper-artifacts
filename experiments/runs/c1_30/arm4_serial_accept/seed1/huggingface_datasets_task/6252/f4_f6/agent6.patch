@@ -1,0 +1,50 @@
+diff --git a/src/datasets/features/image.py b/src/datasets/features/image.py
+index 7555e160a..fff912560 100644
+--- a/src/datasets/features/image.py
++++ b/src/datasets/features/image.py
+@@ -65,6 +65,8 @@ class Image:
+         decode (`bool`, defaults to `True`):
+             Whether to decode the image data. If `False`,
+             returns the underlying dictionary in the format `{"path": image_path, "bytes": image_bytes}`.
++        crop_margin (`int`, *optional*):
++            The number of pixels to crop from each edge of the image. If `None`, no cropping is performed.
+ 
+     Examples:
+ 
+@@ -83,12 +85,17 @@ class Image:
+ 
+     mode: Optional[str] = None
+     decode: bool = True
++    crop_margin: Optional[int] = None
+     id: Optional[str] = None
+     # Automatically constructed
+     dtype: ClassVar[str] = "PIL.Image.Image"
+     pa_type: ClassVar[Any] = pa.struct({"bytes": pa.binary(), "path": pa.string()})
+     _type: str = field(default="Image", init=False, repr=False)
+ 
++    def __post_init__(self):
++        if self.crop_margin is not None and self.crop_margin < 0:
++            raise ValueError(f"Crop margin must be non-negative, but got {self.crop_margin}.")
++
+     def __call__(self):
+         return self.pa_type
+ 
+@@ -186,8 +193,18 @@ class Image:
+         else:
+             image = PIL.Image.open(BytesIO(bytes_))
+         image.load()  # to avoid "Too many open files" errors
++        if self.crop_margin:
++            width, height = image.size
++            if self.crop_margin * 2 >= width or self.crop_margin * 2 >= height:
++                raise ValueError(
++                    f"Crop margin {self.crop_margin} is too large for image size {image.size}. "
++                    "The margin from both sides must be less than the image dimension."
++                )
++            image = image.crop((self.crop_margin, self.crop_margin, width - self.crop_margin, height - self.crop_margin))
+         if self.mode and self.mode != image.mode:
+             image = image.convert(self.mode)
++        elif image.mode == "CMYK":
++            image = image.convert("RGB")
+         return image
+ 
+     def flatten(self) -> Union["FeatureType", Dict[str, "FeatureType"]]:

@@ -1,0 +1,185 @@
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..f38d74f 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -69,6 +69,14 @@ def _complete_visible_commands(
+                 yield name, command
+ 
+ 
++_SMART_COMPLETION_REGISTRY: dict[str, t.Callable[[Context, Parameter, str], list[CompletionItem]]] = {
++    "user": types._complete_usernames,
++    "branch": types._complete_git_branches,
++    "file": types._complete_paths,
++    "env": types._complete_envvars,
++}
++
++
+ def _check_nested_chain(
+     base_command: Group, cmd_name: str, cmd: Command, register: bool = False
+ ) -> None:
+@@ -2188,6 +2196,7 @@ class Parameter:
+             "multiple": self.multiple,
+             "default": self.default,
+             "envvar": self.envvar,
++            "auto_complete": getattr(self, "auto_complete", False),
+         }
+ 
+     def __repr__(self) -> str:
+@@ -2549,6 +2558,7 @@ class Option(Parameter):
+         show_choices: bool = True,
+         show_envvar: bool = False,
+         deprecated: bool | str = False,
++        auto_complete: bool = False,
+         **attrs: t.Any,
+     ) -> None:
+         if help:
+@@ -2582,6 +2592,7 @@ class Option(Parameter):
+         self.prompt_required = prompt_required
+         self.hide_input = hide_input
+         self.hidden = hidden
++        self.auto_complete = auto_complete
+ 
+         # If prompt is enabled but not required, then the option can be
+         # used as a flag to indicate using prompt or flag_value.
+@@ -2662,6 +2673,28 @@ class Option(Parameter):
+                 if self.is_flag:
+                     raise TypeError("'count' is not valid with 'is_flag'.")
+ 
++    def shell_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
++        if self._custom_shell_complete is None and self.auto_complete:
++            results = self._smart_complete(ctx, incomplete)
++            if results:
++                return results
++        return super().shell_complete(ctx, incomplete)
++
++    def _smart_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
++        from .shell_completion import CompletionItem
++
++        for pattern, strategy in _SMART_COMPLETION_REGISTRY.items():
++            if self.name and pattern in self.name:
++                return strategy(ctx, self, incomplete)
++            for opt in self.opts:
++                if pattern in opt:
++                    return strategy(ctx, self, incomplete)
++
++        if isinstance(self.type, types.Path):
++            return types._complete_paths(ctx, self, incomplete)
++
++        return []
++
+     def to_info_dict(self) -> dict[str, t.Any]:
+         info_dict = super().to_info_dict()
+         info_dict.update(
+diff --git a/src/click/types.py b/src/click/types.py
+index 684cb3b..36441ba 100644
+--- a/src/click/types.py
++++ b/src/click/types.py
+@@ -160,6 +160,61 @@ class ParamType:
+         return []
+ 
+ 
++def _complete_git_branches(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    import subprocess
++    from .shell_completion import CompletionItem
++
++    try:
++        out = subprocess.check_output(
++            ["git", "branch", "-a", "--format=%(refname:short)"],
++            stderr=subprocess.DEVNULL,
++            text=True,
++        )
++        return [
++            CompletionItem(b.strip())
++            for b in out.splitlines()
++            if b.strip().startswith(incomplete)
++        ]
++    except (subprocess.CalledProcessError, FileNotFoundError):
++        return []
++
++
++def _complete_usernames(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    from .shell_completion import CompletionItem
++
++    try:
++        import pwd
++
++        return [
++            CompletionItem(u.pw_name)
++            for u in pwd.getpwall()
++            if u.pw_name.startswith(incomplete)
++        ]
++    except ImportError:
++        return []
++
++
++def _complete_paths(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    from .shell_completion import CompletionItem
++
++    return [CompletionItem(incomplete, type="file")]
++
++
++def _complete_envvars(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    import os
++    from .shell_completion import CompletionItem
++
++    return [CompletionItem(var) for var in os.environ if var.startswith(incomplete)]
++
++
+ class CompositeParamType(ParamType):
+     is_composite = True
+ 
+diff --git a/test_smart_complete.py b/test_smart_complete.py
+new file mode 100644
+index 0000000..1f0abb8
+--- /dev/null
++++ b/test_smart_complete.py
+@@ -0,0 +1,41 @@
++import click
++from click.core import Context, Option
++from click.shell_completion import CompletionItem
++import os
++
++def test_smart_completion():
++    # Test User completion (mocked pwd for consistency if possible, but we just check if it returns list)
++    opt_user = Option(['--user'], auto_complete=True)
++    ctx = Context(click.Command('test'))
++    completions = opt_user.shell_complete(ctx, '')
++    print(f"User completions found: {len(completions)}")
++    
++    # Test Branch completion
++    opt_branch = Option(['--branch'], auto_complete=True)
++    completions = opt_branch.shell_complete(ctx, '')
++    print(f"Branch completions found: {len(completions)}")
++
++    # Test File completion
++    opt_file = Option(['--file'], auto_complete=True)
++    completions = opt_file.shell_complete(ctx, '')
++    print(f"File completions: {completions}")
++    assert completions[0].type == 'file'
++
++    # Test Path type completion
++    from click.types import Path
++    opt_path = Option(['--path'], type=Path(), auto_complete=True)
++    completions = opt_path.shell_complete(ctx, '')
++    print(f"Path completions: {completions}")
++
++    # Test info_dict
++    info = opt_user.to_info_dict()
++    print(f"Info dict auto_complete: {info.get('auto_complete')}")
++    assert info.get('auto_complete') is True
++
++    opt_no_auto = Option(['--no-auto'])
++    info_no_auto = opt_no_auto.to_info_dict()
++    print(f"Info dict no auto_complete: {info_no_auto.get('auto_complete')}")
++    assert info_no_auto.get('auto_complete') is False
++
++if __name__ == '__main__':
++    test_smart_completion()

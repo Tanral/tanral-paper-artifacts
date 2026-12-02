@@ -1,0 +1,126 @@
+diff --git a/src/click/_termui_impl.py b/src/click/_termui_impl.py
+index 7b97bfb..fb9e660 100644
+--- a/src/click/_termui_impl.py
++++ b/src/click/_termui_impl.py
+@@ -10,6 +10,8 @@ import collections.abc as cabc
+ import contextlib
+ import math
+ import os
++import shlex
++
+ import sys
+ import time
+ import typing as t
+@@ -485,11 +487,13 @@ class Editor:
+         env: cabc.Mapping[str, str] | None = None,
+         require_save: bool = True,
+         extension: str = ".txt",
++        escape_shell: bool = False,
+     ) -> None:
+         self.editor = editor
+         self.env = env
+         self.require_save = require_save
+         self.extension = extension
++        self.escape_shell = escape_shell
+ 
+     def get_editor(self) -> str:
+         if self.editor is not None:
+@@ -515,8 +519,15 @@ class Editor:
+             environ = os.environ.copy()
+             environ.update(self.env)
+ 
++        if self.escape_shell:
++            editor_parts = shlex.split(editor)
++            quoted_editor = " ".join(shlex.quote(p) for p in editor_parts)
++            cmd = f"{quoted_editor} {shlex.quote(filename)}"
++        else:
++            cmd = f'{editor} "{filename}"'
++
+         try:
+-            c = subprocess.Popen(f'{editor} "{filename}"', env=environ, shell=True)
++            c = subprocess.Popen(cmd, env=environ, shell=True)
+             exit_code = c.wait()
+             if exit_code != 0:
+                 raise ClickException(
+diff --git a/src/click/termui.py b/src/click/termui.py
+index e14e670..115ab3c 100644
+--- a/src/click/termui.py
++++ b/src/click/termui.py
+@@ -650,6 +650,7 @@ def edit(
+     require_save: bool = True,
+     extension: str = ".txt",
+     filename: str | None = None,
++    escape_shell: bool = False,
+ ) -> t.AnyStr | None:
+     r"""Edits the given text in the defined editor.  If an editor is given
+     (should be the full path to the executable but the regular operating
+@@ -677,10 +678,22 @@ def edit(
+     :param filename: if provided it will edit this file instead of the
+                      provided text contents.  It will not use a temporary
+                      file as an indirection in that case.
++    :param escape_shell: if this is true, the editor command and filename
++                         will be escaped for the shell. This is useful
++                         when providing user-controlled filenames or
++                         editor commands.
++
++    .. versionadded:: 8.2
+     """
+     from ._termui_impl import Editor
+ 
+-    ed = Editor(editor=editor, env=env, require_save=require_save, extension=extension)
++    ed = Editor(
++        editor=editor,
++        env=env,
++        require_save=require_save,
++        extension=extension,
++        escape_shell=escape_shell,
++    )
+ 
+     if filename is None:
+         return ed.edit(text)
+diff --git a/tests/test_termui.py b/tests/test_termui.py
+index 8fdfe8d..7122c8b 100644
+--- a/tests/test_termui.py
++++ b/tests/test_termui.py
+@@ -1,4 +1,6 @@
+ import platform
++import os
++
+ import time
+ 
+ import pytest
+@@ -380,6 +382,34 @@ def test_fast_edit(runner):
+     assert result == "aTest\nbTest\n"
+ 
+ 
++@pytest.mark.skipif(platform.system() == "Windows", reason="shlex.quote uses POSIX quoting.")
++def test_edit_escape_shell(tmp_path):
++    vulnerable_file = tmp_path / "vulnerable"
++    dangerous_filename = str(tmp_path / "test.txt; touch " / vulnerable_file.name / "; echo ")
++    os.makedirs(os.path.dirname(dangerous_filename), exist_ok=True)
++    click.edit(filename=dangerous_filename, editor="true", escape_shell=True)
++    assert not os.path.exists("vulnerable")
++    assert not vulnerable_file.exists()
++
++
++@pytest.mark.skipif(platform.system() == "Windows", reason="shlex.quote uses POSIX quoting.")
++def test_edit_escape_shell_with_space(tmp_path):
++    file_with_space = tmp_path / "file with space.txt"
++    file_with_space.write_text("content")
++    editor = "sed -i 's/content/modified/'"
++    click.edit(filename=str(file_with_space), editor=editor, escape_shell=True)
++    assert file_with_space.read_text() == "modified"
++
++
++@pytest.mark.skipif(platform.system() == "Windows", reason="shlex.quote uses POSIX quoting.")
++def test_edit_escape_shell_with_quote(tmp_path):
++    file_with_quote = tmp_path / 'file"with"quote.txt'
++    file_with_quote.write_text("content")
++    editor = "sed -i 's/content/modified/'"
++    click.edit(filename=str(file_with_quote), editor=editor, escape_shell=True)
++    assert file_with_quote.read_text() == "modified"
++
++
+ @pytest.mark.parametrize(
+     ("prompt_required", "required", "args", "expect"),
+     [

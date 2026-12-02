@@ -1,0 +1,57 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 000000000..1734b70a5
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,9 @@
++# Repository Knowledge: Pillow
++
++## XMP Handling in ImageOps.exif_transpose
++
++In `ImageOps.exif_transpose`, XMP data (stored in `image.info["xmp"]` or `image.info["XML:com.adobe.xmp"]`) can sometimes be a tuple instead of a string or bytes, especially when images are processed by certain macOS tools.
++
++When this happens, the previous implementation would raise a `TypeError` because it assumed the value was either a string or a bytes-like object when calling `re.sub`.
++
++The fix was to add a type check to ensure `re.sub` is only called when the value is a `str` or `bytes`. If it's another type, like a `tuple`, it's left as-is, which avoids the crash.
+diff --git a/Tests/test_imageops.py b/Tests/test_imageops.py
+index 3621aa50f..429dba0fc 100644
+--- a/Tests/test_imageops.py
++++ b/Tests/test_imageops.py
+@@ -458,6 +458,15 @@ def test_exif_transpose_xml_without_xmp() -> None:
+         assert 0x0112 not in transposed_im.getexif()
+ 
+ 
++def test_exif_transpose_xmp_tuple() -> None:
++    im = hopper()
++    im.getexif()[0x0112] = 3
++    xmp_data = (b"some xmp data", b"more xmp data")
++    im.info["xmp"] = xmp_data
++    transposed_im = ImageOps.exif_transpose(im)
++    assert transposed_im.info["xmp"] == xmp_data
++
++
+ def test_exif_transpose_in_place() -> None:
+     with Image.open("Tests/images/orientation_rectangle.jpg") as im:
+         assert im.size == (2, 1)
+diff --git a/src/PIL/ImageOps.py b/src/PIL/ImageOps.py
+index fef1d7328..eb75057c9 100644
+--- a/src/PIL/ImageOps.py
++++ b/src/PIL/ImageOps.py
+@@ -729,11 +729,12 @@ def exif_transpose(image: Image.Image, *, in_place: bool = False) -> Image.Image
+                         r"<tiff:Orientation>([0-9])</tiff:Orientation>",
+                     ):
+                         value = exif_image.info[key]
+-                        exif_image.info[key] = (
+-                            re.sub(pattern, "", value)
+-                            if isinstance(value, str)
+-                            else re.sub(pattern.encode(), b"", value)
+-                        )
++                        if isinstance(value, (str, bytes)):
++                            exif_image.info[key] = (
++                                re.sub(pattern, "", value)
++                                if isinstance(value, str)
++                                else re.sub(pattern.encode(), b"", value)
++                            )
+         if not in_place:
+             return transposed_image
+     elif not in_place:

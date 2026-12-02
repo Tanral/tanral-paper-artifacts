@@ -1,0 +1,73 @@
+diff --git a/Tests/test_imageops.py b/Tests/test_imageops.py
+index 3621aa50f..fd917a2e7 100644
+--- a/Tests/test_imageops.py
++++ b/Tests/test_imageops.py
+@@ -470,6 +470,40 @@ def test_exif_transpose_in_place() -> None:
+         assert_image_equal(im, expected)
+ 
+ 
++def test_exif_transpose_xmp_tuple() -> None:
++    im = Image.new("RGB", (1, 1))
++    exif = im.getexif()
++    exif[0x0112] = 3
++    im.info["exif"] = exif.tobytes()
++    xmp_data = (
++        b"<?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?>",
++        b"<tiff:Orientation>3</tiff:Orientation>",
++        b"<?xpacket end='w'?>",
++    )
++    im.info["xmp"] = xmp_data
++
++    transposed_im = ImageOps.exif_transpose(im)
++    assert 0x0112 not in transposed_im.getexif()
++    assert b"<tiff:Orientation>" not in b"".join(transposed_im.info["xmp"])
++
++def test_exif_transpose_xmp_tuple_str() -> None:
++    im = Image.new("RGB", (1, 1))
++    exif = im.getexif()
++    exif[0x0112] = 3
++    im.info["exif"] = exif.tobytes()
++    xmp_data = (
++        "<?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?>",
++        "<tiff:Orientation>3</tiff:Orientation>",
++        "<?xpacket end='w'?>",
++    )
++    im.info["xmp"] = xmp_data
++
++    transposed_im = ImageOps.exif_transpose(im)
++    assert 0x0112 not in transposed_im.getexif()
++    assert "<tiff:Orientation>" not in "".join(transposed_im.info["xmp"])
++    assert isinstance(transposed_im.info["xmp"], tuple)
++
++
+ def test_autocontrast_unsupported_mode() -> None:
+     im = Image.new("RGBA", (1, 1))
+     with pytest.raises(OSError):
+diff --git a/src/PIL/ImageOps.py b/src/PIL/ImageOps.py
+index fef1d7328..fe02577f1 100644
+--- a/src/PIL/ImageOps.py
++++ b/src/PIL/ImageOps.py
+@@ -729,11 +729,18 @@ def exif_transpose(image: Image.Image, *, in_place: bool = False) -> Image.Image
+                         r"<tiff:Orientation>([0-9])</tiff:Orientation>",
+                     ):
+                         value = exif_image.info[key]
+-                        exif_image.info[key] = (
+-                            re.sub(pattern, "", value)
+-                            if isinstance(value, str)
+-                            else re.sub(pattern.encode(), b"", value)
+-                        )
++                        if isinstance(value, (list, tuple)):
++                            new_value = [
++                                re.sub(pattern, "", v)
++                                if isinstance(v, str)
++                                else re.sub(pattern.encode(), b"", v)
++                                for v in value
++                            ]
++                            exif_image.info[key] = type(value)(new_value)
++                        elif isinstance(value, str):
++                            exif_image.info[key] = re.sub(pattern, "", value)
++                        else:
++                            exif_image.info[key] = re.sub(pattern.encode(), b"", value)
+         if not in_place:
+             return transposed_image
+     elif not in_place:

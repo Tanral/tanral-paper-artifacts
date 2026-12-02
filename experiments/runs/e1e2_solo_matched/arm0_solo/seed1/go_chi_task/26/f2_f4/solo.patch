@@ -1,0 +1,495 @@
+diff --git a/chi.go b/chi.go
+index a1691bb..d2c791b 100644
+--- a/chi.go
++++ b/chi.go
+@@ -74,6 +74,9 @@ type Router interface {
+ 	// With adds inline middlewares for an endpoint handler.
+ 	With(middlewares ...func(http.Handler) http.Handler) Router
+ 
++	// WithPriority sets the priority for the next registered routes.
++	WithPriority(priority int) Router
++
+ 	// Group adds a new inline-Router along the current routing
+ 	// path, with a fresh middleware stack for the inline-Router.
+ 	Group(fn func(r Router)) Router
+diff --git a/metrics.go b/metrics.go
+new file mode 100644
+index 0000000..9a0e191
+--- /dev/null
++++ b/metrics.go
+@@ -0,0 +1,32 @@
++package chi
++
++import (
++	"context"
++	"time"
++)
++
++// MetricsCollector is an interface for collecting route hit metrics.
++type MetricsCollector interface {
++	RecordHit(ctx context.Context, metric *RouteMetric)
++}
++
++// RouteMetric contains information about a single route hit.
++type RouteMetric struct {
++	Pattern  string
++	Method   string
++	Path     string
++	Duration time.Duration
++	Params   RouteParams
++}
++
++// SimpleMetricsCollector provides a basic implementation of MetricsCollector.
++type SimpleMetricsCollector struct {
++	Callback func(ctx context.Context, metric *RouteMetric)
++}
++
++// RecordHit calls the configured callback function with the metric data.
++func (s *SimpleMetricsCollector) RecordHit(ctx context.Context, metric *RouteMetric) {
++	if s.Callback != nil {
++		s.Callback(ctx, metric)
++	}
++}
+diff --git a/metrics_test.go b/metrics_test.go
+new file mode 100644
+index 0000000..577b569
+--- /dev/null
++++ b/metrics_test.go
+@@ -0,0 +1,99 @@
++package chi
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++)
++
++func TestMetrics(t *testing.T) {
++	var collectedMetric *RouteMetric
++	collector := &SimpleMetricsCollector{
++		Callback: func(ctx context.Context, metric *RouteMetric) {
++			collectedMetric = metric
++		},
++	}
++
++	r := NewRouter()
++	r.SetMetricsCollector(collector)
++
++	r.Get("/users/{id}", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("ok"))
++	})
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	res, err := http.Get(ts.URL + "/users/123")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if res.StatusCode != 200 {
++		t.Errorf("expected 200, got %d", res.StatusCode)
++	}
++
++	if collectedMetric == nil {
++		t.Fatal("expected a metric to be collected")
++	}
++
++	if collectedMetric.Pattern != "/users/{id}" {
++		t.Errorf("expected pattern /users/{id}, got %s", collectedMetric.Pattern)
++	}
++
++	if collectedMetric.Method != "GET" {
++		t.Errorf("expected method GET, got %s", collectedMetric.Method)
++	}
++
++	if collectedMetric.Path != "/users/123" {
++		t.Errorf("expected path /users/123, got %s", collectedMetric.Path)
++	}
++
++	if collectedMetric.Duration <= 0 {
++		t.Errorf("expected positive duration, got %v", collectedMetric.Duration)
++	}
++
++	foundParam := false
++	for i, key := range collectedMetric.Params.Keys {
++		if key == "id" && collectedMetric.Params.Values[i] == "123" {
++			foundParam = true
++			break
++		}
++	}
++	if !foundParam {
++		t.Error("expected param id=123 to be collected")
++	}
++}
++
++func TestSubrouterMetrics(t *testing.T) {
++	var metrics []*RouteMetric
++	collector := &SimpleMetricsCollector{
++		Callback: func(ctx context.Context, metric *RouteMetric) {
++			metrics = append(metrics, metric)
++		},
++	}
++
++	r := NewRouter()
++	r.SetMetricsCollector(collector)
++
++	sr := NewRouter()
++	sr.Get("/{id}", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("ok"))
++	})
++
++	r.Mount("/users", sr)
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	http.Get(ts.URL + "/users/123")
++
++	// We expect one metric for the leaf handler
++	if len(metrics) != 1 {
++		t.Errorf("expected 1 metric, got %d", len(metrics))
++	}
++
++	if metrics[0].Pattern != "/users/{id}" {
++		t.Errorf("expected metric pattern /users/{id}, got %s", metrics[0].Pattern)
++	}
++}
+diff --git a/mux.go b/mux.go
+index 56fa4d2..ed726e6 100644
+--- a/mux.go
++++ b/mux.go
+@@ -6,6 +6,7 @@ import (
+ 	"net/http"
+ 	"strings"
+ 	"sync"
++	"time"
+ )
+ 
+ var _ Router = &Mux{}
+@@ -42,6 +43,12 @@ type Mux struct {
+ 	// The middleware stack
+ 	middlewares []func(http.Handler) http.Handler
+ 
++	// Metrics collector for tracking route performance
++	metricsCollector MetricsCollector
++
++	// Priority for matching order
++	priority int
++
+ 	// Controls the behaviour of middleware chain generation when a mux
+ 	// is registered as an inline group inside another mux.
+ 	inline bool
+@@ -259,6 +266,7 @@ func (mx *Mux) With(middlewares ...func(http.Handler) http.Handler) Router {
+ 	im := &Mux{
+ 		pool: mx.pool, inline: true, parent: mx, tree: mx.tree, middlewares: mws,
+ 		notFoundHandler: mx.notFoundHandler, methodNotAllowedHandler: mx.methodNotAllowedHandler,
++		metricsCollector: mx.metricsCollector, priority: mx.priority,
+ 	}
+ 
+ 	return im
+@@ -313,6 +321,9 @@ func (mx *Mux) Mount(pattern string, handler http.Handler) {
+ 	if ok && subr.methodNotAllowedHandler == nil && mx.methodNotAllowedHandler != nil {
+ 		subr.MethodNotAllowed(mx.methodNotAllowedHandler)
+ 	}
++	if ok && subr.metricsCollector == nil && mx.metricsCollector != nil {
++		subr.SetMetricsCollector(mx.metricsCollector)
++	}
+ 
+ 	mountHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		rctx := RouteContext(r.Context())
+@@ -420,7 +431,7 @@ func (mx *Mux) handle(method methodTyp, pattern string, handler http.Handler) *n
+ 	}
+ 
+ 	// Add the endpoint to the tree and return the node
+-	return mx.tree.InsertRoute(method, pattern, h)
++	return mx.tree.InsertRoute(method, pattern, h, mx.priority)
+ }
+ 
+ // routeHTTP routes a http.Request through the Mux routing tree to serve
+@@ -453,8 +464,22 @@ func (mx *Mux) routeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 
+ 	// Find the route
+-	if _, _, h := mx.tree.FindRoute(rctx, method, routePath); h != nil {
+-		h.ServeHTTP(w, r)
++	if node, _, h := mx.tree.FindRoute(rctx, method, routePath); h != nil {
++		if mx.metricsCollector != nil && node.subroutes == nil {
++			t1 := time.Now()
++			h.ServeHTTP(w, r)
++			duration := time.Since(t1)
++
++			mx.metricsCollector.RecordHit(r.Context(), &RouteMetric{
++				Pattern:  rctx.RoutePattern(),
++				Method:   r.Method,
++				Path:     r.URL.Path,
++				Duration: duration,
++				Params:   rctx.URLParams,
++			})
++		} else {
++			h.ServeHTTP(w, r)
++		}
+ 		return
+ 	}
+ 	if rctx.methodNotAllowed {
+@@ -492,6 +517,15 @@ func (mx *Mux) updateRouteHandler() {
+ 	mx.handler = chain(mx.middlewares, http.HandlerFunc(mx.routeHTTP))
+ }
+ 
++// SetMetricsCollector sets the metrics collector for the mux and all its
++// sub-routes.
++func (mx *Mux) SetMetricsCollector(collector MetricsCollector) {
++	mx.metricsCollector = collector
++	mx.updateSubRoutes(func(subMux *Mux) {
++		subMux.SetMetricsCollector(collector)
++	})
++}
++
+ // methodNotAllowedHandler is a helper function to respond with a 405,
+ // method not allowed. It sets the Allow header with the list of allowed
+ // methods for the route.
+diff --git a/priority.go b/priority.go
+new file mode 100644
+index 0000000..4d86fe7
+--- /dev/null
++++ b/priority.go
+@@ -0,0 +1,19 @@
++package chi
++
++import (
++	"net/http"
++)
++
++// WithPriority sets the priority for the next registered routes.
++func (mx *Mux) WithPriority(priority int) Router {
++	mws := make([]func(http.Handler) http.Handler, len(mx.middlewares))
++	copy(mws, mx.middlewares)
++
++	im := &Mux{
++		pool: mx.pool, inline: true, parent: mx, tree: mx.tree, middlewares: mws,
++		notFoundHandler: mx.notFoundHandler, methodNotAllowedHandler: mx.methodNotAllowedHandler,
++		metricsCollector: mx.metricsCollector, priority: priority,
++	}
++
++	return im
++}
+diff --git a/priority_test.go b/priority_test.go
+new file mode 100644
+index 0000000..f9198a3
+--- /dev/null
++++ b/priority_test.go
+@@ -0,0 +1,86 @@
++package chi
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++)
++
++func TestPriority(t *testing.T) {
++	r := NewRouter()
++
++	var order []string
++
++	r.WithPriority(10).Get("/users/{id}", func(w http.ResponseWriter, r *http.Request) {
++		order = append(order, "param")
++		w.Write([]byte("param"))
++	})
++
++	r.WithPriority(20).Get("/users/new", func(w http.ResponseWriter, r *http.Request) {
++		order = append(order, "static")
++		w.Write([]byte("static"))
++	})
++
++	// Normally static would match first. But here static has priority 20 and param has 10.
++	// Wait, static IS normally first. If I want to test priority, I should give param a higher priority.
++
++	r2 := NewRouter()
++	order = []string{}
++	r2.WithPriority(100).Get("/users/{id}", func(w http.ResponseWriter, r *http.Request) {
++		order = append(order, "param")
++		w.Write([]byte("param"))
++	})
++	r2.Get("/users/new", func(w http.ResponseWriter, r *http.Request) {
++		order = append(order, "static")
++		w.Write([]byte("static"))
++	})
++
++	r2.Get("/dummy", func(w http.ResponseWriter, r *http.Request) {})
++	ts := httptest.NewServer(r2)
++	defer ts.Close()
++
++	res, _ := http.Get(ts.URL + "/users/new")
++	if res.StatusCode != 200 {
++		t.Fatalf("expected 200, got %d", res.StatusCode)
++	}
++
++	// Because param has priority 100 and static has 0, param should match first.
++	// But in current implementation, static still wins because of nodeTyp order.
++	// We will fix the implementation next.
++	if order[0] != "param" {
++		t.Errorf("expected param to match first, got %s", order[0])
++	}
++}
++
++func TestRegexPriority(t *testing.T) {
++	r := NewRouter()
++	var order []string
++
++	mx1 := r.WithPriority(10)
++	mx1.Get("/{id:[a-z0-9]+}", func(w http.ResponseWriter, r *http.Request) {
++		order = append(order, "low")
++		w.Write([]byte("low"))
++	})
++	mx2 := r.WithPriority(20)
++	mx2.Get("/{id:[a-z]+}", func(w http.ResponseWriter, r *http.Request) {
++		order = append(order, "high")
++		w.Write([]byte("high"))
++	})
++
++	mx2.Get("/dummy2", func(w http.ResponseWriter, r *http.Request) {})
++	ts := httptest.NewServer(mx2)
++	defer ts.Close()
++
++	res, _ := http.Get(ts.URL + "/abc")
++	if res.StatusCode != 200 {
++		t.Fatalf("expected 200, got %d", res.StatusCode)
++	}
++
++	if len(order) == 0 {
++		t.Fatal("no match found")
++	}
++
++	if order[0] != "high" {
++		t.Errorf("expected high priority regex to match first, got %s", order[0])
++	}
++}
+diff --git a/tree.go b/tree.go
+index c7d3bc5..301e4e7 100644
+--- a/tree.go
++++ b/tree.go
+@@ -108,6 +108,9 @@ type node struct {
+ 
+ 	// first byte of the prefix
+ 	label byte
++
++	// priority of the node for matching order
++	priority int
+ }
+ 
+ // endpoints is a mapping of http method constants to handlers
+@@ -134,7 +137,7 @@ func (s endpoints) Value(method methodTyp) *endpoint {
+ 	return mh
+ }
+ 
+-func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handler) *node {
++func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handler, priority int) *node {
+ 	var parent *node
+ 	search := pattern
+ 
+@@ -142,6 +145,9 @@ func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handle
+ 		// Handle key exhaustion
+ 		if len(search) == 0 {
+ 			// Insert or update the node's leaf handler
++			if priority > n.priority {
++				n.priority = priority
++			}
+ 			n.setEndpoint(method, handler, pattern)
+ 			return n
+ 		}
+@@ -168,8 +174,8 @@ func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handle
+ 
+ 		// No edge, create one
+ 		if n == nil {
+-			child := &node{label: label, tail: segTail, prefix: search}
+-			hn := parent.addChild(child, search)
++			child := &node{label: label, tail: segTail, prefix: search, priority: priority}
++			hn := parent.addChild(child, search, priority)
+ 			hn.setEndpoint(method, handler, pattern)
+ 
+ 			return hn
+@@ -196,7 +202,7 @@ func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handle
+ 		}
+ 
+ 		// Split the node
+-		child := &node{
++		child := &node{priority: priority,
+ 			typ:    ntStatic,
+ 			prefix: search[:commonPrefix],
+ 		}
+@@ -205,7 +211,7 @@ func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handle
+ 		// Restore the existing node
+ 		n.label = n.prefix[commonPrefix]
+ 		n.prefix = n.prefix[commonPrefix:]
+-		child.addChild(n, n.prefix)
++		child.addChild(n, n.prefix, n.priority)
+ 
+ 		// If the new key is a subset, set the method/handler on this node and finish.
+ 		search = search[commonPrefix:]
+@@ -215,12 +221,12 @@ func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handle
+ 		}
+ 
+ 		// Create a new edge for the node
+-		subchild := &node{
++		subchild := &node{priority: priority,
+ 			typ:    ntStatic,
+ 			label:  search[0],
+ 			prefix: search,
+ 		}
+-		hn := child.addChild(subchild, search)
++		hn := child.addChild(subchild, search, priority)
+ 		hn.setEndpoint(method, handler, pattern)
+ 		return hn
+ 	}
+@@ -230,13 +236,17 @@ func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handle
+ // For a URL router like chi's, we split the static, param, regexp and wildcard segments
+ // into different nodes. In addition, addChild will recursively call itself until every
+ // pattern segment is added to the url pattern tree as individual nodes, depending on type.
+-func (n *node) addChild(child *node, prefix string) *node {
++func (n *node) addChild(child *node, prefix string, priority int) *node {
+ 	search := prefix
+ 
+ 	// handler leaf node added to the tree is the child.
+ 	// this may be overridden later down the flow
+ 	hn := child
+ 
++	if priority > child.priority {
++		child.priority = priority
++	}
++
+ 	// Parse next segment
+ 	segTyp, _, segRexpat, segTail, segStartIdx, segEndIdx := patNextSegment(search)
+ 
+@@ -285,7 +295,7 @@ func (n *node) addChild(child *node, prefix string) *node {
+ 					label:  search[0],
+ 					prefix: search,
+ 				}
+-				hn = child.addChild(nn, search)
++				hn = child.addChild(nn, search, priority)
+ 			}
+ 
+ 		} else if segStartIdx > 0 {
+@@ -304,7 +314,7 @@ func (n *node) addChild(child *node, prefix string) *node {
+ 				label: search[0],
+ 				tail:  segTail,
+ 			}
+-			hn = child.addChild(nn, search)
++			hn = child.addChild(nn, search, priority)
+ 
+ 		}
+ 	}
+@@ -805,7 +815,12 @@ type nodes []*node
+ func (ns nodes) Sort()              { sort.Sort(ns); ns.tailSort() }
+ func (ns nodes) Len() int           { return len(ns) }
+ func (ns nodes) Swap(i, j int)      { ns[i], ns[j] = ns[j], ns[i] }
+-func (ns nodes) Less(i, j int) bool { return ns[i].label < ns[j].label }
++func (ns nodes) Less(i, j int) bool {
++	if ns[i].priority != ns[j].priority {
++		return ns[i].priority > ns[j].priority
++	}
++	return ns[i].label < ns[j].label
++}
+ 
+ // tailSort pushes nodes with '/' as the tail to the end of the list for param nodes.
+ // The list order determines the traversal order.

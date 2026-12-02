@@ -1,0 +1,71 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 000000000..231a26977
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,9 @@
++# Repository Knowledge: Pillow
++
++## Image.save() Behavior
++- The `save()` method now conditionally calls `_ensure_mutable()`. It only calls it if the target filename matches the opened image's `filename` attribute. This is to avoid breaking the connection to the underlying buffer for images created with `frombuffer()` when they are saved to a different file.
++- `save()` now supports a `mark_corners` parameter. If `True`, the top-left (0,0) and bottom-right (width-1, height-1) pixels are set to red in the saved image. This is implemented by working on a copy of the image to avoid side effects on the original object.
++
++## Testing
++- Use `pytest` for running tests.
++- Buffer-related tests can be performed using `bytearray` to avoid a dependency on `numpy` where not already present.
+diff --git a/Tests/test_image.py b/Tests/test_image.py
+index c2e850c36..c28b96756 100644
+--- a/Tests/test_image.py
++++ b/Tests/test_image.py
+@@ -1130,6 +1130,32 @@ class TestImage:
+             assert not Image.isImageType(None)
+ 
+ 
++    def test_save_readonly_buffer(self, tmp_path: Path) -> None:
++        data = bytearray([255])
++        im = Image.frombuffer("L", (1, 1), data)
++
++        data[0] = 128
++        assert im.getdata()[0] == 128
++
++        out = str(tmp_path / "temp.bmp")
++        im.save(out)
++
++        data[0] = 64
++        assert im.getdata()[0] == 64
++
++    def test_save_mark_corners(self, tmp_path: Path) -> None:
++        im = Image.new("RGB", (10, 10), "white")
++        out = str(tmp_path / "temp.png")
++        im.save(out, mark_corners=True)
++
++        with Image.open(out) as reloaded:
++            assert reloaded.getpixel((0, 0)) == (255, 0, 0)
++            assert reloaded.getpixel((9, 9)) == (255, 0, 0)
++            assert reloaded.getpixel((0, 9)) == (255, 255, 255)
++
++        # Original image should not be modified
++        assert im.getpixel((0, 0)) == (255, 255, 255)
++
+ class TestImageBytes:
+     @pytest.mark.parametrize("mode", Image.MODES + ["BGR;15", "BGR;16", "BGR;24"])
+     def test_roundtrip_bytes_constructor(self, mode: str) -> None:
+diff --git a/src/PIL/Image.py b/src/PIL/Image.py
+index 233df592c..99e003117 100644
+--- a/src/PIL/Image.py
++++ b/src/PIL/Image.py
+@@ -2541,7 +2541,13 @@ class Image:
+                 raise ValueError(msg) from e
+ 
+         # may mutate self!
+-        self._ensure_mutable()
++        if getattr(self, "filename", None) == filename:
++            self._ensure_mutable()
++
++        if params.pop("mark_corners", False):
++            self = self.copy()
++            self.putpixel((0, 0), (255, 0, 0))
++            self.putpixel((self.width - 1, self.height - 1), (255, 0, 0))
+ 
+         save_all = params.pop("save_all", None)
+         self.encoderinfo = {**getattr(self, "encoderinfo", {}), **params}

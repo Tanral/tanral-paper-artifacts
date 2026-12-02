@@ -1,0 +1,68 @@
+diff --git a/crates/typst/src/foundations/str.rs b/crates/typst/src/foundations/str.rs
+index d90b6f206..63a840c7e 100644
+--- a/crates/typst/src/foundations/str.rs
++++ b/crates/typst/src/foundations/str.rs
+@@ -190,12 +190,37 @@ impl Str {
+     /// Extracts the last grapheme cluster of the string.
+     /// Fails with an error if the string is empty.
+     #[func]
+-    pub fn last(&self) -> StrResult<Str> {
+-        self.0
+-            .graphemes(true)
+-            .next_back()
+-            .map(Into::into)
+-            .ok_or_else(string_is_empty)
++    pub fn last(
++        &self,
++        /// A set of characters to strip from the end before extraction.
++        #[named]
++        strip: Option<Str>,
++        /// Number of characters to return as an array. If omitted, returns a single string.
++        #[named]
++        count: Option<usize>,
++    ) -> StrResult<Value> {
++        let mut s = self.as_str();
++        if let Some(strip) = &strip {
++            s = s.trim_end_matches(|c| strip.contains(c));
++        }
++        if s.is_empty() {
++            return Err(string_is_empty());
++        }
++        let graphemes = s.graphemes(true);
++        if let Some(count) = count {
++            let mut list: Vec<_> =
++                graphemes.rev().take(count).map(|s| s.into_value()).collect();
++            if list.len() < count {
++                return Err(out_of_bounds(count as i64, list.len()));
++            }
++            list.reverse();
++            Ok(Value::Array(list.into_iter().collect()))
++        } else {
++            graphemes
++                .next_back()
++                .map(|s| s.into_value())
++                .ok_or_else(string_is_empty)
++        }
+     }
+ 
+     /// Extracts the first grapheme cluster after the specified index. Returns
+diff --git a/tests/suite/foundations/str-last.typ b/tests/suite/foundations/str-last.typ
+new file mode 100644
+index 000000000..61b5667b7
+--- /dev/null
++++ b/tests/suite/foundations/str-last.typ
+@@ -0,0 +1,14 @@
++--- string-last-count ---
++#test("hello".last(count: 2), ("l", "o"))
++#test("hello".last(count: 1), ("o",))
++#test("hello".last(count: 5), ("h", "e", "l", "l", "o"))
++#test("🌍👋🎉".last(count: 2), ("👋", "🎉"))
++
++--- string-last-strip ---
++#test("hello!!".last(strip: "!"), "o")
++#test("hello!!".last(strip: "!", count: 2), ("l", "o"))
++#test("hello".last(strip: "ol"), "e")
++
++--- string-last-out-of-bounds ---
++// Error: 2-21 string index out of bounds (index: 10, len: 5)
++#"hello".last(count: 10)

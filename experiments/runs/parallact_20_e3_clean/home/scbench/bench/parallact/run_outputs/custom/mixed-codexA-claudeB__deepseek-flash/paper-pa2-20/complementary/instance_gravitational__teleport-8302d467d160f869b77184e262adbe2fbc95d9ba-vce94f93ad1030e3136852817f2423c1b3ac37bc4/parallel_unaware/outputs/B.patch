@@ -1,0 +1,139 @@
+diff --git a/lib/auth/touchid/diag.go b/lib/auth/touchid/diag.go
+new file mode 100644
+index 000000000..aba89f887
+--- /dev/null
++++ b/lib/auth/touchid/diag.go
+@@ -0,0 +1,133 @@
++// Copyright 2022 Gravitational, Inc
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//      http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package touchid
++
++import (
++	"encoding/json"
++	"fmt"
++	"strings"
++
++	"github.com/gravitational/trace"
++)
++
++// Diagnostic is a snapshot of the Touch ID checks performed on a machine.
++//
++// Diagnostic reports are serialized as JSON so they can be attached to support
++// bundles and inspected offline. Use FormatDiagnosticReport to turn a raw
++// report into a human-readable format.
++type Diagnostic struct {
++	// CompileSupport indicates whether the binary was compiled with Touch ID
++	// support.
++	CompileSupport bool `json:"compile_support"`
++	// CodeSigning indicates whether the binary is correctly code signed.
++	CodeSigning bool `json:"code_signing"`
++	// KeychainEntitlements indicates whether the binary has the entitlements
++	// required to access the Keychain.
++	KeychainEntitlements bool `json:"keychain_entitlements"`
++	// LAPolicy indicates whether the Local Authentication policy check passed.
++	LAPolicy bool `json:"la_policy"`
++	// SecureEnclave indicates whether the Secure Enclave check passed.
++	SecureEnclave bool `json:"secure_enclave"`
++	// Available indicates whether Touch ID is available.
++	Available bool `json:"available"`
++}
++
++// diagnosticCheck maps a diagnostic JSON field to its human-readable label.
++// The order of the checks below is the order used by FormatDiagnosticReport.
++type diagnosticCheck struct {
++	label string
++	key   string
++}
++
++var diagnosticChecks = []diagnosticCheck{
++	{label: "Compile support", key: "compile_support"},
++	{label: "Code signing", key: "code_signing"},
++	{label: "Keychain entitlements", key: "keychain_entitlements"},
++	{label: "LA policy", key: "la_policy"},
++	{label: "Secure Enclave", key: "secure_enclave"},
++	{label: "Available", key: "available"},
++}
++
++// FormatDiagnosticReport formats a JSON-encoded Touch ID diagnostic report into
++// a stable, human-readable report suitable for support bundles.
++//
++// The report contains every check in a fixed order and always shows explicit
++// false values. Malformed JSON is rejected, as is a report that omits any of
++// the required checks.
++func FormatDiagnosticReport(data []byte) (string, error) {
++	var report map[string]interface{}
++	if err := json.Unmarshal(data, &report); err != nil {
++		return "", trace.Wrap(err, "failed to parse Touch ID diagnostic report")
++	}
++
++	var sb strings.Builder
++	sb.WriteString("Touch ID diagnostics:\n")
++	for _, check := range diagnosticChecks {
++		raw, ok := lookupDiagnosticCheck(report, check.key)
++		if !ok {
++			return "", trace.BadParameter(
++				"missing %q diagnostic check; collect a fresh Touch ID diagnostic report and try again",
++				check.key)
++		}
++		value, ok := raw.(bool)
++		if !ok {
++			return "", trace.BadParameter(
++				"diagnostic check %q must be a boolean, got %T", check.key, raw)
++		}
++		fmt.Fprintf(&sb, "%s: %t\n", check.label, value)
++	}
++	return sb.String(), nil
++}
++
++// lookupDiagnosticCheck looks up a diagnostic check, tolerating the snake_case,
++// camelCase and PascalCase spellings used by different diagnostic emitters.
++func lookupDiagnosticCheck(report map[string]interface{}, key string) (interface{}, bool) {
++	for _, candidate := range []string{
++		key,
++		lowerCamelCase(key),
++		pascalCase(key),
++	} {
++		if v, ok := report[candidate]; ok {
++			return v, true
++		}
++	}
++	return nil, false
++}
++
++func lowerCamelCase(key string) string {
++	var sb strings.Builder
++	upper := false
++	for _, r := range key {
++		if r == '_' {
++			upper = true
++			continue
++		}
++		if upper {
++			sb.WriteString(strings.ToUpper(string(r)))
++			upper = false
++			continue
++		}
++		sb.WriteRune(r)
++	}
++	return sb.String()
++}
++
++func pascalCase(key string) string {
++	s := lowerCamelCase(key)
++	if s == "" {
++		return s
++	}
++	return strings.ToUpper(s[:1]) + s[1:]
++}

@@ -1,0 +1,69 @@
+diff --git a/core/artwork.go b/core/artwork.go
+index cb4c98b8..a5075321 100644
+--- a/core/artwork.go
++++ b/core/artwork.go
+@@ -52,14 +52,20 @@ func (a *artwork) get(ctx context.Context, id string, size int) (reader io.ReadC
+ 		return a.resizedFromOriginal(ctx, id, size)
+ 	}
+ 
+-	id = artId.ID
+-	al, err := a.ds.Album(ctx).Get(id)
+-	if errors.Is(err, model.ErrNotFound) {
+-		r, path := fromPlaceholder()()
+-		return r, path, nil
++	switch artId.Kind {
++	case model.KindAlbumArtwork:
++		return a.getAlbumArtwork(ctx, artId)
++	case model.KindMediaFileArtwork:
++		return a.getMediaFileArtwork(ctx, artId)
+ 	}
++	return nil, "", errors.New("invalid artwork kind")
++}
++
++func (a *artwork) getAlbumArtwork(ctx context.Context, artId model.ArtworkID) (io.ReadCloser, string, error) {
++	al, err := a.ds.Album(ctx).Get(artId.ID)
+ 	if err != nil {
+-		return nil, "", err
++		r, path := fromPlaceholder()()
++		return r, path, nil
+ 	}
+ 
+ 	r, path := extractImage(ctx, artId,
+@@ -74,6 +80,22 @@ func (a *artwork) get(ctx context.Context, id string, size int) (reader io.ReadC
+ 	return r, path, nil
+ }
+ 
++func (a *artwork) getMediaFileArtwork(ctx context.Context, artId model.ArtworkID) (io.ReadCloser, string, error) {
++	mf, err := a.ds.MediaFile(ctx).Get(artId.ID)
++	if err != nil {
++		r, path := fromPlaceholder()()
++		return r, path, nil
++	}
++
++	r, path := fromTag(mf.Path)()
++	if r != nil {
++		log.Trace(ctx, "Found artwork", "artId", artId, "path", path)
++		return r, path, nil
++	}
++
++	return a.getAlbumArtwork(ctx, mf.AlbumCoverArtID())
++}
++
+ func (a *artwork) resizedFromOriginal(ctx context.Context, id string, size int) (io.ReadCloser, string, error) {
+ 	r, path, err := a.get(ctx, id, 0)
+ 	if err != nil || r == nil {
+diff --git a/model/mediafile.go b/model/mediafile.go
+index 8b79523f..3a8ae8bb 100644
+--- a/model/mediafile.go
++++ b/model/mediafile.go
+@@ -74,6 +74,10 @@ func (mf MediaFile) CoverArtID() ArtworkID {
+ 		return artworkIDFromMediaFile(mf)
+ 	}
+ 	// if it does not have a coverArt, fallback to the album cover
++	return mf.AlbumCoverArtID()
++}
++
++func (mf MediaFile) AlbumCoverArtID() ArtworkID {
+ 	return artworkIDFromAlbum(Album{ID: mf.AlbumID, UpdatedAt: mf.UpdatedAt})
+ }
+ 

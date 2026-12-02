@@ -1,0 +1,56 @@
+diff --git a/src/datasets/features/image.py b/src/datasets/features/image.py
+index 7555e160a..c58467bd6 100644
+--- a/src/datasets/features/image.py
++++ b/src/datasets/features/image.py
+@@ -65,6 +65,8 @@ class Image:
+         decode (`bool`, defaults to `True`):
+             Whether to decode the image data. If `False`,
+             returns the underlying dictionary in the format `{"path": image_path, "bytes": image_bytes}`.
++        crop_margin (`int`, *optional*):
++            The margin to crop from each edge of the image (in pixels). If `None`, no cropping is performed.
+ 
+     Examples:
+ 
+@@ -84,6 +86,7 @@ class Image:
+     mode: Optional[str] = None
+     decode: bool = True
+     id: Optional[str] = None
++    crop_margin: Optional[int] = None
+     # Automatically constructed
+     dtype: ClassVar[str] = "PIL.Image.Image"
+     pa_type: ClassVar[Any] = pa.struct({"bytes": pa.binary(), "path": pa.string()})
+@@ -186,6 +189,10 @@ class Image:
+         else:
+             image = PIL.Image.open(BytesIO(bytes_))
+         image.load()  # to avoid "Too many open files" errors
++        if self.crop_margin:
++            width, height = image.size
++            if self.crop_margin > 0:
++                image = image.crop((self.crop_margin, self.crop_margin, width - self.crop_margin, height - self.crop_margin))
+         if self.mode and self.mode != image.mode:
+             image = image.convert(self.mode)
+         return image
+diff --git a/tests/features/test_image.py b/tests/features/test_image.py
+index 9a6f1f294..a23d89f04 100644
+--- a/tests/features/test_image.py
++++ b/tests/features/test_image.py
+@@ -103,6 +103,19 @@ def test_image_change_mode(shared_datadir):
+     assert decoded_example.size == (640, 480)
+     assert decoded_example.mode == "YCbCr"
+ 
++@require_pil
++def test_image_crop_margin(shared_datadir):
++    import PIL.Image
++
++    image_path = str(shared_datadir / "test_image_rgb.jpg")
++    crop_margin = 10
++    image = Image(crop_margin=crop_margin)
++    decoded_example = image.decode_example({"path": image_path, "bytes": None})
++
++    assert isinstance(decoded_example, PIL.Image.Image)
++    assert decoded_example.size == (640 - 2 * crop_margin, 480 - 2 * crop_margin)
++
++
+ 
+ @require_pil
+ def test_dataset_with_image_feature(shared_datadir):

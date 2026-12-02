@@ -1,0 +1,75 @@
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000..78f01b4
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,18 @@
++import click
++import time
++
++@click.command(track_changes=True)
++@click.option("--count", type=int, default=1)
++def cmd(count):
++    ctx = click.get_current_context()
++    history = ctx.get_option_history("count")
++    print(f"History for 'count': {history}")
++    
++    history_opt = ctx.get_option_history("--count")
++    print(f"History for '--count': {history_opt}")
++
++if __name__ == "__main__":
++    try:
++        cmd.main(["--count", "5"], standalone_mode=False)
++    except Exception as e:
++        print(f"Error: {e}")
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..f598d47 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -6,6 +6,7 @@ import errno
+ import inspect
+ import os
+ import sys
++import time
+ import typing as t
+ from collections import abc
+ from collections import Counter
+@@ -287,11 +288,22 @@ class Context:
+         token_normalize_func: t.Callable[[str], str] | None = None,
+         color: bool | None = None,
+         show_default: bool | None = None,
++        track_changes: bool | None = None,
+     ) -> None:
+         #: the parent context or `None` if none exists.
+         self.parent = parent
+         #: the :class:`Command` for this context.
+         self.command = command
++
++        if track_changes is None:
++            if parent is not None:
++                track_changes = parent._track_changes
++            else:
++                track_changes = getattr(command, "track_changes", False)
++
++        self._track_changes = track_changes
++        self._option_history: dict[str, list[dict[str, t.Any]]] = {}
++
+         #: the descriptive information name
+         self.info_name = info_name
+         #: Map of parameter names to their parsed values. Parameters
+@@ -916,6 +928,7 @@ class Command:
+         no_args_is_help: bool = False,
+         hidden: bool = False,
+         deprecated: bool | str = False,
++        track_changes: bool = False,
+     ) -> None:
+         #: the name the command thinks it has.  Upon registering a command
+         #: on a :class:`Group` the group will default the command name
+@@ -945,6 +958,7 @@ class Command:
+         self.no_args_is_help = no_args_is_help
+         self.hidden = hidden
+         self.deprecated = deprecated
++        self.track_changes = track_changes
+ 
+     def to_info_dict(self, ctx: Context) -> dict[str, t.Any]:
+         return {

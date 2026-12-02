@@ -1,0 +1,252 @@
+diff --git a/metrics.go b/metrics.go
+new file mode 100644
+index 0000000..2f43d0d
+--- /dev/null
++++ b/metrics.go
+@@ -0,0 +1,53 @@
++package chi
++
++import (
++	"context"
++	"net/http"
++	"time"
++)
++
++// MetricsCollector is an interface for collecting route metrics.
++type MetricsCollector interface {
++	RecordHit(ctx context.Context, r *http.Request, duration time.Duration)
++}
++
++// RouteMetric contains information about a route hit.
++type RouteMetric struct {
++	Pattern   string
++	Method    string
++	Path      string
++	Duration  time.Duration
++	URLParams map[string]string
++}
++
++// SimpleMetricsCollector implements MetricsCollector with a callback function.
++type SimpleMetricsCollector struct {
++	Callback func(metric RouteMetric)
++}
++
++// RecordHit implements MetricsCollector by invoking the callback function.
++func (c *SimpleMetricsCollector) RecordHit(ctx context.Context, r *http.Request, duration time.Duration) {
++	if c.Callback == nil {
++		return
++	}
++
++	rctx := RouteContext(ctx)
++	if rctx == nil {
++		return
++	}
++
++	params := make(map[string]string, len(rctx.URLParams.Keys))
++	for i := 0; i < len(rctx.URLParams.Keys); i++ {
++		params[rctx.URLParams.Keys[i]] = rctx.URLParams.Values[i]
++	}
++
++	metric := RouteMetric{
++		Pattern:   rctx.RoutePattern(),
++		Method:    r.Method,
++		Path:      r.URL.Path,
++		Duration:  duration,
++		URLParams: params,
++	}
++
++	c.Callback(metric)
++}
+diff --git a/metrics_test.go b/metrics_test.go
+new file mode 100644
+index 0000000..cf6fd03
+--- /dev/null
++++ b/metrics_test.go
+@@ -0,0 +1,114 @@
++package chi
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++)
++
++func TestMetrics(t *testing.T) {
++	var collectedMetric RouteMetric
++	collector := &SimpleMetricsCollector{
++		Callback: func(metric RouteMetric) {
++			collectedMetric = metric
++		},
++	}
++
++	r := NewRouter()
++	r.SetMetricsCollector(collector)
++
++	r.Get("/users/{id}", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("ok"))
++	})
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	resp, err := http.Get(ts.URL + "/users/123")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if resp.StatusCode != http.StatusOK {
++		t.Errorf("expected 200, got %d", resp.StatusCode)
++	}
++
++	if collectedMetric.Pattern != "/users/{id}" {
++		t.Errorf("expected pattern /users/{id}, got %s", collectedMetric.Pattern)
++	}
++	if collectedMetric.Method != "GET" {
++		t.Errorf("expected method GET, got %s", collectedMetric.Method)
++	}
++	if collectedMetric.Path != "/users/123" {
++		t.Errorf("expected path /users/123, got %s", collectedMetric.Path)
++	}
++	if collectedMetric.URLParams["id"] != "123" {
++		t.Errorf("expected id 123, got %s", collectedMetric.URLParams["id"])
++	}
++	if collectedMetric.Duration <= 0 {
++		t.Errorf("expected duration > 0, got %v", collectedMetric.Duration)
++	}
++}
++
++func TestMetricsSubrouter(t *testing.T) {
++	var collectedMetrics []RouteMetric
++	collector := &SimpleMetricsCollector{
++		Callback: func(metric RouteMetric) {
++			collectedMetrics = append(collectedMetrics, metric)
++		},
++	}
++
++	r := NewRouter()
++	r.SetMetricsCollector(collector)
++
++	apiRouter := NewRouter()
++	apiRouter.Get("/users/{id}", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("ok"))
++	})
++
++	r.Mount("/api", apiRouter)
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	http.Get(ts.URL + "/api/users/123")
++
++	if len(collectedMetrics) != 1 {
++		t.Fatalf("expected 1 metric, got %d", len(collectedMetrics))
++	}
++
++	m := collectedMetrics[0]
++	if m.Pattern != "/api/users/{id}" {
++		t.Errorf("expected pattern /api/users/{id}, got %s", m.Pattern)
++	}
++	if m.URLParams["id"] != "123" {
++		t.Errorf("expected id 123, got %s", m.URLParams["id"])
++	}
++}
++
++func TestMetricsNotFound(t *testing.T) {
++	var collectedMetric RouteMetric
++	collector := &SimpleMetricsCollector{
++		Callback: func(metric RouteMetric) {
++			collectedMetric = metric
++		},
++	}
++
++	r := NewRouter()
++	r.SetMetricsCollector(collector)
++
++	// We must define at least one route so that r.handler is initialized
++	// and r.routeHTTP is called.
++	r.Get("/dummy", func(w http.ResponseWriter, r *http.Request) {})
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	http.Get(ts.URL + "/unknown")
++
++	if collectedMetric.Path != "/unknown" {
++		t.Errorf("expected path /unknown, got %s", collectedMetric.Path)
++	}
++	if collectedMetric.Pattern != "" {
++		t.Errorf("expected empty pattern for 404, got %s", collectedMetric.Pattern)
++	}
++}
+diff --git a/mux.go b/mux.go
+index 56fa4d2..9b278c8 100644
+--- a/mux.go
++++ b/mux.go
+@@ -6,6 +6,7 @@ import (
+ 	"net/http"
+ 	"strings"
+ 	"sync"
++	"time"
+ )
+ 
+ var _ Router = &Mux{}
+@@ -45,6 +46,9 @@ type Mux struct {
+ 	// Controls the behaviour of middleware chain generation when a mux
+ 	// is registered as an inline group inside another mux.
+ 	inline bool
++
++	// Metrics collector for route hits
++	metricsCollector MetricsCollector
+ }
+ 
+ // NewMux returns a newly initialized Mux object that implements the Router
+@@ -57,6 +61,12 @@ func NewMux() *Mux {
+ 	return mux
+ }
+ 
++
++// SetMetricsCollector sets the metrics collector for the Mux.
++func (mx *Mux) SetMetricsCollector(collector MetricsCollector) {
++	mx.metricsCollector = collector
++}
++
+ // ServeHTTP is the single method of the http.Handler interface that makes
+ // Mux interoperable with the standard library. It uses a sync.Pool to get and
+ // reuse routing contexts for each request.
+@@ -426,6 +436,8 @@ func (mx *Mux) handle(method methodTyp, pattern string, handler http.Handler) *n
+ // routeHTTP routes a http.Request through the Mux routing tree to serve
+ // the matching handler for a particular http method.
+ func (mx *Mux) routeHTTP(w http.ResponseWriter, r *http.Request) {
++	t1 := time.Now()
++
+ 	// Grab the route context object
+ 	rctx := r.Context().Value(RouteCtxKey).(*Context)
+ 
+@@ -449,12 +461,18 @@ func (mx *Mux) routeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	method, ok := methodMap[rctx.RouteMethod]
+ 	if !ok {
+ 		mx.MethodNotAllowedHandler().ServeHTTP(w, r)
++		if mx.metricsCollector != nil {
++			mx.metricsCollector.RecordHit(r.Context(), r, time.Since(t1))
++		}
+ 		return
+ 	}
+ 
+ 	// Find the route
+ 	if _, _, h := mx.tree.FindRoute(rctx, method, routePath); h != nil {
+ 		h.ServeHTTP(w, r)
++		if mx.metricsCollector != nil {
++			mx.metricsCollector.RecordHit(r.Context(), r, time.Since(t1))
++		}
+ 		return
+ 	}
+ 	if rctx.methodNotAllowed {
+@@ -462,6 +480,9 @@ func (mx *Mux) routeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	} else {
+ 		mx.NotFoundHandler().ServeHTTP(w, r)
+ 	}
++	if mx.metricsCollector != nil {
++		mx.metricsCollector.RecordHit(r.Context(), r, time.Since(t1))
++	}
+ }
+ 
+ func (mx *Mux) nextRoutePath(rctx *Context) string {

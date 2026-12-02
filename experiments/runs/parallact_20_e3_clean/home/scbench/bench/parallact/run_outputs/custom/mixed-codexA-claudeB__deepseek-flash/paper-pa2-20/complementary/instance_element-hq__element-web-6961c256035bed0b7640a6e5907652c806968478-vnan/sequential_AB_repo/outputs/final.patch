@@ -1,0 +1,202 @@
+diff --git a/res/css/structures/auth/_Registration.pcss b/res/css/structures/auth/_Registration.pcss
+index b415e78f10..349cbc97f8 100644
+--- a/res/css/structures/auth/_Registration.pcss
++++ b/res/css/structures/auth/_Registration.pcss
+@@ -39,6 +39,14 @@ limitations under the License.
+     }
+ }
+ 
++.mx_RegistrationForm_notice {
++    margin-bottom: 16px;
++    padding: 12px;
++    border-radius: 4px;
++    background-color: $quinary-content;
++    color: $authpage-primary-color;
++}
++
+ .mx_Register_footerActions {
+     display: flex;
+     flex-direction: row;
+diff --git a/src/components/views/auth/InteractiveAuthEntryComponents.tsx b/src/components/views/auth/InteractiveAuthEntryComponents.tsx
+index 78fcdf7c2e..bf052f7267 100644
+--- a/src/components/views/auth/InteractiveAuthEntryComponents.tsx
++++ b/src/components/views/auth/InteractiveAuthEntryComponents.tsx
+@@ -80,6 +80,12 @@ import CaptchaForm from "./CaptchaForm";
+ 
+ export const DEFAULT_PHASE = 0;
+ 
++// These are not present in all versions of the js-sdk, so define them here to
++// ensure that we can support servers advertising either the stable or unstable
++// registration token auth type.
++export const REGISTRATION_TOKEN_AUTH_TYPE = "m.login.registration_token" as AuthType;
++export const UNSTABLE_REGISTRATION_TOKEN_AUTH_TYPE = "org.matrix.msc3231.login.registration_token" as AuthType;
++
+ interface IAuthEntryProps {
+     matrixClient: MatrixClient;
+     loginType: string;
+@@ -185,6 +191,91 @@ export class PasswordAuthEntry extends React.Component<IAuthEntryProps, IPasswor
+     }
+ }
+ 
++interface IRegistrationTokenAuthEntryState {
++    token: string;
++}
++
++export class RegistrationTokenAuthEntry extends React.Component<IAuthEntryProps, IRegistrationTokenAuthEntryState> {
++    public static LOGIN_TYPE = REGISTRATION_TOKEN_AUTH_TYPE;
++    public static UNSTABLE_LOGIN_TYPE = UNSTABLE_REGISTRATION_TOKEN_AUTH_TYPE;
++
++    public constructor(props) {
++        super(props);
++
++        this.state = {
++            token: "",
++        };
++    }
++
++    public componentDidMount(): void {
++        this.props.onPhaseChange(DEFAULT_PHASE);
++    }
++
++    private onSubmit = (e: FormEvent): void => {
++        e.preventDefault();
++        if (this.props.busy || !this.state.token) return;
++
++        this.props.submitAuthDict({
++            type: this.props.loginType,
++            token: this.state.token,
++        });
++    };
++
++    private onTokenFieldChange = (ev: ChangeEvent<HTMLInputElement>): void => {
++        this.setState({
++            token: ev.target.value,
++        });
++    };
++
++    public render(): JSX.Element {
++        const tokenBoxClass = classNames({
++            error: this.props.errorText,
++        });
++
++        let submitButtonOrSpinner;
++        if (this.props.busy) {
++            submitButtonOrSpinner = <Spinner />;
++        } else {
++            submitButtonOrSpinner = (
++                <input
++                    type="submit"
++                    className="mx_Dialog_primary"
++                    disabled={!this.state.token}
++                    value={_t("Continue")}
++                />
++            );
++        }
++
++        let errorSection;
++        if (this.props.errorText) {
++            errorSection = (
++                <div className="error" role="alert">
++                    {this.props.errorText}
++                </div>
++            );
++        }
++
++        return (
++            <div>
++                <p>{_t("Please enter the registration token provided by your homeserver administrator.")}</p>
++                <form onSubmit={this.onSubmit} className="mx_InteractiveAuthEntryComponents_passwordSection">
++                    <Field
++                        className={tokenBoxClass}
++                        type="text"
++                        name="registrationTokenField"
++                        label={_t("Registration token")}
++                        autoFocus={true}
++                        value={this.state.token}
++                        onChange={this.onTokenFieldChange}
++                    />
++                    {errorSection}
++                    <div className="mx_button_row">{submitButtonOrSpinner}</div>
++                </form>
++            </div>
++        );
++    }
++}
++
+ /* eslint-disable camelcase */
+ interface IRecaptchaAuthEntryProps extends IAuthEntryProps {
+     stageParams?: {
+@@ -916,6 +1007,9 @@ export default function getEntryComponentForLoginType(loginType: AuthType): ISta
+             return MsisdnAuthEntry;
+         case AuthType.Terms:
+             return TermsAuthEntry;
++        case REGISTRATION_TOKEN_AUTH_TYPE:
++        case UNSTABLE_REGISTRATION_TOKEN_AUTH_TYPE:
++            return RegistrationTokenAuthEntry;
+         case AuthType.Sso:
+         case AuthType.SsoUnstable:
+             return SSOAuthEntry;
+diff --git a/src/components/views/auth/RegistrationForm.tsx b/src/components/views/auth/RegistrationForm.tsx
+index 3f41cb6127..9ea8b1da54 100644
+--- a/src/components/views/auth/RegistrationForm.tsx
++++ b/src/components/views/auth/RegistrationForm.tsx
+@@ -35,6 +35,7 @@ import RegistrationEmailPromptDialog from "../dialogs/RegistrationEmailPromptDia
+ import CountryDropdown from "./CountryDropdown";
+ import PassphraseConfirmField from "./PassphraseConfirmField";
+ import { PosthogAnalytics } from "../../../PosthogAnalytics";
++import { REGISTRATION_TOKEN_AUTH_TYPE, UNSTABLE_REGISTRATION_TOKEN_AUTH_TYPE } from "./InteractiveAuthEntryComponents";
+ 
+ enum RegistrationField {
+     Email = "field_email",
+@@ -438,6 +439,30 @@ export default class RegistrationForm extends React.PureComponent<IProps, IState
+         return true;
+     }
+ 
++    private showRegistrationTokenNotice(): boolean {
++        return (
++            this.authStepIsUsed(REGISTRATION_TOKEN_AUTH_TYPE) ||
++            this.authStepIsUsed(UNSTABLE_REGISTRATION_TOKEN_AUTH_TYPE)
++        );
++    }
++
++    private renderRegistrationTokenNotice(): JSX.Element {
++        if (!this.showRegistrationTokenNotice()) {
++            return null;
++        }
++
++        return (
++            <div
++                className="mx_RegistrationForm_notice mx_RegistrationForm_tokenNotice mx_AuthBody_notice"
++                role="status"
++                data-testid="registration-token-notice"
++            >
++                <span>{_t("This homeserver requires a registration token.")}</span>{" "}
++                {_t("You will need to obtain one from the homeserver administrator after submitting this form.")}
++            </div>
++        );
++    }
++
+     private renderEmail(): JSX.Element {
+         if (!this.showEmail()) {
+             return null;
+@@ -550,6 +575,7 @@ export default class RegistrationForm extends React.PureComponent<IProps, IState
+ 
+         return (
+             <div>
++                {this.renderRegistrationTokenNotice()}
+                 <form onSubmit={this.onSubmit}>
+                     <div className="mx_AuthBody_fieldRow">{this.renderUsername()}</div>
+                     <div className="mx_AuthBody_fieldRow">
+diff --git a/src/i18n/strings/en_EN.json b/src/i18n/strings/en_EN.json
+index a8e1a3a7ee..83b1e83fb5 100644
+--- a/src/i18n/strings/en_EN.json
++++ b/src/i18n/strings/en_EN.json
+@@ -692,6 +692,8 @@
+     "This homeserver has hit its Monthly Active User limit.": "This homeserver has hit its Monthly Active User limit.",
+     "This homeserver has been blocked by its administrator.": "This homeserver has been blocked by its administrator.",
+     "This homeserver has exceeded one of its resource limits.": "This homeserver has exceeded one of its resource limits.",
++    "This homeserver requires a registration token.": "This homeserver requires a registration token.",
++    "You will need to obtain one from the homeserver administrator after submitting this form.": "You will need to obtain one from the homeserver administrator after submitting this form.",
+     "Please <a>contact your service administrator</a> to continue using the service.": "Please <a>contact your service administrator</a> to continue using the service.",
+     "Unable to connect to Homeserver. Retrying...": "Unable to connect to Homeserver. Retrying...",
+     "%(items)s and %(count)s others|other": "%(items)s and %(count)s others",

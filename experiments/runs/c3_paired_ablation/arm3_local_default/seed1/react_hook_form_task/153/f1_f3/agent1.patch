@@ -1,0 +1,102 @@
+diff --git a/src/__tests__/useForm/formState.test.tsx b/src/__tests__/useForm/formState.test.tsx
+index db5af907..83b02d07 100644
+--- a/src/__tests__/useForm/formState.test.tsx
++++ b/src/__tests__/useForm/formState.test.tsx
+@@ -323,7 +323,7 @@ describe('formState', () => {
+     });
+   });
+ 
+-  it('should not update form state when there is a promise reject', async () => {
++  it('should update form state when there is a promise reject', async () => {
+     const rejectPromiseFn = jest
+       .fn()
+       .mockRejectedValue(new Error('this is an error'));
+@@ -358,7 +358,10 @@ describe('formState', () => {
+ 
+     fireEvent.click(screen.getByRole('button'));
+ 
+-    expect(screen.getByText('isNotSubmitSuccessful')).toBeVisible();
++    await waitFor(() =>
++      expect(screen.getByText('isNotSubmitSuccessful')).toBeVisible(),
++    );
++    await waitFor(() => expect(screen.getByText('isSubmitted')).toBeVisible());
+   });
+ 
+   it('should update isValid even with mode set to onSubmit', async () => {
+diff --git a/src/logic/createFormControl.ts b/src/logic/createFormControl.ts
+index f7079332..f38490fa 100644
+--- a/src/logic/createFormControl.ts
++++ b/src/logic/createFormControl.ts
+@@ -1108,36 +1108,47 @@ export function createFormControl<
+         isSubmitting: true,
+       });
+ 
+-      if (_options.resolver) {
+-        const { errors, values } = await _executeSchema();
+-        _formState.errors = errors;
+-        fieldValues = values;
+-      } else {
+-        await executeBuiltInValidation(_fields);
+-      }
++      try {
++        if (_options.resolver) {
++          const { errors, values } = await _executeSchema();
++          _formState.errors = errors;
++          fieldValues = values;
++        } else {
++          await executeBuiltInValidation(_fields);
++        }
+ 
+-      unset(_formState.errors, 'root');
++        unset(_formState.errors, 'root');
++
++        if (isEmptyObject(_formState.errors)) {
++          _subjects.state.next({
++            errors: {},
++          });
++          await onValid(fieldValues as TFieldValues, e);
++        } else {
++          if (onInvalid) {
++            await onInvalid({ ..._formState.errors }, e);
++          }
++          _focusError();
++          setTimeout(_focusError);
++        }
+ 
+-      if (isEmptyObject(_formState.errors)) {
+         _subjects.state.next({
+-          errors: {},
++          isSubmitted: true,
++          isSubmitting: false,
++          isSubmitSuccessful: isEmptyObject(_formState.errors),
++          submitCount: _formState.submitCount + 1,
++          errors: _formState.errors,
+         });
+-        await onValid(fieldValues as TFieldValues, e);
+-      } else {
+-        if (onInvalid) {
+-          await onInvalid({ ..._formState.errors }, e);
+-        }
+-        _focusError();
+-        setTimeout(_focusError);
++      } catch (err) {
++        _subjects.state.next({
++          isSubmitted: true,
++          isSubmitting: false,
++          isSubmitSuccessful: false,
++          submitCount: _formState.submitCount + 1,
++          errors: _formState.errors,
++        });
++        throw err;
+       }
+-
+-      _subjects.state.next({
+-        isSubmitted: true,
+-        isSubmitting: false,
+-        isSubmitSuccessful: isEmptyObject(_formState.errors),
+-        submitCount: _formState.submitCount + 1,
+-        errors: _formState.errors,
+-      });
+     };
+ 
+   const resetField: UseFormResetField<TFieldValues> = (name, options = {}) => {

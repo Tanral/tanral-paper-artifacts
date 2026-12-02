@@ -1,0 +1,152 @@
+diff --git a/src/datasets/features/__init__.py b/src/datasets/features/__init__.py
+index d8f72f31d..bfe531759 100644
+--- a/src/datasets/features/__init__.py
++++ b/src/datasets/features/__init__.py
+@@ -13,8 +13,9 @@ __all__ = [
+     "Image",
+     "Translation",
+     "TranslationVariableLanguages",
++    "require_decoding",
+ ]
+ from .audio import Audio
+-from .features import Array2D, Array3D, Array4D, Array5D, ClassLabel, Features, Sequence, Value
++from .features import Array2D, Array3D, Array4D, Array5D, ClassLabel, Features, Sequence, Value, require_decoding
+ from .image import Image
+ from .translation import Translation, TranslationVariableLanguages
+diff --git a/src/datasets/features/features.py b/src/datasets/features/features.py
+index 6a0da6401..45b23ba4d 100644
+--- a/src/datasets/features/features.py
++++ b/src/datasets/features/features.py
+@@ -22,7 +22,7 @@ from collections.abc import Iterable
+ from dataclasses import InitVar, _asdict_inner, dataclass, field, fields
+ from functools import reduce
+ from operator import mul
+-from typing import Any, ClassVar, Dict, List, Optional
++from typing import Any, Callable, ClassVar, Dict, List, Optional
+ from typing import Sequence as Sequence_
+ from typing import Tuple, Union
+ 
+@@ -433,6 +433,7 @@ class Value:
+ 
+     dtype: str
+     id: Optional[str] = None
++    metadata: Optional[dict] = None
+     # Automatically constructed
+     pa_type: ClassVar[Any] = None
+     _type: str = field(default="Value", init=False, repr=False)
+@@ -479,6 +480,7 @@ class Array2D(_ArrayXD):
+     shape: tuple
+     dtype: str
+     id: Optional[str] = None
++    metadata: Optional[dict] = None
+     # Automatically constructed
+     _type: str = field(default="Array2D", init=False, repr=False)
+ 
+@@ -488,6 +490,7 @@ class Array3D(_ArrayXD):
+     shape: tuple
+     dtype: str
+     id: Optional[str] = None
++    metadata: Optional[dict] = None
+     # Automatically constructed
+     _type: str = field(default="Array3D", init=False, repr=False)
+ 
+@@ -497,6 +500,7 @@ class Array4D(_ArrayXD):
+     shape: tuple
+     dtype: str
+     id: Optional[str] = None
++    metadata: Optional[dict] = None
+     # Automatically constructed
+     _type: str = field(default="Array4D", init=False, repr=False)
+ 
+@@ -506,6 +510,7 @@ class Array5D(_ArrayXD):
+     shape: tuple
+     dtype: str
+     id: Optional[str] = None
++    metadata: Optional[dict] = None
+     # Automatically constructed
+     _type: str = field(default="Array5D", init=False, repr=False)
+ 
+@@ -798,6 +803,7 @@ class ClassLabel:
+     names: List[str] = None
+     names_file: InitVar[Optional[str]] = None  # Pseudo-field: ignored by asdict/fields when converting to/from dict
+     id: Optional[str] = None
++    metadata: Optional[dict] = None
+     # Automatically constructed
+     dtype: ClassVar[str] = "int64"
+     pa_type: ClassVar[Any] = pa.int64()
+@@ -916,6 +922,7 @@ class Sequence:
+     feature: Any
+     length: int = -1
+     id: Optional[str] = None
++    metadata: Optional[dict] = None
+     # Automatically constructed
+     dtype: ClassVar[str] = "list"
+     pa_type: ClassVar[Any] = None
+@@ -1178,22 +1185,36 @@ def list_of_np_array_to_pyarrow_listarray(l_arr: List[np.ndarray], type: pa.Data
+         return pa.array([], type=type)
+ 
+ 
+-def require_decoding(feature: FeatureType, ignore_decode_attribute: bool = False) -> bool:
++def require_decoding(
++    feature: FeatureType,
++    ignore_decode_attribute: bool = False,
++    decoding_criteria: Optional[Callable[[FeatureType], bool]] = None,
++) -> bool:
+     """Check if a (possibly nested) feature requires decoding.
+ 
+     Args:
+         feature (FeatureType): the feature type to be checked
+         ignore_decode_attribute (:obj:`bool`, default ``False``): Whether to ignore the current value
+             of the `decode` attribute of the decodable feature types.
++        decoding_criteria (:obj:`Callable[[FeatureType], bool]`, optional): Custom criteria to check if a feature requires decoding.
++            It should take a feature as input and return a boolean.
+     Returns:
+         :obj:`bool`
+     """
++    if decoding_criteria is not None and decoding_criteria(feature):
++        return True
++    if (
++        hasattr(feature, "metadata")
++        and isinstance(feature.metadata, dict)
++        and (feature.metadata.get("should_decode", False) or feature.metadata.get("require_decoding", False))
++    ):
++        return True
+     if isinstance(feature, dict):
+-        return any(require_decoding(f) for f in feature.values())
++        return any(require_decoding(f, ignore_decode_attribute, decoding_criteria) for f in feature.values())
+     elif isinstance(feature, (list, tuple)):
+-        return require_decoding(feature[0])
++        return require_decoding(feature[0], ignore_decode_attribute, decoding_criteria)
+     elif isinstance(feature, Sequence):
+-        return require_decoding(feature.feature)
++        return require_decoding(feature.feature, ignore_decode_attribute, decoding_criteria)
+     else:
+         return hasattr(feature, "decode_example") and (feature.decode if not ignore_decode_attribute else True)
+ 
+@@ -1232,18 +1253,23 @@ class Features(dict):
+     """
+ 
+     def __init__(self, *args, **kwargs):
++        self._decoding_criteria = kwargs.pop("decoding_criteria", None)
+         super().__init__(*args, **kwargs)
+         self._column_requires_decoding: Dict[str, bool] = {
+-            col: require_decoding(feature) for col, feature in self.items()
++            col: require_decoding(feature, decoding_criteria=self._decoding_criteria) for col, feature in self.items()
+         }
+ 
+     def __setitem__(self, column_name: str, feature: FeatureType):
+         super().__setitem__(column_name, feature)
+-        self._column_requires_decoding[column_name] = require_decoding(feature)
++        if hasattr(self, "_column_requires_decoding"):
++            self._column_requires_decoding[column_name] = require_decoding(
++                feature, decoding_criteria=getattr(self, "_decoding_criteria", None)
++            )
+ 
+     def __delitem__(self, column_name: str):
+         super().__delitem__(column_name)
+-        del self._column_requires_decoding[column_name]
++        if hasattr(self, "_column_requires_decoding"):
++            del self._column_requires_decoding[column_name]
+ 
+     def update(self, iterable, **kwds):
+         if hasattr(iterable, "keys"):

@@ -1,0 +1,170 @@
+diff --git a/src/datasets/features/features.py b/src/datasets/features/features.py
+index 6a0da6401..3b2f79d9e 100644
+--- a/src/datasets/features/features.py
++++ b/src/datasets/features/features.py
+@@ -22,7 +22,7 @@ from collections.abc import Iterable
+ from dataclasses import InitVar, _asdict_inner, dataclass, field, fields
+ from functools import reduce
+ from operator import mul
+-from typing import Any, ClassVar, Dict, List, Optional
++from typing import Any, Callable, ClassVar, Dict, List, Optional
+ from typing import Sequence as Sequence_
+ from typing import Tuple, Union
+ 
+@@ -1178,24 +1178,43 @@ def list_of_np_array_to_pyarrow_listarray(l_arr: List[np.ndarray], type: pa.Data
+         return pa.array([], type=type)
+ 
+ 
+-def require_decoding(feature: FeatureType, ignore_decode_attribute: bool = False) -> bool:
++def require_decoding(
++    feature: FeatureType,
++    ignore_decode_attribute: bool = False,
++    criterion: Optional[Callable[[FeatureType], Optional[bool]]] = None,
++) -> bool:
+     """Check if a (possibly nested) feature requires decoding.
+ 
+     Args:
+         feature (FeatureType): the feature type to be checked
+         ignore_decode_attribute (:obj:`bool`, default ``False``): Whether to ignore the current value
+             of the `decode` attribute of the decodable feature types.
++        criterion (:obj:`Callable`, optional): Custom decoding criteria.
++            It should take a feature and return a boolean or None.
+     Returns:
+         :obj:`bool`
+     """
++    if criterion is not None:
++        result = criterion(feature)
++        if result is not None:
++            return result
+     if isinstance(feature, dict):
+-        return any(require_decoding(f) for f in feature.values())
++        return any(require_decoding(f, ignore_decode_attribute, criterion) for f in feature.values())
+     elif isinstance(feature, (list, tuple)):
+-        return require_decoding(feature[0])
++        return require_decoding(feature[0], ignore_decode_attribute, criterion)
+     elif isinstance(feature, Sequence):
+-        return require_decoding(feature.feature)
++        return require_decoding(feature.feature, ignore_decode_attribute, criterion)
+     else:
+-        return hasattr(feature, "decode_example") and (feature.decode if not ignore_decode_attribute else True)
++        # Check for custom criteria in metadata or feature-specific logic
++        if (
++            hasattr(feature, "metadata")
++            and isinstance(feature.metadata, dict)
++            and feature.metadata.get("should_decode", False)
++        ):
++            return True
++        return hasattr(feature, "decode_example") and (
++            getattr(feature, "decode", True) if not ignore_decode_attribute else True
++        )
+ 
+ 
+ class Features(dict):
+@@ -1232,28 +1251,43 @@ class Features(dict):
+     """
+ 
+     def __init__(self, *args, **kwargs):
++        self._decoding_criterion = kwargs.pop("decoding_criterion", None)
+         super().__init__(*args, **kwargs)
+         self._column_requires_decoding: Dict[str, bool] = {
+-            col: require_decoding(feature) for col, feature in self.items()
++            col: require_decoding(feature, criterion=self._decoding_criterion) for col, feature in self.items()
+         }
+ 
+     def __setitem__(self, column_name: str, feature: FeatureType):
+         super().__setitem__(column_name, feature)
+-        self._column_requires_decoding[column_name] = require_decoding(feature)
++        self._column_requires_decoding[column_name] = require_decoding(
++            feature, criterion=getattr(self, "_decoding_criterion", None)
++        )
+ 
+     def __delitem__(self, column_name: str):
+         super().__delitem__(column_name)
+         del self._column_requires_decoding[column_name]
+ 
+-    def update(self, iterable, **kwds):
+-        if hasattr(iterable, "keys"):
+-            for key in iterable.keys():
+-                self[key] = iterable[key]
+-        else:
+-            for key, value in iterable:
+-                self[key] = value
++    def update(self, *args, **kwds):
++        """
++        Update the features with new columns.
++        Supports passing multiple dictionaries, JSON strings, or iterables of (key, value) pairs.
++        """
++        for arg in args:
++            if isinstance(arg, str):
++                arg = generate_from_dict(json.loads(arg))
++            if isinstance(arg, (list, tuple)) and arg and isinstance(arg[0], dict):
++                for item in arg:
++                    self.update(item)
++            elif hasattr(arg, "keys"):
++                for key in arg.keys():
++                    value = arg[key]
++                    self[key] = generate_from_dict(value) if isinstance(value, (dict, list)) else value
++            else:
++                for key, value in arg:
++                    self[key] = generate_from_dict(value) if isinstance(value, (dict, list)) else value
+         for key in kwds:
+-            self[key] = kwds[key]
++            value = kwds[key]
++            self[key] = generate_from_dict(value) if isinstance(value, (dict, list)) else value
+ 
+     def __reduce__(self):
+         return Features, (dict(self),)
+diff --git a/tests/features/test_update_extended.py b/tests/features/test_update_extended.py
+new file mode 100644
+index 000000000..62dfe78e2
+--- /dev/null
++++ b/tests/features/test_update_extended.py
+@@ -0,0 +1,48 @@
++import pytest
++import json
++from datasets.features import Features, Value, Audio
++
++def test_update_json():
++    f = Features({"a": Value("int64")})
++    # Features.to_dict() style JSON
++    json_str = '{"b": {"dtype": "string", "_type": "Value"}}'
++    f.update(json_str)
++    assert "b" in f
++    assert isinstance(f["b"], Value)
++    assert f["b"].dtype == "string"
++
++def test_update_batch():
++    f = Features({"a": Value("int64")})
++    updates = [{"b": Value("string")}, {"c": Value("float64")}]
++    f.update(updates)
++    assert "b" in f
++    assert "c" in f
++    assert f["b"].dtype == "string"
++    assert f["c"].dtype == "float64"
++
++def test_update_multiple_args():
++    f = Features({"a": Value("int64")})
++    f.update({"b": Value("string")}, {"c": Value("float64")}, d=Value("bool"))
++    assert "b" in f
++    assert "c" in f
++    assert "d" in f
++    assert f["b"].dtype == "string"
++    assert f["c"].dtype == "float64"
++    assert f["d"].dtype == "bool"
++
++def test_update_compatibility_with_decoding_criterion():
++    # Verify it works with Agent1's changes
++    def my_criterion(feature):
++        return False
++    f = Features({"a": Audio()}, decoding_criterion=my_criterion)
++    assert f._column_requires_decoding["a"] is False
++    
++    f.update({"b": Audio()})
++    assert "b" in f
++    assert f._column_requires_decoding["b"] is False # Should inherit criterion from Features instance
++
++def test_update_standard_iterable():
++    f = Features({"a": Value("int64")})
++    f.update([("b", Value("string")), ("c", Value("int32"))])
++    assert f["b"].dtype == "string"
++    assert f["c"].dtype == "int32"

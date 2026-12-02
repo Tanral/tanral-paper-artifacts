@@ -1,0 +1,158 @@
+diff --git a/src/datasets/features/features.py b/src/datasets/features/features.py
+index 6a0da6401..3c0a86b64 100644
+--- a/src/datasets/features/features.py
++++ b/src/datasets/features/features.py
+@@ -1198,6 +1198,81 @@ def require_decoding(feature: FeatureType, ignore_decode_attribute: bool = False
+         return hasattr(feature, "decode_example") and (feature.decode if not ignore_decode_attribute else True)
+ 
+ 
++def keep_features_dicts_synced(cls):
++    """
++    Decorator to keep the `_column_requires_decoding` dictionary synchronized with the main features dictionary.
++    """
++
++    def wrap_setitem(original_setitem):
++        def __setitem__(self, key, value):
++            original_setitem(self, key, value)
++            if hasattr(self, "_column_requires_decoding"):
++                self._column_requires_decoding[key] = require_decoding(value)
++
++        return __setitem__
++
++    def wrap_delitem(original_delitem):
++        def __delitem__(self, key):
++            original_delitem(self, key)
++            if hasattr(self, "_column_requires_decoding"):
++                del self._column_requires_decoding[key]
++
++        return __delitem__
++
++    def wrap_update(original_update):
++        def update(self, *args, **kwargs):
++            original_update(self, *args, **kwargs)
++            if hasattr(self, "_column_requires_decoding"):
++                self._column_requires_decoding.update({col: require_decoding(feature) for col, feature in self.items()})
++
++        return update
++
++    def wrap_pop(original_pop):
++        def pop(self, key, *args):
++            res = original_pop(self, key, *args)
++            if hasattr(self, "_column_requires_decoding"):
++                self._column_requires_decoding.pop(key, None)
++            return res
++
++        return pop
++
++    def wrap_popitem(original_popitem):
++        def popitem(self):
++            key, value = original_popitem(self)
++            if hasattr(self, "_column_requires_decoding"):
++                self._column_requires_decoding.pop(key, None)
++            return key, value
++
++        return popitem
++
++    def wrap_clear(original_clear):
++        def clear(self):
++            original_clear(self)
++            if hasattr(self, "_column_requires_decoding"):
++                self._column_requires_decoding.clear()
++
++        return clear
++
++    def wrap_setdefault(original_setdefault):
++        def setdefault(self, key, default=None):
++            res = original_setdefault(self, key, default)
++            if hasattr(self, "_column_requires_decoding"):
++                self._column_requires_decoding[key] = require_decoding(self[key])
++            return res
++
++        return setdefault
++
++    cls.__setitem__ = wrap_setitem(cls.__setitem__)
++    cls.__delitem__ = wrap_delitem(cls.__delitem__)
++    cls.update = wrap_update(cls.update)
++    cls.pop = wrap_pop(cls.pop)
++    cls.popitem = wrap_popitem(cls.popitem)
++    cls.clear = wrap_clear(cls.clear)
++    cls.setdefault = wrap_setdefault(cls.setdefault)
++    return cls
++
++
++@keep_features_dicts_synced
+ class Features(dict):
+     """A special dictionary that defines the internal structure of a dataset.
+ 
+@@ -1237,24 +1312,6 @@ class Features(dict):
+             col: require_decoding(feature) for col, feature in self.items()
+         }
+ 
+-    def __setitem__(self, column_name: str, feature: FeatureType):
+-        super().__setitem__(column_name, feature)
+-        self._column_requires_decoding[column_name] = require_decoding(feature)
+-
+-    def __delitem__(self, column_name: str):
+-        super().__delitem__(column_name)
+-        del self._column_requires_decoding[column_name]
+-
+-    def update(self, iterable, **kwds):
+-        if hasattr(iterable, "keys"):
+-            for key in iterable.keys():
+-                self[key] = iterable[key]
+-        else:
+-            for key, value in iterable:
+-                self[key] = value
+-        for key in kwds:
+-            self[key] = kwds[key]
+-
+     def __reduce__(self):
+         return Features, (dict(self),)
+ 
+diff --git a/test_sync.py b/test_sync.py
+new file mode 100644
+index 000000000..2eb30e49f
+--- /dev/null
++++ b/test_sync.py
+@@ -0,0 +1,41 @@
++
++from datasets import Features, Value, Audio
++import pytest
++
++def test_features_sync():
++    f = Features({"a": Value("string"), "b": Audio()})
++    assert f._column_requires_decoding == {"a": False, "b": True}
++    
++    # Test __setitem__
++    f["c"] = Audio()
++    assert f._column_requires_decoding["c"] is True
++    f["a"] = Audio()
++    assert f._column_requires_decoding["a"] is True
++    
++    # Test __delitem__
++    del f["b"]
++    assert "b" not in f._column_requires_decoding
++    
++    # Test update
++    f.update({"d": Audio()})
++    assert f._column_requires_decoding["d"] is True
++    
++    # Test pop (Currenty likely failing to sync)
++    f.pop("c")
++    assert "c" not in f._column_requires_decoding # This might fail
++    
++    # Test clear (Currently likely failing to sync)
++    f.clear()
++    assert f._column_requires_decoding == {} # This might fail
++
++    # Test popitem
++    f["a"] = Audio()
++    key, val = f.popitem()
++    assert key == "a"
++    assert f._column_requires_decoding == {}
++
++    # Test setdefault
++    f.setdefault("b", Audio())
++    assert f._column_requires_decoding["b"] is True
++    f.setdefault("b", Value("string")) # Should not change since b already exists
++    assert f._column_requires_decoding["b"] is True

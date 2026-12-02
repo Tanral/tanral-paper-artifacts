@@ -1,0 +1,101 @@
+diff --git a/crates/typst/src/foundations/str.rs b/crates/typst/src/foundations/str.rs
+index d90b6f206..470aa1ba6 100644
+--- a/crates/typst/src/foundations/str.rs
++++ b/crates/typst/src/foundations/str.rs
+@@ -179,23 +179,75 @@ impl Str {
+     /// Extracts the first grapheme cluster of the string.
+     /// Fails with an error if the string is empty.
+     #[func]
+-    pub fn first(&self) -> StrResult<Str> {
+-        self.0
+-            .graphemes(true)
+-            .next()
+-            .map(Into::into)
+-            .ok_or_else(string_is_empty)
++    pub fn first(
++        &self,
++        /// Number of characters to return as an array. If omitted, returns a
++        /// single string.
++        #[named]
++        count: Option<usize>,
++        /// A string containing characters to skip at the start.
++        #[named]
++        strip: Option<Str>,
++    ) -> StrResult<Value> {
++        let trimmed = if let Some(strip) = &strip {
++            self.0.trim_start_matches(|c| strip.as_str().contains(c))
++        } else {
++            self.0.as_str()
++        };
++        let mut graphemes = trimmed.graphemes(true);
++        if let Some(n) = count {
++            let mut array = Array::with_capacity(n);
++            for _ in 0..n {
++                array.push(
++                    graphemes
++                        .next()
++                        .ok_or_else(|| eco_format!("string has fewer than {n} characters"))?
++                        .into_value(),
++                );
++            }
++            Ok(Value::Array(array))
++        } else {
++            graphemes
++                .next()
++                .map(IntoValue::into_value)
++                .ok_or_else(string_is_empty)
++        }
+     }
+ 
+     /// Extracts the last grapheme cluster of the string.
+     /// Fails with an error if the string is empty.
+     #[func]
+-    pub fn last(&self) -> StrResult<Str> {
+-        self.0
+-            .graphemes(true)
+-            .next_back()
+-            .map(Into::into)
+-            .ok_or_else(string_is_empty)
++    pub fn last(
++        &self,
++        /// Number of characters to return as an array. If omitted, returns a
++        /// single string.
++        #[named]
++        count: Option<usize>,
++        /// A string containing characters to skip at the end.
++        #[named]
++        strip: Option<Str>,
++    ) -> StrResult<Value> {
++        let trimmed = if let Some(strip) = &strip {
++            self.0.trim_end_matches(|c| strip.as_str().contains(c))
++        } else {
++            self.0.as_str()
++        };
++        let mut graphemes = trimmed.graphemes(true);
++        if let Some(n) = count {
++            let mut res = vec![Value::None; n];
++            for i in (0..n).rev() {
++                res[i] = graphemes
++                    .next_back()
++                    .ok_or_else(|| eco_format!("string has fewer than {n} characters"))?
++                    .into_value();
++            }
++            Ok(Value::Array(res.into_iter().collect()))
++        } else {
++            graphemes
++                .next_back()
++                .map(IntoValue::into_value)
++                .ok_or_else(string_is_empty)
++        }
+     }
+ 
+     /// Extracts the first grapheme cluster after the specified index. Returns
+diff --git a/tests/suite/foundations/str.typ b/tests/suite/foundations/str.typ
+index 56756416d..d2f82c919 100644
+--- a/tests/suite/foundations/str.typ
++++ b/tests/suite/foundations/str.typ
+@@ -331,3 +331,4 @@
+ --- string-unclosed ---
+ // Error: 2-2:1 unclosed string
+ #"hello\"
++

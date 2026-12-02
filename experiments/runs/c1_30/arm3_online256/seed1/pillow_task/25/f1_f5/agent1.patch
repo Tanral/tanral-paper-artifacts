@@ -1,0 +1,90 @@
+diff --git a/Tests/test_image.py b/Tests/test_image.py
+index c2e850c36..79fc44666 100644
+--- a/Tests/test_image.py
++++ b/Tests/test_image.py
+@@ -1129,6 +1129,52 @@ class TestImage:
+         with pytest.warns(DeprecationWarning):
+             assert not Image.isImageType(None)
+ 
++    def test_save_mark_corners(self) -> None:
++        im = Image.new("RGB", (100, 100), (0, 0, 0))
++        out = io.BytesIO()
++        im.save(out, format="PNG", mark_corners=True)
++        out.seek(0)
++        with Image.open(out) as im2:
++            assert im2.getpixel((0, 0)) == (255, 0, 0)
++            assert im2.getpixel((99, 99)) == (255, 0, 0)
++        assert im.getpixel((0, 0)) == (0, 0, 0)
++
++    def test_save_frombuffer_readonly(self) -> None:
++        data = bytearray([255])
++        im = Image.frombuffer("L", (1, 1), data)
++
++        # Changes to buffer are reflected in image
++        data[0] = 128
++        assert im.getpixel((0, 0)) == 128
++
++        # Save the image to a different "file"
++        out = io.BytesIO()
++        im.save(out, format="BMP")
++
++        # After saving, changes to buffer should still be reflected
++        data[0] = 64
++        assert im.getpixel((0, 0)) == 64
++
++    def test_save_to_same_file(self) -> None:
++        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
++            tmp_name = tmp.name
++
++        try:
++            im = Image.new("L", (10, 10), 128)
++            im.save(tmp_name)
++
++            with Image.open(tmp_name) as im2:
++                # This should call _ensure_mutable() and load the image
++                im2.save(tmp_name)
++
++            with Image.open(tmp_name) as im3:
++                assert im3.getpixel((0, 0)) == 128
++        finally:
++            if os.path.exists(tmp_name):
++                os.remove(tmp_name)
++
++
++
+ 
+ class TestImageBytes:
+     @pytest.mark.parametrize("mode", Image.MODES + ["BGR;15", "BGR;16", "BGR;24"])
+diff --git a/src/PIL/Image.py b/src/PIL/Image.py
+index 233df592c..6956788b9 100644
+--- a/src/PIL/Image.py
++++ b/src/PIL/Image.py
+@@ -2490,6 +2490,8 @@ class Image:
+            format to use is determined from the filename extension.
+            If a file object was used instead of a filename, this
+            parameter should always be used.
++        :param mark_corners: If True, sets the top-left and bottom-right
++           pixels to red.
+         :param params: Extra parameters to the image writer. These can also be
+            set on the image itself through ``encoderinfo``. This is useful when
+            saving multiple images::
+@@ -2540,8 +2542,17 @@ class Image:
+                 msg = f"unknown file extension: {ext}"
+                 raise ValueError(msg) from e
+ 
+-        # may mutate self!
+-        self._ensure_mutable()
++        if filename and getattr(self, "filename", None) == filename:
++            # may mutate self!
++            self._ensure_mutable()
++
++        if params.pop("mark_corners", False):
++            self = self.copy()
++            from . import ImageColor
++
++            red = ImageColor.getcolor("red", self.mode)
++            self.putpixel((0, 0), red)
++            self.putpixel((self.width - 1, self.height - 1), red)
+ 
+         save_all = params.pop("save_all", None)
+         self.encoderinfo = {**getattr(self, "encoderinfo", {}), **params}

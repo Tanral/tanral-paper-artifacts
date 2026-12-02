@@ -1,0 +1,218 @@
+diff --git a/cmd/flipt/main.go b/cmd/flipt/main.go
+index 3a46ca71e..98f434ad0 100644
+--- a/cmd/flipt/main.go
++++ b/cmd/flipt/main.go
+@@ -20,6 +20,7 @@ import (
+ 	"go.flipt.io/flipt/internal/config"
+ 	"go.flipt.io/flipt/internal/info"
+ 	"go.flipt.io/flipt/internal/release"
++	grpc_middleware "go.flipt.io/flipt/internal/server/middleware/grpc"
+ 	"go.flipt.io/flipt/internal/storage/sql"
+ 	"go.flipt.io/flipt/internal/telemetry"
+ 	"go.uber.org/zap"
+@@ -392,7 +393,10 @@ func initLocalState(cfg *config.Config) error {
+ 
+ // clientConn constructs and configures a client connection to the underlying gRPC server.
+ func clientConn(ctx context.Context, cfg *config.Config) (*grpc.ClientConn, error) {
+-	opts := []grpc.DialOption{grpc.WithBlock()}
++	opts := []grpc.DialOption{
++		grpc.WithBlock(),
++		grpc.WithUnaryInterceptor(grpc_middleware.ErrorUnaryClientInterceptor),
++	}
+ 	switch cfg.Server.Protocol {
+ 	case config.HTTPS:
+ 		creds, err := credentials.NewClientTLSFromFile(cfg.Server.CertFile, "")
+diff --git a/cmd/flipt/server.go b/cmd/flipt/server.go
+index c20f0ae93..fb7a5d067 100644
+--- a/cmd/flipt/server.go
++++ b/cmd/flipt/server.go
+@@ -6,6 +6,7 @@ import (
+ 
+ 	"go.flipt.io/flipt/internal/config"
+ 	"go.flipt.io/flipt/internal/server"
++	grpc_middleware "go.flipt.io/flipt/internal/server/middleware/grpc"
+ 	"go.flipt.io/flipt/internal/storage"
+ 	"go.flipt.io/flipt/internal/storage/sql"
+ 	"go.flipt.io/flipt/internal/storage/sql/mysql"
+@@ -55,7 +56,8 @@ func fliptClient(logger *zap.Logger, address, token string) *sdk.Flipt {
+ 		transport = sdkhttp.NewTransport(address)
+ 	case "grpc":
+ 		conn, err := grpc.Dial(addr.Host,
+-			grpc.WithTransportCredentials(insecure.NewCredentials()))
++			grpc.WithTransportCredentials(insecure.NewCredentials()),
++			grpc.WithUnaryInterceptor(grpc_middleware.ErrorUnaryClientInterceptor))
+ 		if err != nil {
+ 			logger.Fatal("failed to dial Flipt", zap.Error(err))
+ 		}
+diff --git a/internal/server/middleware/grpc/client.go b/internal/server/middleware/grpc/client.go
+new file mode 100644
+index 000000000..fe77a6b70
+--- /dev/null
++++ b/internal/server/middleware/grpc/client.go
+@@ -0,0 +1,83 @@
++package grpc_middleware
++
++import (
++	"context"
++
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++)
++
++// contextStatusError is an error returned from a unary client interceptor when
++// the remote call fails with a cancellation or deadline status.
++//
++// It preserves the original gRPC status (and therefore its code and message)
++// while also unwrapping to the corresponding context error. This allows
++// callers to use errors.Is(err, context.Canceled) and
++// errors.Is(err, context.DeadlineExceeded) as they would for local calls.
++type contextStatusError struct {
++	err        error
++	status     *status.Status
++	contextErr error
++}
++
++// Error returns the original error message.
++func (e *contextStatusError) Error() string {
++	return e.err.Error()
++}
++
++// Unwrap returns the corresponding context error.
++func (e *contextStatusError) Unwrap() error {
++	return e.contextErr
++}
++
++// GRPCStatus returns the original gRPC status. This ensures status.Code and
++// status.Convert continue to report the remote status code and message.
++func (e *contextStatusError) GRPCStatus() *status.Status {
++	return e.status
++}
++
++// ErrorUnaryClientInterceptor is a unary client interceptor which restores
++// Go context semantics for remote calls.
++//
++// gRPC returns Canceled and DeadlineExceeded failures as status errors, which
++// cannot be identified with errors.Is. This interceptor wraps those errors so
++// that they unwrap to context.Canceled and context.DeadlineExceeded
++// respectively, while retaining the original gRPC status code and message.
++// All other errors (and successful calls) are returned unchanged.
++func ErrorUnaryClientInterceptor(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
++	err := invoker(ctx, method, req, reply, cc, opts...)
++	if err == nil {
++		return nil
++	}
++
++	s, ok := status.FromError(err)
++	if !ok {
++		return err
++	}
++
++	switch s.Code() {
++	case codes.Canceled:
++		return &contextStatusError{err: err, status: s, contextErr: context.Canceled}
++	case codes.DeadlineExceeded:
++		return &contextStatusError{err: err, status: s, contextErr: context.DeadlineExceeded}
++	default:
++		return err
++	}
++}
++
++// UnaryClientInterceptor is an alias for ErrorUnaryClientInterceptor.
++func UnaryClientInterceptor(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
++	return ErrorUnaryClientInterceptor(ctx, method, req, reply, cc, invoker, opts...)
++}
++
++// ContextErrorUnaryClientInterceptor is an alias for ErrorUnaryClientInterceptor.
++func ContextErrorUnaryClientInterceptor(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
++	return ErrorUnaryClientInterceptor(ctx, method, req, reply, cc, invoker, opts...)
++}
++
++// NewUnaryClientInterceptor returns the unary client interceptor which restores
++// Go context semantics for canceled and deadline exceeded remote calls.
++func NewUnaryClientInterceptor() grpc.UnaryClientInterceptor {
++	return ErrorUnaryClientInterceptor
++}
+diff --git a/sdk/go/grpc/interceptor.go b/sdk/go/grpc/interceptor.go
+new file mode 100644
+index 000000000..7006ca15e
+--- /dev/null
++++ b/sdk/go/grpc/interceptor.go
+@@ -0,0 +1,77 @@
++package grpc
++
++import (
++	"context"
++
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++)
++
++// contextStatusError preserves the original gRPC status of a canceled or
++// deadline exceeded call while unwrapping to the corresponding context error.
++type contextStatusError struct {
++	err        error
++	status     *status.Status
++	contextErr error
++}
++
++// Error returns the original error message.
++func (e *contextStatusError) Error() string {
++	return e.err.Error()
++}
++
++// Unwrap returns the corresponding context error.
++func (e *contextStatusError) Unwrap() error {
++	return e.contextErr
++}
++
++// GRPCStatus returns the original gRPC status.
++func (e *contextStatusError) GRPCStatus() *status.Status {
++	return e.status
++}
++
++// ErrorUnaryClientInterceptor is a unary client interceptor which restores
++// Go context semantics for remote calls.
++//
++// gRPC returns Canceled and DeadlineExceeded failures as status errors, which
++// cannot be identified with errors.Is. This interceptor wraps those errors so
++// that they unwrap to context.Canceled and context.DeadlineExceeded
++// respectively, while retaining the original gRPC status code and message.
++// All other errors (and successful calls) are returned unchanged.
++func ErrorUnaryClientInterceptor(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
++	err := invoker(ctx, method, req, reply, cc, opts...)
++	if err == nil {
++		return nil
++	}
++
++	s, ok := status.FromError(err)
++	if !ok {
++		return err
++	}
++
++	switch s.Code() {
++	case codes.Canceled:
++		return &contextStatusError{err: err, status: s, contextErr: context.Canceled}
++	case codes.DeadlineExceeded:
++		return &contextStatusError{err: err, status: s, contextErr: context.DeadlineExceeded}
++	default:
++		return err
++	}
++}
++
++// UnaryClientInterceptor is an alias for ErrorUnaryClientInterceptor.
++func UnaryClientInterceptor(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
++	return ErrorUnaryClientInterceptor(ctx, method, req, reply, cc, invoker, opts...)
++}
++
++// ContextErrorUnaryClientInterceptor is an alias for ErrorUnaryClientInterceptor.
++func ContextErrorUnaryClientInterceptor(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
++	return ErrorUnaryClientInterceptor(ctx, method, req, reply, cc, invoker, opts...)
++}
++
++// NewUnaryClientInterceptor returns the unary client interceptor which restores
++// Go context semantics for canceled and deadline exceeded remote calls.
++func NewUnaryClientInterceptor() grpc.UnaryClientInterceptor {
++	return ErrorUnaryClientInterceptor
++}

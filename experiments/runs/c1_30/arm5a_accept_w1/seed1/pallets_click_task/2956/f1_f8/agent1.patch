@@ -1,0 +1,204 @@
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..efa944b 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -287,6 +287,7 @@ class Context:
+         token_normalize_func: t.Callable[[str], str] | None = None,
+         color: bool | None = None,
+         show_default: bool | None = None,
++        track_changes: bool | None = None,
+     ) -> None:
+         #: the parent context or `None` if none exists.
+         self.parent = parent
+@@ -437,8 +438,46 @@ class Context:
+         self._close_callbacks: list[t.Callable[[], t.Any]] = []
+         self._depth = 0
+         self._parameter_source: dict[str, ParameterSource] = {}
++
++        if track_changes is None:
++            track_changes = command.track_changes
++
++        self._track_changes = track_changes
++        self._option_history: dict[str, list[dict[str, t.Any]]] = {}
+         self._exit_stack = ExitStack()
+ 
++    def get_option_history(self, param_or_flag: str) -> list[dict[str, t.Any]] | None:
++        """Retrieve the history of changes for an option.
++
++        :param param_or_flag: The name of the parameter or one of its flags.
++        :return: A list of history entries or ``None`` if tracking is disabled.
++        """
++        if not self._track_changes:
++            return None
++
++        name = param_or_flag
++
++        if param_or_flag.startswith("-"):
++            for param in self.command.get_params(self):
++                if isinstance(param, Option) and (
++                    param_or_flag in param.opts
++                    or param_or_flag in param.secondary_opts
++                ):
++                    name = param.name
++                    break
++
++        return self._option_history.get(name, [])
++
++    def _record_option_change(
++        self, name: str, value: t.Any, source: ParameterSource
++    ) -> None:
++        import time
++
++        history = self._option_history.setdefault(name, [])
++        history.append(
++            {"value": value, "source": source, "timestamp": time.time()}
++        )
++
+     @property
+     def protected_args(self) -> list[str]:
+         import warnings
+@@ -916,6 +955,7 @@ class Command:
+         no_args_is_help: bool = False,
+         hidden: bool = False,
+         deprecated: bool | str = False,
++        track_changes: bool = False,
+     ) -> None:
+         #: the name the command thinks it has.  Upon registering a command
+         #: on a :class:`Group` the group will default the command name
+@@ -945,6 +985,7 @@ class Command:
+         self.no_args_is_help = no_args_is_help
+         self.hidden = hidden
+         self.deprecated = deprecated
++        self.track_changes = track_changes
+ 
+     def to_info_dict(self, ctx: Context) -> dict[str, t.Any]:
+         return {
+@@ -1521,9 +1562,10 @@ class Group(Command):
+         subcommand_metavar: str | None = None,
+         chain: bool = False,
+         result_callback: t.Callable[..., t.Any] | None = None,
++        track_changes: bool = False,
+         **kwargs: t.Any,
+     ) -> None:
+-        super().__init__(name, **kwargs)
++        super().__init__(name, track_changes=track_changes, **kwargs)
+ 
+         if commands is None:
+             commands = {}
+@@ -2421,6 +2463,15 @@ class Parameter:
+                 value = None
+ 
+         if self.expose_value:
++            if ctx._track_changes:
++                if source is not ParameterSource.DEFAULT:
++                    # Record the default value first as it is being overridden
++                    # Use get_default(ctx, call=True) to get the value
++                    default_value = self.get_default(ctx)
++                    ctx._record_option_change(self.name, default_value, ParameterSource.DEFAULT)
++
++                ctx._record_option_change(self.name, value, source)  # type: ignore
++
+             ctx.params[self.name] = value  # type: ignore
+ 
+         return value, args
+diff --git a/src/click/decorators.py b/src/click/decorators.py
+index 21f4c34..6c4ca1d 100644
+--- a/src/click/decorators.py
++++ b/src/click/decorators.py
+@@ -144,6 +144,7 @@ def command(name: _AnyCallable) -> Command: ...
+ def command(
+     name: str | None,
+     cls: type[CmdType],
++    track_changes: bool = ...,
+     **attrs: t.Any,
+ ) -> t.Callable[[_AnyCallable], CmdType]: ...
+ 
+@@ -154,6 +155,7 @@ def command(
+     name: None = None,
+     *,
+     cls: type[CmdType],
++    track_changes: bool = ...,
+     **attrs: t.Any,
+ ) -> t.Callable[[_AnyCallable], CmdType]: ...
+ 
+@@ -161,13 +163,17 @@ def command(
+ # variant: with optional string name, no cls argument provided.
+ @t.overload
+ def command(
+-    name: str | None = ..., cls: None = None, **attrs: t.Any
++    name: str | None = ...,
++    cls: None = None,
++    track_changes: bool = ...,
++    **attrs: t.Any,
+ ) -> t.Callable[[_AnyCallable], Command]: ...
+ 
+ 
+ def command(
+     name: str | _AnyCallable | None = None,
+     cls: type[CmdType] | None = None,
++    track_changes: bool = False,
+     **attrs: t.Any,
+ ) -> Command | t.Callable[[_AnyCallable], Command | CmdType]:
+     r"""Creates a new :class:`Command` and uses the decorated function as
+@@ -245,7 +251,13 @@ def command(
+             if sep and suffix in {"command", "cmd", "group", "grp"}:
+                 cmd_name = cmd_left
+ 
+-        cmd = cls(name=cmd_name, callback=f, params=params, **attrs)
++        cmd = cls(
++            name=cmd_name,
++            callback=f,
++            params=params,
++            track_changes=track_changes,
++            **attrs,
++        )
+         cmd.__doc__ = f.__doc__
+         return cmd
+ 
+@@ -269,6 +281,7 @@ def group(name: _AnyCallable) -> Group: ...
+ def group(
+     name: str | None,
+     cls: type[GrpType],
++    track_changes: bool = ...,
+     **attrs: t.Any,
+ ) -> t.Callable[[_AnyCallable], GrpType]: ...
+ 
+@@ -279,6 +292,7 @@ def group(
+     name: None = None,
+     *,
+     cls: type[GrpType],
++    track_changes: bool = ...,
+     **attrs: t.Any,
+ ) -> t.Callable[[_AnyCallable], GrpType]: ...
+ 
+@@ -286,13 +300,17 @@ def group(
+ # variant: with optional string name, no cls argument provided.
+ @t.overload
+ def group(
+-    name: str | None = ..., cls: None = None, **attrs: t.Any
++    name: str | None = ...,
++    cls: None = None,
++    track_changes: bool = ...,
++    **attrs: t.Any,
+ ) -> t.Callable[[_AnyCallable], Group]: ...
+ 
+ 
+ def group(
+     name: str | _AnyCallable | None = None,
+     cls: type[GrpType] | None = None,
++    track_changes: bool = False,
+     **attrs: t.Any,
+ ) -> Group | t.Callable[[_AnyCallable], Group | GrpType]:
+     """Creates a new :class:`Group` with a function as callback.  This
+@@ -306,9 +324,9 @@ def group(
+         cls = t.cast("type[GrpType]", Group)
+ 
+     if callable(name):
+-        return command(cls=cls, **attrs)(name)
++        return command(cls=cls, track_changes=track_changes, **attrs)(name)
+ 
+-    return command(name, cls, **attrs)
++    return command(name, cls, track_changes=track_changes, **attrs)
+ 
+ 
+ def _param_memo(f: t.Callable[..., t.Any], param: Parameter) -> None:

@@ -1,0 +1,146 @@
+diff --git a/dspy/clients/__init__.py b/dspy/clients/__init__.py
+index 52be745a..68e82a92 100644
+--- a/dspy/clients/__init__.py
++++ b/dspy/clients/__init__.py
+@@ -33,6 +33,9 @@ def configure_cache(
+     disk_size_limit_bytes: Optional[int] = DISK_CACHE_LIMIT,
+     memory_max_entries: Optional[int] = 1000000,
+     enable_litellm_cache: bool = False,
++    compress: Optional[str] = None,
++    cull_limit: int = 10,
++    eviction_policy: str = "least-recently-stored",
+ ):
+     """Configure the cache for DSPy.
+ 
+@@ -43,6 +46,9 @@ def configure_cache(
+         disk_size_limit_bytes: The size limit of the on-disk cache.
+         memory_max_entries: The maximum number of entries in the in-memory cache.
+         enable_litellm_cache: Whether to enable LiteLLM cache.
++        compress: The compression algorithm to use for the disk cache.
++        cull_limit: The number of items to evict when the disk cache is full.
++        eviction_policy: The eviction policy to use for the disk cache.
+     """
+     if enable_disk_cache and enable_litellm_cache:
+         raise ValueError(
+@@ -72,6 +78,9 @@ def configure_cache(
+         disk_cache_dir,
+         disk_size_limit_bytes,
+         memory_max_entries,
++        compress=compress,
++        cull_limit=cull_limit,
++        eviction_policy=eviction_policy,
+     )
+ 
+ 
+@@ -84,6 +93,9 @@ DSPY_CACHE = Cache(
+     disk_cache_dir=DISK_CACHE_DIR,
+     disk_size_limit_bytes=DISK_CACHE_LIMIT,
+     memory_max_entries=1000000,
++    compress=None,
++    cull_limit=10,
++    eviction_policy="least-recently-stored",
+ )
+ 
+ # Turn off by default to avoid LiteLLM logging during every LM call.
+diff --git a/dspy/clients/cache.py b/dspy/clients/cache.py
+index bfa7dbde..c6a518e3 100644
+--- a/dspy/clients/cache.py
++++ b/dspy/clients/cache.py
+@@ -4,7 +4,9 @@ import logging
+ import threading
+ from functools import wraps
+ from hashlib import sha256
+-from typing import Any, Dict, Optional
++import zlib
++import gzip
++from typing import Any, Dict, Literal, Optional
+ 
+ import cloudpickle
+ import pydantic
+@@ -30,7 +32,9 @@ class Cache:
+         disk_cache_dir: str,
+         disk_size_limit_bytes: Optional[int] = 1024 * 1024 * 10,
+         memory_max_entries: Optional[int] = 1000000,
+-
++        compress: Optional[Literal["gzip", "zlib"]] = None,
++        cull_limit: int = 10,
++        eviction_policy: str = "least-recently-stored",
+     ):
+         """
+         Args:
+@@ -39,10 +43,14 @@ class Cache:
+             disk_cache_dir: The directory where the disk cache is stored.
+             disk_size_limit_bytes: The maximum size of the disk cache (in bytes).
+             memory_max_entries: The maximum size of the in-memory cache (in number of items).
++            compress: The compression algorithm to use for the disk cache.
++            cull_limit: The number of items to evict when the disk cache is full.
++            eviction_policy: The eviction policy to use for the disk cache.
+         """
+ 
+         self.enable_disk_cache = enable_disk_cache
+         self.enable_memory_cache = enable_memory_cache
++        self.compress = compress
+         if self.enable_memory_cache:
+             self.memory_cache = LRUCache(maxsize=memory_max_entries)
+         else:
+@@ -53,6 +61,8 @@ class Cache:
+                 timeout=10,
+                 directory=disk_cache_dir,
+                 size_limit=disk_size_limit_bytes,
++                cull_limit=cull_limit,
++                eviction_policy=eviction_policy,
+             )
+         else:
+             self.disk_cache = {}
+@@ -108,7 +118,20 @@ class Cache:
+                 response = self.memory_cache[key]
+         elif self.enable_disk_cache and key in self.disk_cache:
+             # Found on disk but not in memory cache, add to memory cache
+-            response = self.disk_cache[key]
++            data = self.disk_cache[key]
++            if isinstance(data, bytes) and data.startswith(b"DSPC"):
++                codec = data[4]
++                payload = data[5:]
++                if codec == 1:  # gzip
++                    decompressed = gzip.decompress(payload)
++                elif codec == 2:  # zlib
++                    decompressed = zlib.decompress(payload)
++                else:  # codec 0 (none) or unknown
++                    decompressed = payload
++                response = cloudpickle.loads(decompressed)
++            else:
++                response = data
++
+             if self.enable_memory_cache:
+                 with self._lock:
+                     self.memory_cache[key] = response
+@@ -140,11 +163,28 @@ class Cache:
+ 
+         if self.enable_disk_cache:
+             try:
+-                self.disk_cache[key] = value
++                pickled = cloudpickle.dumps(value)
++                if self.compress == "gzip":
++                    compressed = gzip.compress(pickled)
++                    codec = b"\x01"
++                elif self.compress == "zlib":
++                    compressed = zlib.compress(pickled)
++                    codec = b"\x02"
++                else:
++                    compressed = pickled
++                    codec = b"\x00"
++
++                header = b"DSPC" + codec
++                self.disk_cache[key] = header + compressed
+             except Exception as e:
+                 # Disk cache writing can fail for different reasons, e.g. disk full or the `value` is not picklable.
+                 logger.debug(f"Failed to put value in disk cache: {value}, {e}")
+ 
++
++    def set_compression(self, codec: Optional[Literal["gzip", "zlib"]]) -> None:
++        """Set the compression algorithm to use for the disk cache."""
++        self.compress = codec
++
+     def reset_memory_cache(self) -> None:
+         if not self.enable_memory_cache:
+             return

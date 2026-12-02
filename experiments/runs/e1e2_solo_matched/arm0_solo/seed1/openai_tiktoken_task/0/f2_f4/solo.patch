@@ -1,0 +1,79 @@
+diff --git a/tiktoken/core.py b/tiktoken/core.py
+index 6bc9736..74a5d1e 100644
+--- a/tiktoken/core.py
++++ b/tiktoken/core.py
+@@ -82,7 +82,9 @@ class Encoding:
+         *,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+-    ) -> list[int]:
++        return_positions: bool = False,
++        chunk_size: int | None = None,
++    ) -> list[int] | tuple[list[int], list[int]] | list[list[int]] | list[tuple[list[int], list[int]]]:
+         """Encodes a string into tokens.
+ 
+         Special tokens are artificial tokens used to unlock capabilities from a model,
+@@ -97,6 +99,12 @@ class Encoding:
+         - Setting `allowed_special` to "all" will cause this function to treat all text
+           corresponding to special tokens to be encoded as special tokens.
+ 
++        If `return_positions` is True, it returns a tuple of (tokens, positions), where positions
++        are the starting character indices of each token in the original text.
++
++        If `chunk_size` is provided, it splits the text into chunks of `chunk_size` characters
++        and returns a list of results (either list of tokens or list of (tokens, positions)).
++
+         ```
+         >>> enc.encode("hello world")
+         [31373, 995]
+@@ -108,6 +116,8 @@ class Encoding:
+         # Raises ValueError
+         >>> enc.encode("<|endoftext|>", disallowed_special=())
+         [27, 91, 437, 1659, 5239, 91, 29]
++        >>> enc.encode("hello world", return_positions=True)
++        ([31373, 995], [0, 6])
+         ```
+         """
+         if allowed_special == "all":
+@@ -120,17 +130,30 @@ class Encoding:
+             if match := _special_token_regex(disallowed_special).search(text):
+                 raise_disallowed_special_token(match.group())
+ 
+-        try:
+-            return self._core_bpe.encode(text, allowed_special)
+-        except UnicodeEncodeError:
+-            # BPE operates on bytes, but the regex operates on unicode. If we pass a str that is
+-            # invalid UTF-8 to Rust, it will rightfully complain. Here we do a quick and dirty
+-            # fixup for any surrogate pairs that may have sneaked their way into the text.
+-            # Technically, this introduces a place where encode + decode doesn't roundtrip a Python
+-            # string, but given that this is input we want to support, maybe that's okay.
+-            # Also we use errors="replace" to handle weird things like lone surrogates.
+-            text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+-            return self._core_bpe.encode(text, allowed_special)
++        def _core_encode(t: str) -> list[int]:
++            try:
++                return self._core_bpe.encode(t, allowed_special)
++            except UnicodeEncodeError:
++                t = t.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
++                return self._core_bpe.encode(t, allowed_special)
++
++        if chunk_size is not None:
++            results = []
++            for i in range(0, len(text), chunk_size):
++                chunk = text[i : i + chunk_size]
++                tokens = _core_encode(chunk)
++                if return_positions:
++                    _, positions = self.decode_with_offsets(tokens)
++                    results.append((tokens, [p + i for p in positions]))
++                else:
++                    results.append(tokens)
++            return results
++
++        tokens = _core_encode(text)
++        if return_positions:
++            _, positions = self.decode_with_offsets(tokens)
++            return tokens, positions
++        return tokens
+ 
+     def encode_to_numpy(
+         self,

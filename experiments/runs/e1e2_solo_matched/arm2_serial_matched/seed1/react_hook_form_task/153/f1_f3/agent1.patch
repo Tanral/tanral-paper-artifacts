@@ -1,0 +1,100 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..2d7435d7
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,35 @@
++# Repository Knowledge: react-hook-form
++
++## Fixes
++
++### handleSubmit formState Consistency
++
++When the `onValid` or `onInvalid` callback provided to `handleSubmit` throws an error, the `formState` flags should still be updated to a consistent state:
++- `isSubmitting` should be `false`
++- `isSubmitted` should be `true`
++- `isSubmitSuccessful` should be `false` if it threw
++- `submitCount` should be incremented
++
++This was fixed by wrapping the callbacks in a `try...catch` block in `src/logic/createFormControl.ts`.
++
++```typescript
++      try {
++        // ... validation and callback call
++        _subjects.state.next({
++          isSubmitted: true,
++          isSubmitting: false,
++          isSubmitSuccessful: isEmptyObject(_formState.errors),
++          submitCount: _formState.submitCount + 1,
++          errors: _formState.errors,
++        });
++      } catch (err) {
++        _subjects.state.next({
++          isSubmitted: true,
++          isSubmitting: false,
++          isSubmitSuccessful: false,
++          submitCount: _formState.submitCount + 1,
++          errors: _formState.errors,
++        });
++        throw err;
++      }
++```
+diff --git a/src/logic/createFormControl.ts b/src/logic/createFormControl.ts
+index f7079332..dd542417 100644
+--- a/src/logic/createFormControl.ts
++++ b/src/logic/createFormControl.ts
+@@ -1118,26 +1118,37 @@ export function createFormControl<
+ 
+       unset(_formState.errors, 'root');
+ 
+-      if (isEmptyObject(_formState.errors)) {
++      try {
++        if (isEmptyObject(_formState.errors)) {
++          _subjects.state.next({
++            errors: {},
++          });
++          await onValid(fieldValues as TFieldValues, e);
++        } else {
++          if (onInvalid) {
++            await onInvalid({ ..._formState.errors }, e);
++          }
++          _focusError();
++          setTimeout(_focusError);
++        }
++
+         _subjects.state.next({
+-          errors: {},
++          isSubmitted: true,
++          isSubmitting: false,
++          isSubmitSuccessful: isEmptyObject(_formState.errors),
++          submitCount: _formState.submitCount + 1,
++          errors: _formState.errors,
+         });
+-        await onValid(fieldValues as TFieldValues, e);
+-      } else {
+-        if (onInvalid) {
+-          await onInvalid({ ..._formState.errors }, e);
+-        }
+-        _focusError();
+-        setTimeout(_focusError);
++      } catch (err) {
++        _subjects.state.next({
++          isSubmitted: true,
++          isSubmitting: false,
++          isSubmitSuccessful: false,
++          submitCount: _formState.submitCount + 1,
++          errors: _formState.errors,
++        });
++        throw err;
+       }
+-
+-      _subjects.state.next({
+-        isSubmitted: true,
+-        isSubmitting: false,
+-        isSubmitSuccessful: isEmptyObject(_formState.errors),
+-        submitCount: _formState.submitCount + 1,
+-        errors: _formState.errors,
+-      });
+     };
+ 
+   const resetField: UseFormResetField<TFieldValues> = (name, options = {}) => {

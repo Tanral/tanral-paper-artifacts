@@ -1,0 +1,99 @@
+diff --git a/Tests/test_image.py b/Tests/test_image.py
+index c2e850c36..75e023c73 100644
+--- a/Tests/test_image.py
++++ b/Tests/test_image.py
+@@ -258,6 +258,26 @@ class TestImage:
+             assert im.readonly
+             im.save(temp_file)
+ 
++    def test_save_frombuffer_reflects_changes(self) -> None:
++        # Create image from buffer
++        im_data = bytearray([255])
++        im = Image.frombuffer(mode="L", size=(1, 1), data=im_data)
++
++        # Changes to buffer are reflected in image
++        im_data[0] = 128
++        assert im.getdata()[0] == 128
++
++        # Save the image to a temporary file
++        test_file = "test_image_tmp.bmp"
++        im.save(test_file)
++
++        # After saving, changes to buffer should still be reflected
++        im_data[0] = 64
++        assert im.getdata()[0] == 64
++
++        if os.path.exists(test_file):
++            os.remove(test_file)
++
+     def test_dump(self, tmp_path: Path) -> None:
+         im = Image.new("L", (10, 10))
+         im._dump(str(tmp_path / "temp_L.ppm"))
+@@ -1130,6 +1150,30 @@ class TestImage:
+             assert not Image.isImageType(None)
+ 
+ 
++    def test_save_mark_corners(self, tmp_path: Path) -> None:
++        # RGB test
++        im = Image.new("RGB", (10, 10), "white")
++        out = tmp_path / "temp_rgb.png"
++        im.save(out, mark_corners=True)
++
++        with Image.open(out) as im_saved:
++            assert im_saved.getpixel((0, 0)) == (255, 0, 0)
++            assert im_saved.getpixel((9, 9)) == (255, 0, 0)
++            assert im_saved.getpixel((5, 5)) == (255, 255, 255)
++
++        # Verify original image is not modified
++        assert im.getpixel((0, 0)) == (255, 255, 255)
++
++        # Grayscale test
++        im_gray = Image.new("L", (10, 10), "white")
++        out_gray = tmp_path / "temp_gray.png"
++        im_gray.save(out_gray, mark_corners=True)
++
++        with Image.open(out_gray) as im_saved:
++            assert im_saved.getpixel((0, 0)) == 0
++            assert im_saved.getpixel((9, 9)) == 0
++
++
+ class TestImageBytes:
+     @pytest.mark.parametrize("mode", Image.MODES + ["BGR;15", "BGR;16", "BGR;24"])
+     def test_roundtrip_bytes_constructor(self, mode: str) -> None:
+diff --git a/src/PIL/Image.py b/src/PIL/Image.py
+index 233df592c..36bc5eae5 100644
+--- a/src/PIL/Image.py
++++ b/src/PIL/Image.py
+@@ -2490,6 +2490,7 @@ class Image:
+            format to use is determined from the filename extension.
+            If a file object was used instead of a filename, this
+            parameter should always be used.
++        :param mark_corners: Optional corner pixel watermark.
+         :param params: Extra parameters to the image writer. These can also be
+            set on the image itself through ``encoderinfo``. This is useful when
+            saving multiple images::
+@@ -2541,9 +2542,23 @@ class Image:
+                 raise ValueError(msg) from e
+ 
+         # may mutate self!
+-        self._ensure_mutable()
++        if (
++            getattr(self, "filename", None)
++            and filename
++            and os.path.realpath(os.fsdecode(self.filename))
++            == os.path.realpath(os.fsdecode(filename))
++        ):
++            self._ensure_mutable()
+ 
+         save_all = params.pop("save_all", None)
++        if params.pop("mark_corners", False):
++            self = self.copy()
++            try:
++                self.putpixel((0, 0), (255, 0, 0))
++                self.putpixel((self.size[0] - 1, self.size[1] - 1), (255, 0, 0))
++            except TypeError:
++                self.putpixel((0, 0), 0)
++                self.putpixel((self.size[0] - 1, self.size[1] - 1), 0)
+         self.encoderinfo = {**getattr(self, "encoderinfo", {}), **params}
+         self.encoderconfig: tuple[Any, ...] = ()
+ 

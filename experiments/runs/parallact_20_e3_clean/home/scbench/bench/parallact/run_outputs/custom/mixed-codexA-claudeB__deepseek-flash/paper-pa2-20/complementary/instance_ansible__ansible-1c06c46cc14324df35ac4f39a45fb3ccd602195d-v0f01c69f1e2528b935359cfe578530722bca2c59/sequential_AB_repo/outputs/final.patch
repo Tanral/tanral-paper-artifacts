@@ -1,0 +1,175 @@
+diff --git a/lib/ansible/_internal/_yaml/_constructor.py b/lib/ansible/_internal/_yaml/_constructor.py
+index dd72d37de3..eb1d70b74f 100644
+--- a/lib/ansible/_internal/_yaml/_constructor.py
++++ b/lib/ansible/_internal/_yaml/_constructor.py
+@@ -138,6 +138,16 @@ class AnsibleInstrumentedConstructor(_BaseConstructor):
+ 
+         return AnsibleTagHelper.tag(value, self._node_position_info(node))
+ 
++    def construct_yaml_vault(self, node: Node) -> EncryptedString:
++        ciphertext = self._resolve_and_construct_object(node)
++
++        if not isinstance(ciphertext, str):
++            raise AnsibleConstructorError(problem=f"the {node.tag!r} tag requires a string value", problem_mark=node.start_mark)
++
++        encrypted_string = AnsibleTagHelper.tag_copy(ciphertext, EncryptedString(ciphertext=AnsibleTagHelper.untag(ciphertext)))
++
++        return encrypted_string
++
+     def construct_yaml_set(self, node):
+         data = AnsibleTagHelper.tag(set(), self._node_position_info(node))
+         yield data
+@@ -179,6 +189,7 @@ class AnsibleInstrumentedConstructor(_BaseConstructor):
+             'tag:yaml.org,2002:set': cls.construct_yaml_set,
+             'tag:yaml.org,2002:str': cls.construct_yaml_str,
+             'tag:yaml.org,2002:timestamp': cls.construct_yaml_timestamp,
++            '!vault': cls.construct_yaml_vault,
+         }
+ 
+         for tag, constructor in constructors.items():
+@@ -205,16 +216,6 @@ class AnsibleConstructor(AnsibleInstrumentedConstructor):
+         finally:
+             self._unsafe_depth -= 1
+ 
+-    def construct_yaml_vault(self, node: Node) -> EncryptedString:
+-        ciphertext = self._resolve_and_construct_object(node)
+-
+-        if not isinstance(ciphertext, str):
+-            raise AnsibleConstructorError(problem=f"the {node.tag!r} tag requires a string value", problem_mark=node.start_mark)
+-
+-        encrypted_string = AnsibleTagHelper.tag_copy(ciphertext, EncryptedString(ciphertext=AnsibleTagHelper.untag(ciphertext)))
+-
+-        return encrypted_string
+-
+     def construct_yaml_vault_encrypted(self, node: Node) -> EncryptedString:
+         origin = self._node_position_info(node)
+         display.deprecated(
+@@ -232,7 +233,6 @@ class AnsibleConstructor(AnsibleInstrumentedConstructor):
+ 
+         constructors: dict[str, t.Callable] = {
+             '!unsafe': cls.construct_yaml_unsafe,
+-            '!vault': cls.construct_yaml_vault,
+             '!vault-encrypted': cls.construct_yaml_vault_encrypted,
+         }
+ 
+diff --git a/lib/ansible/_internal/_yaml/_dumper.py b/lib/ansible/_internal/_yaml/_dumper.py
+index 9d00fda480..1a3a1e5c9d 100644
+--- a/lib/ansible/_internal/_yaml/_dumper.py
++++ b/lib/ansible/_internal/_yaml/_dumper.py
+@@ -6,6 +6,7 @@ import typing as t
+ 
+ from yaml.representer import SafeRepresenter
+ 
++from ansible.errors import AnsibleTemplateError
+ from ansible.module_utils._internal._datatag import AnsibleTaggedObject, Tripwire, AnsibleTagHelper
+ from ansible.parsing.vault import VaultHelper
+ from ansible.module_utils.common.yaml import HAS_LIBYAML
+@@ -46,7 +47,9 @@ class AnsibleDumper(_BaseDumper):
+         cls.add_multi_representer(c.Sequence, SafeRepresenter.represent_list)
+ 
+     def represent_ansible_tagged_object(self, data):
+-        if self._dump_vault_tags is not False and (ciphertext := VaultHelper.get_ciphertext(data, with_tags=False)):
++        ciphertext = VaultHelper.get_ciphertext(data, with_tags=False)
++
++        if self._dump_vault_tags is not False and ciphertext:
+             # deprecated: description='enable the deprecation warning below' core_version='2.23'
+             # if self._dump_vault_tags is None:
+             #     Display().deprecated(
+@@ -56,7 +59,44 @@ class AnsibleDumper(_BaseDumper):
+ 
+             return self.represent_scalar('!vault', ciphertext, style='|')
+ 
+-        return self.represent_data(AnsibleTagHelper.as_native_type(data))  # automatically decrypts encrypted strings
++        try:
++            lazy_data = None
++
++            try:
++                lazy_data = data._non_lazy_copy()  # type: ignore[attr-defined]
++            except AttributeError:
++                pass
++
++            if lazy_data is not None and self._dump_vault_tags is not False and _contains_vault_value(lazy_data):
++                # avoid expanding lazy values when serializing vault ciphertext, since that would attempt decryption
++                data = lazy_data
++
++            return self.represent_data(AnsibleTagHelper.as_native_type(data))  # automatically decrypts encrypted strings
++        except Exception as ex:
++            if ciphertext:
++                raise AnsibleTemplateError("Cannot serialize undecryptable vault value.", obj=data) from ex
++
++            raise
++
++    def represent_tripwire(self, data: Tripwire) -> t.Any:
++        if self._dump_vault_tags is not False and (ciphertext := VaultHelper.get_ciphertext(data, with_tags=False)):
++            return self.represent_scalar('!vault', ciphertext, style='|')
+ 
+-    def represent_tripwire(self, data: Tripwire) -> t.NoReturn:
+         data.trip()
++
++
++def _contains_vault_value(value: object) -> bool:
++    """Return True if the given value or any nested value contains vault ciphertext."""
++    if VaultHelper.get_ciphertext(value, with_tags=False):
++        return True
++
++    if isinstance(value, c.Mapping):
++        return any(_contains_vault_value(item) for item in value.values())
++
++    if isinstance(value, (set, frozenset)):
++        return any(_contains_vault_value(item) for item in value)
++
++    if isinstance(value, c.Sequence) and not isinstance(value, (str, bytes)):
++        return any(_contains_vault_value(item) for item in value)
++
++    return False
+diff --git a/lib/ansible/plugins/filter/core.py b/lib/ansible/plugins/filter/core.py
+index c3210210ea..47b33b948e 100644
+--- a/lib/ansible/plugins/filter/core.py
++++ b/lib/ansible/plugins/filter/core.py
+@@ -27,12 +27,13 @@ from jinja2.environment import Environment
+ 
+ from ansible._internal._templating import _lazy_containers
+ from ansible.errors import AnsibleFilterError, AnsibleTypeError, AnsibleTemplatePluginError
++from ansible.module_utils._internal._datatag import AnsibleTaggedObject
+ from ansible.module_utils.datatag import native_type_name
+ from ansible.module_utils.common.json import get_encoder, get_decoder
+ from ansible.module_utils.six import string_types, integer_types, text_type
+ from ansible.module_utils.common.text.converters import to_bytes, to_native, to_text
+ from ansible.module_utils.common.collections import is_sequence
+-from ansible.module_utils.common.yaml import yaml_load, yaml_load_all
++from ansible._internal._yaml._loader import AnsibleInstrumentedLoader
+ from ansible.parsing.yaml.dumper import AnsibleDumper
+ from ansible.template import accept_args_markers, accept_lazy_markers
+ from ansible._internal._templating._jinja_common import MarkerError, UndefinedMarker, validate_arg_type
+@@ -251,10 +252,11 @@ def from_yaml(data):
+         return None
+ 
+     if isinstance(data, string_types):
+-        # The ``text_type`` call here strips any custom
+-        # string wrapper class, so that CSafeLoader can
+-        # read the data
+-        return yaml_load(text_type(to_text(data, errors='surrogate_or_strict')))
++        # preserve tags on Ansible-tagged strings, but strip any other str subclass which the YAML parser may not accept
++        data = to_text(data, errors='surrogate_or_strict')
++        data = data if isinstance(data, AnsibleTaggedObject) else text_type(data)
++
++        return yaml.load(data, Loader=AnsibleInstrumentedLoader)
+ 
+     display.deprecated(f"The from_yaml filter ignored non-string input of type {native_type_name(data)!r}.", version='2.23', obj=data)
+     return data
+@@ -265,10 +267,11 @@ def from_yaml_all(data):
+         return []  # backward compatibility; ensure consistent result between classic/native Jinja for None/empty string input
+ 
+     if isinstance(data, string_types):
+-        # The ``text_type`` call here strips any custom
+-        # string wrapper class, so that CSafeLoader can
+-        # read the data
+-        return yaml_load_all(text_type(to_text(data, errors='surrogate_or_strict')))
++        # preserve tags on Ansible-tagged strings, but strip any other str subclass which the YAML parser may not accept
++        data = to_text(data, errors='surrogate_or_strict')
++        data = data if isinstance(data, AnsibleTaggedObject) else text_type(data)
++
++        return yaml.load_all(data, Loader=AnsibleInstrumentedLoader)
+ 
+     display.deprecated(f"The from_yaml_all filter ignored non-string input of type {native_type_name(data)!r}.", version='2.23', obj=data)
+     return data

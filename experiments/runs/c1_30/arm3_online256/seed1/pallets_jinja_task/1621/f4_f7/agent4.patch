@@ -1,0 +1,113 @@
+diff --git a/src/jinja2/loaders.py b/src/jinja2/loaders.py
+index d7d9bd04..1bc49632 100644
+--- a/src/jinja2/loaders.py
++++ b/src/jinja2/loaders.py
+@@ -165,26 +165,61 @@ class FileSystemLoader(BaseLoader):
+ 
+         loader = FileSystemLoader(["/override/templates", "/default/templates"])
+ 
++    An optional priority can be assigned to each path by providing a tuple
++    of ``(path, priority)``. Higher priority paths are searched first.
++    Paths without an explicit priority default to 0.
++
++    .. code-block:: python
++
++        loader = FileSystemLoader([
++            ("/high/priority/themes", 100),
++            "/default/templates",
++            ("/low/priority/fallback", -10)
++        ])
++
+     :param searchpath: A path, or list of paths, to the directory that
+-        contains the templates.
++        contains the templates. Paths can be strings, :class:`os.PathLike`
++        objects, or tuples of ``(path, priority)``.
+     :param encoding: Use this encoding to read the text from template
+         files.
+     :param followlinks: Follow symbolic links in the path.
+ 
+     .. versionchanged:: 2.8
+         Added the ``followlinks`` parameter.
++
++    .. versionchanged:: 3.2
++        Added support for assigning priorities to search paths.
+     """
+ 
+     def __init__(
+         self,
+-        searchpath: t.Union[str, os.PathLike, t.Sequence[t.Union[str, os.PathLike]]],
++        searchpath: t.Union[
++            str,
++            os.PathLike,
++            t.Sequence[t.Union[str, os.PathLike, t.Tuple[t.Union[str, os.PathLike], int]]],
++        ],
+         encoding: str = "utf-8",
+         followlinks: bool = False,
+     ) -> None:
+         if not isinstance(searchpath, abc.Iterable) or isinstance(searchpath, str):
+             searchpath = [searchpath]
+ 
+-        self.searchpath = [os.fspath(p) for p in searchpath]
++        processed_paths = []
++
++        for p in searchpath:
++            if isinstance(p, tuple) and len(p) == 2 and isinstance(p[1], int):
++                path, priority = p
++            else:
++                path, priority = p, 0
++
++            path = os.path.expanduser(os.path.expandvars(os.fspath(path)))
++            processed_paths.append((path, priority))
++
++        # Sort by priority in descending order, preserving original order for
++        # paths with the same priority (stable sort).
++        processed_paths.sort(key=lambda x: x[1], reverse=True)
++
++        self.searchpath = [p[0] for p in processed_paths]
+         self.encoding = encoding
+         self.followlinks = followlinks
+ 
+diff --git a/tests/test_loader.py b/tests/test_loader.py
+index b300c8f2..8538d953 100644
+--- a/tests/test_loader.py
++++ b/tests/test_loader.py
+@@ -172,6 +172,39 @@ class TestFileSystemLoader:
+         assert t.render() == expect
+ 
+ 
++    def test_searchpath_priority(self, tmp_path):
++        t1 = tmp_path / "t1"
++        t1.mkdir()
++        (t1 / "test.html").write_text("T1")
++        t2 = tmp_path / "t2"
++        t2.mkdir()
++        (t2 / "test.html").write_text("T2")
++        t3 = tmp_path / "t3"
++        t3.mkdir()
++        (t3 / "test.html").write_text("T3")
++
++        # Test registration order (all priority 0)
++        loader = loaders.FileSystemLoader([str(t1), str(t2)])
++        env = Environment(loader=loader)
++        assert env.get_template("test.html").render() == "T1"
++
++        # Test explicit priority
++        loader = loaders.FileSystemLoader([(str(t1), 10), (str(t2), 20)])
++        env = Environment(loader=loader)
++        assert env.get_template("test.html").render() == "T2"
++
++        # Test mixed priority
++        loader = loaders.FileSystemLoader([str(t1), (str(t2), -10), (str(t3), 5)])
++        env = Environment(loader=loader)
++        # Order should be t3 (5), t1 (0), t2 (-10)
++        assert env.get_template("test.html").render() == "T3"
++
++        # Test stable sort
++        loader = loaders.FileSystemLoader([(str(t1), 10), (str(t2), 10)])
++        env = Environment(loader=loader)
++        assert env.get_template("test.html").render() == "T1"
++
++
+ class TestModuleLoader:
+     archive = None
+ 

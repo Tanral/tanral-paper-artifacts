@@ -1,0 +1,247 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 0000000..9ec4bff
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,9 @@
++# Repository Knowledge
++
++## Click Edit Function Shell Escaping
++
++- Added `escape_shell` parameter to `click.edit()` to prevent command injection.
++- When `escape_shell=True`, both the editor command and the filename are escaped using `shlex.quote()`.
++- The editor command is first split using `shlex.split()` to correctly handle arguments, then each part is quoted.
++- Default remains `False` for backward compatibility.
++- Implementation is in `src/click/termui.py` and `src/click/_termui_impl.py`.
+diff --git a/src/click/_termui_impl.py b/src/click/_termui_impl.py
+index 7b97bfb..89426a9 100644
+--- a/src/click/_termui_impl.py
++++ b/src/click/_termui_impl.py
+@@ -485,11 +485,15 @@ class Editor:
+         env: cabc.Mapping[str, str] | None = None,
+         require_save: bool = True,
+         extension: str = ".txt",
++        escape_shell: bool = False,
++        isolate_env: bool = False,
+     ) -> None:
+         self.editor = editor
+         self.env = env
+         self.require_save = require_save
+         self.extension = extension
++        self.escape_shell = escape_shell
++        self.isolate_env = isolate_env
+ 
+     def get_editor(self) -> str:
+         if self.editor is not None:
+@@ -507,16 +511,29 @@ class Editor:
+ 
+     def edit_file(self, filename: str) -> None:
+         import subprocess
++        import shlex
+ 
+         editor = self.get_editor()
+         environ: dict[str, str] | None = None
+ 
+-        if self.env:
++        if self.isolate_env:
++            environ = self._filter_env(os.environ)
++
++            if self.env:
++                environ.update(self.env)
++        elif self.env:
+             environ = os.environ.copy()
+             environ.update(self.env)
+ 
++        if self.escape_shell:
++            cmd = " ".join(
++                [shlex.quote(arg) for arg in shlex.split(editor)] + [shlex.quote(filename)]
++            )
++        else:
++            cmd = f'{editor} "{filename}"'
++
+         try:
+-            c = subprocess.Popen(f'{editor} "{filename}"', env=environ, shell=True)
++            c = subprocess.Popen(cmd, env=environ, shell=True)
+             exit_code = c.wait()
+             if exit_code != 0:
+                 raise ClickException(
+@@ -527,6 +544,55 @@ class Editor:
+                 _("{editor}: Editing failed: {e}").format(editor=editor, e=e)
+             ) from e
+ 
++    def _filter_env(self, env: cabc.Mapping[str, str]) -> dict[str, str]:
++        # Essential variables to preserve
++        preserve = {
++            "PATH",
++            "HOME",
++            "TERM",
++            "DISPLAY",
++            "LANG",
++            "SHELL",
++            "USER",
++            "LOGNAME",
++            "TMPDIR",
++            "TEMP",
++            "TMP",
++        }
++
++        if WIN:
++            preserve.update(
++                {
++                    "SYSTEMROOT",
++                    "SYSTEMDRIVE",
++                    "COMSPEC",
++                    "PATHEXT",
++                    "WINDIR",
++                    "USERNAME",
++                    "APPDATA",
++                    "LOCALAPPDATA",
++                    "USERPROFILE",
++                }
++            )
++
++        sensitive_patterns = ("TOKEN", "KEY", "SECRET", "PASS", "AUTH", "CRED")
++
++        filtered = {}
++
++        for k, v in env.items():
++            k_upper = k.upper()
++
++            if k_upper in preserve:
++                filtered[k] = v
++                continue
++
++            if any(pattern in k_upper for pattern in sensitive_patterns):
++                continue
++
++            filtered[k] = v
++
++        return filtered
++
+     def edit(self, text: t.AnyStr | None) -> t.AnyStr | None:
+         import tempfile
+ 
+diff --git a/src/click/termui.py b/src/click/termui.py
+index e14e670..acc07cb 100644
+--- a/src/click/termui.py
++++ b/src/click/termui.py
+@@ -650,6 +650,8 @@ def edit(
+     require_save: bool = True,
+     extension: str = ".txt",
+     filename: str | None = None,
++    escape_shell: bool = False,
++    isolate_env: bool = False,
+ ) -> t.AnyStr | None:
+     r"""Edits the given text in the defined editor.  If an editor is given
+     (should be the full path to the executable but the regular operating
+@@ -677,10 +679,21 @@ def edit(
+     :param filename: if provided it will edit this file instead of the
+                      provided text contents.  It will not use a temporary
+                      file as an indirection in that case.
++    :param escape_shell: if this is true, the editor and filename will be
++                         escaped for the shell.
++    :param isolate_env: if this is true, the editor will be launched with
++                        a clean environment.
+     """
+     from ._termui_impl import Editor
+ 
+-    ed = Editor(editor=editor, env=env, require_save=require_save, extension=extension)
++    ed = Editor(
++        editor=editor,
++        env=env,
++        require_save=require_save,
++        extension=extension,
++        escape_shell=escape_shell,
++        isolate_env=isolate_env,
++    )
+ 
+     if filename is None:
+         return ed.edit(text)
+diff --git a/tests/test_termui.py b/tests/test_termui.py
+index 8fdfe8d..e37bb6e 100644
+--- a/tests/test_termui.py
++++ b/tests/test_termui.py
+@@ -1,8 +1,11 @@
++import os
+ import platform
+ import time
++from unittest import mock
+ 
+ import pytest
+ 
++import click
+ import click._termui_impl
+ from click._compat import WIN
+ 
+@@ -374,6 +377,71 @@ def test_getchar_windows_exceptions(runner, monkeypatch, key_char, exc):
+         click.getchar()
+ 
+ 
++def test_edit_isolate_env():
++    # Set up some sensitive and non-sensitive environment variables
++    test_env = {
++        "PATH": "/usr/bin",
++        "HOME": "/home/user",
++        "MY_API_KEY": "secret-key",
++        "DB_PASSWORD": "password123",
++        "AUTH_TOKEN": "token123",
++        "SAFE_VAR": "safe-value",
++    }
++
++    with mock.patch.dict(os.environ, test_env, clear=True):
++        with mock.patch("subprocess.Popen") as mock_popen:
++            mock_popen.return_value.wait.return_value = 0
++
++            # Case 1: isolate_env=False (default)
++            click.edit(filename="test.txt")
++            args, kwargs = mock_popen.call_args
++            assert kwargs.get("env") is None
++
++            # Case 2: isolate_env=True
++            click.edit(filename="test.txt", isolate_env=True)
++            args, kwargs = mock_popen.call_args
++            passed_env = kwargs.get("env")
++            assert passed_env is not None
++            assert "PATH" in passed_env
++            assert "HOME" in passed_env
++            assert "MY_API_KEY" not in passed_env
++            assert "DB_PASSWORD" not in passed_env
++            assert "AUTH_TOKEN" not in passed_env
++            assert "SAFE_VAR" in passed_env
++
++            # Case 3: isolate_env=True and custom env
++            click.edit(
++                filename="test.txt",
++                isolate_env=True,
++                env={"SENSITIVE_KEY": "should-stay"},
++            )
++            args, kwargs = mock_popen.call_args
++            passed_env = kwargs.get("env")
++            assert passed_env is not None
++            assert passed_env["SENSITIVE_KEY"] == "should-stay"
++            assert "MY_API_KEY" not in passed_env
++
++
++def test_edit_isolate_env_preserve_windows():
++    # Only run on simulated windows
++    test_env = {
++        "PATH": "/usr/bin",
++        "SYSTEMROOT": "C:\\Windows",
++        "USERNAME": "user",
++        "SECRET_VAL": "hush",
++    }
++
++    with mock.patch("click._termui_impl.WIN", True):
++        with mock.patch.dict(os.environ, test_env, clear=True):
++            with mock.patch("subprocess.Popen") as mock_popen:
++                mock_popen.return_value.wait.return_value = 0
++                click.edit(filename="test.txt", isolate_env=True)
++                passed_env = mock_popen.call_args[1].get("env")
++                assert "SYSTEMROOT" in passed_env
++                assert "USERNAME" in passed_env
++                assert "SECRET_VAL" not in passed_env
++
++
+ @pytest.mark.skipif(platform.system() == "Windows", reason="No sed on Windows.")
+ def test_fast_edit(runner):
+     result = click.edit("a\nb", editor="sed -i~ 's/$/Test/'")

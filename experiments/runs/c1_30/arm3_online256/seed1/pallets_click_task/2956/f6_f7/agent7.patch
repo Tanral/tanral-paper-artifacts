@@ -1,0 +1,230 @@
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..e6c522c 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -2548,6 +2548,7 @@ class Option(Parameter):
+         hidden: bool = False,
+         show_choices: bool = True,
+         show_envvar: bool = False,
++        conflicts_with: cabc.Sequence[str] | None = None,
+         deprecated: bool | str = False,
+         **attrs: t.Any,
+     ) -> None:
+@@ -2636,6 +2637,7 @@ class Option(Parameter):
+         self.show_default = show_default
+         self.show_choices = show_choices
+         self.show_envvar = show_envvar
++        self.conflicts_with = list(conflicts_with or [])
+ 
+         if __debug__:
+             if deprecated and prompt:
+@@ -2671,9 +2673,69 @@ class Option(Parameter):
+             flag_value=self.flag_value,
+             count=self.count,
+             hidden=self.hidden,
++            conflicts_with=self.conflicts_with,
+         )
+         return info_dict
+ 
++    def handle_parse_result(
++        self, ctx: Context, opts: cabc.Mapping[str, t.Any], args: list[str]
++    ) -> tuple[t.Any, list[str]]:
++        value, args = super().handle_parse_result(ctx, opts, args)
++
++        if ctx.resilient_parsing:
++            return value, args
++
++        source = ctx.get_parameter_source(self.name)
++
++        if source not in (ParameterSource.COMMANDLINE, ParameterSource.PROMPT):
++            return value, args
++
++        # Check if this option conflicts with other options.
++        for other_name in self.conflicts_with:
++            other_source = ctx.get_parameter_source(other_name)
++
++            if (
++                other_name in opts
++                or other_source in (ParameterSource.COMMANDLINE, ParameterSource.PROMPT)
++            ):
++                other_param = next(p for p in ctx.command.params if p.name == other_name)
++                raise UsageError(
++                    _(
++                        "Option {option1} cannot be used together with"
++                        " {option2}."
++                    ).format(
++                        option1=self.get_error_hint(ctx),
++                        option2=other_param.get_error_hint(ctx),
++                    ),
++                    ctx=ctx,
++                )
++
++        # Check if other options conflict with this option.
++        for param in ctx.command.params:
++            if (
++                param is not self
++                and isinstance(param, Option)
++                and self.name in param.conflicts_with
++            ):
++                other_source = ctx.get_parameter_source(param.name)
++
++                if (
++                    param.name in opts
++                    or other_source in (ParameterSource.COMMANDLINE, ParameterSource.PROMPT)
++                ):
++                    raise UsageError(
++                        _(
++                            "Option {option1} cannot be used together with"
++                            " {option2}."
++                        ).format(
++                            option1=self.get_error_hint(ctx),
++                            option2=param.get_error_hint(ctx),
++                        ),
++                        ctx=ctx,
++                    )
++
++        return value, args
++
+     def get_error_hint(self, ctx: Context) -> str:
+         result = super().get_error_hint(ctx)
+         if self.show_envvar:
+diff --git a/src/click/types.py b/src/click/types.py
+index 684cb3b..a013ab2 100644
+--- a/src/click/types.py
++++ b/src/click/types.py
+@@ -1163,3 +1163,4 @@ class OptionHelpExtra(t.TypedDict, total=False):
+     default: str
+     range: str
+     required: str
++    conflicts_with: cabc.Sequence[str]
+diff --git a/tests/test_conflicts_with.py b/tests/test_conflicts_with.py
+new file mode 100644
+index 0000000..af32d57
+--- /dev/null
++++ b/tests/test_conflicts_with.py
+@@ -0,0 +1,97 @@
++import click
++import pytest
++from click.testing import CliRunner
++
++def test_conflicts_with_basic():
++    @click.command()
++    @click.option("--a", conflicts_with=["b"])
++    @click.option("--b", conflicts_with=["a"])
++    def cli(a, b):
++        click.echo(f"a={a}, b={b}")
++
++    runner = CliRunner()
++    
++    # Only a
++    result = runner.invoke(cli, ["--a", "1"])
++    assert result.exit_code == 0
++    assert "a=1, b=None" in result.output
++
++    # Only b
++    result = runner.invoke(cli, ["--b", "2"])
++    assert result.exit_code == 0
++    assert "a=None, b=2" in result.output
++
++    # Both
++    result = runner.invoke(cli, ["--a", "1", "--b", "2"])
++    assert result.exit_code != 0
++    assert "Option '--a' cannot be used together with '--b'." in result.output
++
++def test_conflicts_with_one_way():
++    @click.command()
++    @click.option("--a", conflicts_with=["b"])
++    @click.option("--b")
++    def cli(a, b):
++        click.echo(f"a={a}, b={b}")
++
++    runner = CliRunner()
++    
++    result = runner.invoke(cli, ["--a", "1", "--b", "2"])
++    assert result.exit_code != 0
++    # Here --a is processed first, it doesn't see --b in ctx.sources yet, but it should see it in opts
++    # or if --b is processed first, it doesn't have conflicts_with.
++    # Actually, in my implementation, handle_parse_result checks if other_name in opts.
++    assert "Option '--a' cannot be used together with '--b'." in result.output
++
++def test_conflicts_with_multiple():
++    @click.command()
++    @click.option("--json", is_flag=True, conflicts_with=["xml", "yaml"])
++    @click.option("--xml", is_flag=True, conflicts_with=["json", "yaml"])
++    @click.option("--yaml", is_flag=True, conflicts_with=["json", "xml"])
++    def cli(json, xml, yaml):
++        pass
++
++    runner = CliRunner()
++    result = runner.invoke(cli, ["--json", "--xml"])
++    assert result.exit_code != 0
++    assert "Option '--json' cannot be used together with '--xml'." in result.output
++
++def test_conflicts_with_source_handling():
++    @click.command()
++    @click.option("--a", conflicts_with=["b"])
++    @click.option("--b", envvar="B_VAR")
++    def cli(a, b):
++        click.echo(f"a={a}, b={b}")
++
++    runner = CliRunner()
++    
++    # a on command line, b via env var -> should NOT conflict
++    result = runner.invoke(cli, ["--a", "1"], env={"B_VAR": "2"})
++    assert result.exit_code == 0
++    assert "a=1, b=2" in result.output
++
++    # both on command line -> should conflict
++    result = runner.invoke(cli, ["--a", "1", "--b", "2"])
++    assert result.exit_code != 0
++
++def test_conflicts_with_prompt():
++    @click.command()
++    @click.option("--a", conflicts_with=["b"])
++    @click.option("--b", prompt=True)
++    def cli(a, b):
++        click.echo(f"a={a}, b={b}")
++
++    runner = CliRunner()
++    
++    # a on command line, b prompted
++    result = runner.invoke(cli, ["--a", "1"], input="2\n")
++    assert result.exit_code != 0
++    assert "Option '--b' cannot be used together with '--a'." in result.output
++
++def test_to_info_dict():
++    opt = click.Option(["--a"], conflicts_with=["b"])
++    info = opt.to_info_dict()
++    assert info["conflicts_with"] == ["b"]
++
++    opt2 = click.Option(["--b"])
++    info2 = opt2.to_info_dict()
++    assert info2["conflicts_with"] == []
+diff --git a/tests/test_info_dict.py b/tests/test_info_dict.py
+index 20fe68c..a62646f 100644
+--- a/tests/test_info_dict.py
++++ b/tests/test_info_dict.py
+@@ -25,6 +25,7 @@ HELP_OPTION = (
+         "flag_value": True,
+         "count": False,
+         "hidden": False,
++        "conflicts_with": [],
+     },
+ )
+ NAME_ARGUMENT = (
+@@ -61,6 +62,7 @@ NUMBER_OPTION = (
+         "flag_value": None,
+         "count": False,
+         "hidden": False,
++        "conflicts_with": [],
+     },
+ )
+ HELLO_COMMAND = (
+@@ -202,6 +204,7 @@ HELLO_GROUP = (
+                 "flag_value": True,
+                 "count": False,
+                 "hidden": False,
++                "conflicts_with": [],
+             },
+             id="Flag Option",
+         ),

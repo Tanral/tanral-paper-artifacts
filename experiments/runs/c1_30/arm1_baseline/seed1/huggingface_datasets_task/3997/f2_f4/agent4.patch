@@ -1,0 +1,154 @@
+diff --git a/repro_update.py b/repro_update.py
+new file mode 100644
+index 000000000..6a65df959
+--- /dev/null
++++ b/repro_update.py
+@@ -0,0 +1,40 @@
++import json
++from datasets import Features, Value, ClassLabel
++
++def test_update_json():
++    features = Features({"a": Value("int64")})
++    # Use valid JSON for Features
++    json_str = '{"b": {"dtype": "string", "_type": "Value"}, "c": {"num_classes": 2, "_type": "ClassLabel"}}'
++    
++    print("Testing update with JSON string...")
++    features.update(json_str)
++    print(f"Features after JSON update: {features}")
++    # Verify it was parsed and generated properly if we wanted, 
++    # but Features.update just puts the dicts in if they are not already Feature objects.
++    # To get actual Feature objects, one should use Features.from_dict or the update should call generate_from_dict.
++    
++    # Let's see if Features.update SHOULD call generate_from_dict
++    
++def test_update_with_generate():
++    features = Features({"a": Value("int64")})
++    json_obj = {"b": {"dtype": "string", "_type": "Value"}}
++    features.update(json_obj)
++    print(f"Feature 'b' type: {type(features['b'])}")
++
++if __name__ == "__main__":
++    test_update_json()
++    test_update_with_generate()
++
++
++    # Demonstrating current behavior where __setitem__ is called for each key
++    features = Features({"a": Value("int64")})
++    new_features = {"b": Value("string"), "c": ClassLabel(num_classes=2)}
++    
++    print("\nTesting batch update...")
++    features.update(new_features)
++    print(f"Features after batch update: {features}")
++    print(f"Column requires decoding: {features._column_requires_decoding}")
++
++if __name__ == "__main__":
++    test_update_json()
++    test_update_batch()
+diff --git a/repro_update_v2.py b/repro_update_v2.py
+new file mode 100644
+index 000000000..b4b461226
+--- /dev/null
++++ b/repro_update_v2.py
+@@ -0,0 +1,24 @@
++import json
++from datasets import Features, Value, ClassLabel
++
++def test_update_json():
++    features = Features({"a": Value("int64")})
++    json_str = '{"b": {"dtype": "string", "_type": "Value"}, "c": {"num_classes": 2, "_type": "ClassLabel"}}'
++    
++    print("Testing update with JSON string...")
++    features.update(json_str)
++    print(f"Features after JSON update: {features}")
++    assert isinstance(features["b"], Value)
++    assert isinstance(features["c"], ClassLabel)
++
++def test_update_with_generate():
++    features = Features({"a": Value("int64")})
++    json_obj = {"b": {"dtype": "string", "_type": "Value"}}
++    features.update(json_obj)
++    print(f"Feature 'b' type: {type(features['b'])}")
++    assert isinstance(features["b"], Value)
++
++if __name__ == "__main__":
++    test_update_json()
++    test_update_with_generate()
++    print("All tests passed!")
+diff --git a/src/datasets/features/features.py b/src/datasets/features/features.py
+index 6a0da6401..cbd30a409 100644
+--- a/src/datasets/features/features.py
++++ b/src/datasets/features/features.py
+@@ -19,7 +19,7 @@ import json
+ import re
+ import sys
+ from collections.abc import Iterable
+-from dataclasses import InitVar, _asdict_inner, dataclass, field, fields
++from dataclasses import InitVar, _asdict_inner, dataclass, field, fields, is_dataclass
+ from functools import reduce
+ from operator import mul
+ from typing import Any, ClassVar, Dict, List, Optional
+@@ -1103,8 +1103,10 @@ def generate_from_dict(obj: Any):
+     if isinstance(obj, list):
+         return [generate_from_dict(value) for value in obj]
+     # Otherwise we have a dict or a dataclass
+-    if "_type" not in obj or isinstance(obj["_type"], dict):
+-        return {key: generate_from_dict(value) for key, value in obj.items()}
++    if not isinstance(obj, dict) or "_type" not in obj or isinstance(obj["_type"], dict):
++        if isinstance(obj, dict):
++            return {key: generate_from_dict(value) for key, value in obj.items()}
++        return obj
+     class_type = globals()[obj.pop("_type")]
+ 
+     if class_type == Sequence:
+@@ -1189,11 +1191,11 @@ def require_decoding(feature: FeatureType, ignore_decode_attribute: bool = False
+         :obj:`bool`
+     """
+     if isinstance(feature, dict):
+-        return any(require_decoding(f) for f in feature.values())
++        return any(require_decoding(f, ignore_decode_attribute=ignore_decode_attribute) for f in feature.values())
+     elif isinstance(feature, (list, tuple)):
+-        return require_decoding(feature[0])
++        return require_decoding(feature[0], ignore_decode_attribute=ignore_decode_attribute)
+     elif isinstance(feature, Sequence):
+-        return require_decoding(feature.feature)
++        return require_decoding(feature.feature, ignore_decode_attribute=ignore_decode_attribute)
+     else:
+         return hasattr(feature, "decode_example") and (feature.decode if not ignore_decode_attribute else True)
+ 
+@@ -1231,11 +1233,12 @@ class Features(dict):
+         - :class:`datasets.Translation` and :class:`datasets.TranslationVariableLanguages`, the two features specific to Machine Translation
+     """
+ 
++    def _update_column_requires_decoding(self):
++        self._column_requires_decoding = {col: require_decoding(feature) for col, feature in self.items()}
++
+     def __init__(self, *args, **kwargs):
+         super().__init__(*args, **kwargs)
+-        self._column_requires_decoding: Dict[str, bool] = {
+-            col: require_decoding(feature) for col, feature in self.items()
+-        }
++        self._update_column_requires_decoding()
+ 
+     def __setitem__(self, column_name: str, feature: FeatureType):
+         super().__setitem__(column_name, feature)
+@@ -1246,14 +1249,17 @@ class Features(dict):
+         del self._column_requires_decoding[column_name]
+ 
+     def update(self, iterable, **kwds):
++        if isinstance(iterable, str):
++            iterable = json.loads(iterable)
+         if hasattr(iterable, "keys"):
+             for key in iterable.keys():
+-                self[key] = iterable[key]
++                super().__setitem__(key, generate_from_dict(iterable[key]))
+         else:
+             for key, value in iterable:
+-                self[key] = value
++                super().__setitem__(key, generate_from_dict(value))
+         for key in kwds:
+-            self[key] = kwds[key]
++            super().__setitem__(key, generate_from_dict(kwds[key]))
++        self._update_column_requires_decoding()
+ 
+     def __reduce__(self):
+         return Features, (dict(self),)

@@ -1,0 +1,105 @@
+diff --git a/mux.go b/mux.go
+index 56fa4d2..aa268ce 100644
+--- a/mux.go
++++ b/mux.go
+@@ -107,29 +107,35 @@ func (mx *Mux) Use(middlewares ...func(http.Handler) http.Handler) {
+ // Handle adds the route `pattern` that matches any http method to
+ // execute the `handler` http.Handler.
+ func (mx *Mux) Handle(pattern string, handler http.Handler) {
+-	parts := strings.SplitN(pattern, " ", 2)
+-	if len(parts) == 2 {
+-		methodStr := strings.ToUpper(parts[0])
+-		path := parts[1]
+-
+-		method, ok := methodMap[methodStr]
+-		if !ok {
+-			panic("chi: invalid HTTP method specified in pattern: " + methodStr)
+-		}
+-
++	if method, path, ok := mx.parseMethodPattern(pattern); ok {
+ 		mx.handle(method, path, handler)
+ 		return
+ 	}
+-
+ 	mx.handle(mALL, pattern, handler)
+ }
+ 
+ // HandleFunc adds the route `pattern` that matches any http method to
+ // execute the `handlerFn` http.HandlerFunc.
+ func (mx *Mux) HandleFunc(pattern string, handlerFn http.HandlerFunc) {
++	if method, path, ok := mx.parseMethodPattern(pattern); ok {
++		mx.handle(method, path, handlerFn)
++		return
++	}
+ 	mx.handle(mALL, pattern, handlerFn)
+ }
+ 
++func (mx *Mux) parseMethodPattern(pattern string) (methodTyp, string, bool) {
++	parts := strings.SplitN(pattern, " ", 2)
++	if len(parts) == 2 && (len(parts[1]) > 0 && parts[1][0] == '/') {
++		methodStr := strings.ToUpper(parts[0])
++		if method, ok := methodMap[methodStr]; ok {
++			return method, parts[1], true
++		}
++		panic("chi: invalid HTTP method specified in pattern: " + methodStr)
++	}
++	return mALL, pattern, false
++}
++
+ // Method adds the route `pattern` that matches `method` http method to
+ // execute the `handler` http.Handler.
+ func (mx *Mux) Method(method, pattern string, handler http.Handler) {
+diff --git a/mux_test.go b/mux_test.go
+index 9190cb5..2c6660a 100644
+--- a/mux_test.go
++++ b/mux_test.go
+@@ -1923,3 +1923,49 @@ func BenchmarkMux(b *testing.B) {
+ 		})
+ 	}
+ }
++
++func TestMethodPathPatterns(t *testing.T) {
++	// Register a custom method to test custom method support and aliases
++	RegisterMethod("DEL")
++
++	r := NewRouter()
++	r.Handle("GET /handle/*", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("handle prefix"))
++	}))
++	r.HandleFunc("GET /handlefunc/*", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("handlefunc prefix"))
++	})
++	r.HandleFunc("DEL /del-alias", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("delete alias"))
++	})
++	r.HandleFunc("get /case", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("case-insensitive"))
++	})
++
++	tests := []struct {
++		method string
++		path   string
++		expect string
++		code   int
++	}{
++		{"GET", "/handle/anything", "handle prefix", http.StatusOK},
++		{"GET", "/handle/", "handle prefix", http.StatusOK},
++		{"GET", "/handlefunc/anything", "handlefunc prefix", http.StatusOK},
++		{"GET", "/handlefunc/", "handlefunc prefix", http.StatusOK},
++		{"DEL", "/del-alias", "delete alias", http.StatusOK},
++		{"GET", "/case", "case-insensitive", http.StatusOK},
++	}
++
++	for _, tt := range tests {
++		w := httptest.NewRecorder()
++		req, _ := http.NewRequest(tt.method, tt.path, nil)
++		r.ServeHTTP(w, req)
++		if w.Code != tt.code {
++			t.Errorf("%s %s: expected code %d, got %d", tt.method, tt.path, tt.code, w.Code)
++		}
++		if w.Body.String() != tt.expect {
++			t.Errorf("%s %s: expected body %q, got %q", tt.method, tt.path, tt.expect, w.Body.String())
++		}
++	}
++}
++

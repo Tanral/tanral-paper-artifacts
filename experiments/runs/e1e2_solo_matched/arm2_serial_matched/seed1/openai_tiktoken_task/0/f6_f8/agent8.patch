@@ -1,0 +1,190 @@
+diff --git a/tiktoken/core.py b/tiktoken/core.py
+index 6bc9736..573e180 100644
+--- a/tiktoken/core.py
++++ b/tiktoken/core.py
+@@ -2,7 +2,7 @@ from __future__ import annotations
+ 
+ import functools
+ from concurrent.futures import ThreadPoolExecutor
+-from typing import TYPE_CHECKING, AbstractSet, Collection, Literal, NoReturn, Sequence
++from typing import TYPE_CHECKING, AbstractSet, Collection, Literal, NoReturn, Sequence, Callable, Iterable
+ 
+ import regex
+ 
+@@ -60,7 +60,25 @@ class Encoding:
+     # Encoding
+     # ====================
+ 
+-    def encode_ordinary(self, text: str) -> list[int]:
++    def _apply_transformers(
++        self,
++        text: str,
++        transformers: Callable[[str], str] | Iterable[Callable[[str], str]] | None,
++    ) -> str:
++        if transformers is None:
++            return text
++        if callable(transformers):
++            return transformers(text)
++        for transformer in transformers:
++            text = transformer(text)
++        return text
++
++    def encode_ordinary(
++        self,
++        text: str,
++        *,
++        transformers: Callable[[str], str] | Iterable[Callable[[str], str]] | None = None,
++    ) -> list[int]:
+         """Encodes a string into tokens, ignoring special tokens.
+ 
+         This is equivalent to `encode(text, disallowed_special=())` (but slightly faster).
+@@ -69,6 +87,7 @@ class Encoding:
+         >>> enc.encode_ordinary("hello world")
+         [31373, 995]
+         """
++        text = self._apply_transformers(text, transformers)
+         try:
+             return self._core_bpe.encode_ordinary(text)
+         except UnicodeEncodeError:
+@@ -82,7 +101,9 @@ class Encoding:
+         *,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+-    ) -> list[int]:
++        transformers: Callable[[str], str] | Iterable[Callable[[str], str]] | None = None,
++        return_repeated_pattern: bool = False,
++    ) -> list[int] | tuple[list[int], dict[tuple[int, int], int]]:
+         """Encodes a string into tokens.
+ 
+         Special tokens are artificial tokens used to unlock capabilities from a model,
+@@ -97,6 +118,11 @@ class Encoding:
+         - Setting `allowed_special` to "all" will cause this function to treat all text
+           corresponding to special tokens to be encoded as special tokens.
+ 
++        A list of transformers can be passed to be applied to the text before encoding.
++
++        When `return_repeated_pattern` is True, it returns both the tokens and a dictionary 
++        of the top 3 most frequent adjacent token pairs.
++
+         ```
+         >>> enc.encode("hello world")
+         [31373, 995]
+@@ -110,6 +136,7 @@ class Encoding:
+         [27, 91, 437, 1659, 5239, 91, 29]
+         ```
+         """
++        text = self._apply_transformers(text, transformers)
+         if allowed_special == "all":
+             allowed_special = self.special_tokens_set
+         if disallowed_special == "all":
+@@ -121,7 +148,7 @@ class Encoding:
+                 raise_disallowed_special_token(match.group())
+ 
+         try:
+-            return self._core_bpe.encode(text, allowed_special)
++            tokens = self._core_bpe.encode(text, allowed_special)
+         except UnicodeEncodeError:
+             # BPE operates on bytes, but the regex operates on unicode. If we pass a str that is
+             # invalid UTF-8 to Rust, it will rightfully complain. Here we do a quick and dirty
+@@ -130,7 +157,11 @@ class Encoding:
+             # string, but given that this is input we want to support, maybe that's okay.
+             # Also we use errors="replace" to handle weird things like lone surrogates.
+             text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+-            return self._core_bpe.encode(text, allowed_special)
++            tokens = self._core_bpe.encode(text, allowed_special)
++
++        if return_repeated_pattern:
++            return tokens, self._get_repeated_patterns(tokens)
++        return tokens
+ 
+     def encode_to_numpy(
+         self,
+@@ -138,11 +169,13 @@ class Encoding:
+         *,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
++        transformers: Callable[[str], str] | Iterable[Callable[[str], str]] | None = None,
+     ) -> npt.NDArray[np.uint32]:
+         """Encodes a string into tokens, returning a numpy array.
+ 
+         Avoids the overhead of copying the token buffer into a Python list.
+         """
++        text = self._apply_transformers(text, transformers)
+         if allowed_special == "all":
+             allowed_special = self.special_tokens_set
+         if disallowed_special == "all":
+@@ -158,7 +191,13 @@ class Encoding:
+         buffer = self._core_bpe.encode_to_tiktoken_buffer(text, self.special_tokens_set)
+         return np.frombuffer(buffer, dtype=np.uint32)
+ 
+-    def encode_ordinary_batch(self, text: list[str], *, num_threads: int = 8) -> list[list[int]]:
++    def encode_ordinary_batch(
++        self,
++        text: list[str],
++        *,
++        num_threads: int = 8,
++        transformers: Callable[[str], str] | Iterable[Callable[[str], str]] | None = None,
++    ) -> list[list[int]]:
+         """Encodes a list of strings into tokens, in parallel, ignoring special tokens.
+ 
+         This is equivalent to `encode_batch(text, disallowed_special=())` (but slightly faster).
+@@ -168,7 +207,7 @@ class Encoding:
+         [[31373, 995], [11274, 16390, 995]]
+         ```
+         """
+-        encoder = functools.partial(self.encode_ordinary)
++        encoder = functools.partial(self.encode_ordinary, transformers=transformers)
+         with ThreadPoolExecutor(num_threads) as e:
+             return list(e.map(encoder, text))
+ 
+@@ -179,6 +218,7 @@ class Encoding:
+         num_threads: int = 8,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
++        transformers: Callable[[str], str] | Iterable[Callable[[str], str]] | None = None,
+     ) -> list[list[int]]:
+         """Encodes a list of strings into tokens, in parallel.
+ 
+@@ -197,7 +237,10 @@ class Encoding:
+             disallowed_special = frozenset(disallowed_special)
+ 
+         encoder = functools.partial(
+-            self.encode, allowed_special=allowed_special, disallowed_special=disallowed_special
++            self.encode,
++            allowed_special=allowed_special,
++            disallowed_special=disallowed_special,
++            transformers=transformers,
+         )
+         with ThreadPoolExecutor(num_threads) as e:
+             return list(e.map(encoder, text))
+@@ -208,6 +251,7 @@ class Encoding:
+         *,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
++        transformers: Callable[[str], str] | Iterable[Callable[[str], str]] | None = None,
+     ) -> tuple[list[int], list[list[int]]]:
+         """Encodes a string into stable tokens and possible completion sequences.
+ 
+@@ -227,6 +271,7 @@ class Encoding:
+         >>> assert all(enc.decode_bytes(stable_tokens + seq).startswith(text.encode()) for seq in completions)
+         ```
+         """
++        text = self._apply_transformers(text, transformers)
+         if allowed_special == "all":
+             allowed_special = self.special_tokens_set
+         if disallowed_special == "all":
+@@ -305,6 +350,14 @@ class Encoding:
+         [b'hello', b' world']
+         """
+         return [self.decode_single_token_bytes(token) for token in tokens]
++    
++    def _get_repeated_patterns(self, tokens: list[int]) -> dict[tuple[int, int], int]:
++        counts = {}
++        for i in range(len(tokens) - 1):
++            pair = (tokens[i], tokens[i+1])
++            counts[pair] = counts.get(pair, 0) + 1
++        return dict(sorted(counts.items(), key=lambda x: x[1], reverse=True)[:3])
++
+ 
+     def decode_with_offsets(self, tokens: Sequence[int]) -> tuple[str, list[int]]:
+         """Decodes a list of tokens into a string and a list of offsets.

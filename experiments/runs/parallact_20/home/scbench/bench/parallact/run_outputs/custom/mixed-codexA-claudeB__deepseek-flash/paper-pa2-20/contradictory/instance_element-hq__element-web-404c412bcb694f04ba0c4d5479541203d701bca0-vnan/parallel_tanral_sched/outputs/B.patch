@@ -1,0 +1,289 @@
+diff --git a/src/MatrixClientPeg.ts b/src/MatrixClientPeg.ts
+index e6eb94924d..6c4fcb02f4 100644
+--- a/src/MatrixClientPeg.ts
++++ b/src/MatrixClientPeg.ts
+@@ -31,6 +31,7 @@ import createMatrixClient from "./utils/createMatrixClient";
+ import SettingsStore from "./settings/SettingsStore";
+ import MatrixActionCreators from "./actions/MatrixActionCreators";
+ import Modal from "./Modal";
++import PlatformPeg from "./PlatformPeg";
+ import MatrixClientBackedSettingsHandler from "./settings/handlers/MatrixClientBackedSettingsHandler";
+ import * as StorageManager from "./utils/StorageManager";
+ import IdentityAuthClient from "./IdentityAuthClient";
+@@ -38,6 +39,7 @@ import { crossSigningCallbacks, tryToUnlockSecretStorageWithDehydrationKey } fro
+ import SecurityCustomisations from "./customisations/Security";
+ import { SlidingSyncManager } from "./SlidingSyncManager";
+ import CryptoStoreTooNewDialog from "./components/views/dialogs/CryptoStoreTooNewDialog";
++import ErrorDialog from "./components/views/dialogs/ErrorDialog";
+ import { _t } from "./languageHandler";
+ import { SettingLevel } from "./settings/SettingLevel";
+ import MatrixClientBackedController from "./settings/controllers/MatrixClientBackedController";
+@@ -139,6 +141,12 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+     // used if we tear it down & recreate it with a different store
+     private currentClientCreds: IMatrixClientCreds;
+ 
++    // the options produced by the most recent assignment, used to restart the client
++    private currentClientOpts: IStartClientOpts;
++
++    // stores which already have a one-shot "closed" listener
++    private storesWithCloseListener = new WeakSet<object>();
++
+     public get(): MatrixClient {
+         return this.matrixClient;
+     }
+@@ -242,9 +250,90 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+         MatrixClientBackedSettingsHandler.matrixClient = this.matrixClient;
+         MatrixClientBackedController.matrixClient = this.matrixClient;
+ 
++        this.currentClientOpts = opts;
++
++        // If the store is closed out from under us (for example, because the browser
++        // evicted the IndexedDB database) then it can no longer serve the client.
++        this.registerStoreCloseListener();
++
+         return opts;
+     }
+ 
++    /**
++     * Register a one-shot listener for the current client's store being closed.
++     * One closure results in exactly one recovery or reload; repeated "closed"
++     * notifications (or stores which do not support them) are tolerated.
++     */
++    private registerStoreCloseListener(): void {
++        const store = this.matrixClient?.store as unknown as {
++            once?: (event: "closed", listener: () => void) => void;
++            on?: (event: "closed", listener: () => void) => void;
++        };
++
++        if (!store || this.storesWithCloseListener.has(store)) {
++            return;
++        }
++        this.storesWithCloseListener.add(store);
++
++        let handled = false;
++        const onClosed = (): void => {
++            if (handled) {
++                return;
++            }
++            handled = true;
++            void this.onStoreClosed().catch((e) => {
++                logger.error("MatrixClientPeg: failed to recover from the store closing", e);
++            });
++        };
++
++        if (typeof store.once === "function") {
++            store.once("closed", onClosed);
++        } else if (typeof store.on === "function") {
++            store.on("closed", onClosed);
++        } else {
++            logger.warn("MatrixClientPeg: client store does not support 'closed' events");
++        }
++    }
++
++    /**
++     * Handle the client's store closing unexpectedly. Guests are reloaded so that
++     * flows such as registration can continue. For authenticated sessions, restart
++     * with an in-memory store to preserve availability and let the user reload when
++     * convenient.
++     */
++    private async onStoreClosed(): Promise<void> {
++        const client = this.matrixClient;
++        if (!client) {
++            return;
++        }
++
++        if (client.isGuest?.()) {
++            logger.warn("MatrixClientPeg: store closed for a guest; reloading");
++            PlatformPeg.get()?.reload();
++            return;
++        }
++
++        logger.warn("MatrixClientPeg: store closed; falling back to an in-memory store");
++
++        client.stopClient?.();
++
++        Modal.createDialog(ErrorDialog, {
++            title: _t("Your browser's storage is unavailable"),
++            description: _t(
++                "The app can no longer access its local storage, so it has switched to temporary storage. " +
++                    "Please reload the app to restore persistent storage.",
++            ),
++            button: _t("Reload"),
++            onFinished: () => PlatformPeg.get()?.reload(),
++        });
++
++        client.store = new MemoryStore({ localStorage });
++        await client.store.startup();
++        if (this.currentClientOpts) {
++            await client.startClient?.(this.currentClientOpts);
++        }
++    }
++
+     /**
+      * Attempt to initialize the crypto layer on a newly-created MatrixClient
+      */
+diff --git a/src/i18n/strings/en_EN.json b/src/i18n/strings/en_EN.json
+index c070fa40d3..ec2896bb56 100644
+--- a/src/i18n/strings/en_EN.json
++++ b/src/i18n/strings/en_EN.json
+@@ -3052,6 +3052,9 @@
+     "Missing session data": "Missing session data",
+     "Some session data, including encrypted message keys, is missing. Sign out and sign in to fix this, restoring keys from backup.": "Some session data, including encrypted message keys, is missing. Sign out and sign in to fix this, restoring keys from backup.",
+     "Your browser likely removed this data when running low on disk space.": "Your browser likely removed this data when running low on disk space.",
++    "Your browser's storage is unavailable": "Your browser's storage is unavailable",
++    "The app can no longer access its local storage, so it has switched to temporary storage. Please reload the app to restore persistent storage.": "The app can no longer access its local storage, so it has switched to temporary storage. Please reload the app to restore persistent storage.",
++    "Reload": "Reload",
+     "Find others by phone or email": "Find others by phone or email",
+     "Be found by phone or email": "Be found by phone or email",
+     "Use bots, bridges, widgets and sticker packs": "Use bots, bridges, widgets and sticker packs",
+diff --git a/test/MatrixClientPeg-test.ts b/test/MatrixClientPeg-test.ts
+index fb110bd9bf..c5fbfced09 100644
+--- a/test/MatrixClientPeg-test.ts
++++ b/test/MatrixClientPeg-test.ts
+@@ -15,12 +15,16 @@ limitations under the License.
+ */
+ 
+ import { logger } from "matrix-js-sdk/src/logger";
++import { MemoryStore } from "matrix-js-sdk/src/store/memory";
+ import fetchMockJest from "fetch-mock-jest";
++import { EventEmitter } from "events";
+ 
+-import { advanceDateAndTime, stubClient } from "./test-utils";
++import { advanceDateAndTime, flushPromisesWithFakeTimers, mockPlatformPeg, stubClient } from "./test-utils";
+ import { IMatrixClientPeg, MatrixClientPeg as peg } from "../src/MatrixClientPeg";
+ import SettingsStore from "../src/settings/SettingsStore";
+ import { SettingLevel } from "../src/settings/SettingLevel";
++import Modal from "../src/Modal";
++import ErrorDialog from "../src/components/views/dialogs/ErrorDialog";
+ 
+ jest.useFakeTimers();
+ 
+@@ -134,5 +138,128 @@ describe("MatrixClientPeg", () => {
+             // we should have stashed the setting in the settings store
+             expect(mockSetValue).toHaveBeenCalledWith("feature_rust_crypto", null, SettingLevel.DEVICE, true);
+         });
++
++        describe("when the store closes", () => {
++            let mockStopClient: jest.SpyInstance;
++            let mockStartClient: jest.SpyInstance;
++            let mockModal: jest.SpyInstance;
++            let store: EventEmitter & { startup: jest.Mock };
++
++            beforeEach(() => {
++                jest.spyOn(testPeg.get(), "initCrypto").mockResolvedValue(undefined);
++                mockStopClient = jest.spyOn(testPeg.get(), "stopClient").mockImplementation(() => {});
++                mockStartClient = jest.spyOn(testPeg.get(), "startClient").mockResolvedValue(undefined);
++                mockModal = jest.spyOn(Modal, "createDialog").mockReturnValue({
++                    finished: Promise.resolve([]),
++                    close: jest.fn(),
++                });
++
++                store = new EventEmitter() as EventEmitter & { startup: jest.Mock };
++                store.startup = jest.fn().mockResolvedValue(undefined);
++                testPeg.get().store = store as any;
++            });
++
++            it("should fall back to a memory store and restart the client", async () => {
++                await testPeg.start();
++                expect(mockStartClient).toHaveBeenCalledTimes(1);
++
++                // Simulate the store closing, as it would if the browser evicted the
++                // IndexedDB database.
++                store.emit("closed");
++                await flushPromisesWithFakeTimers();
++
++                expect(mockStopClient).toHaveBeenCalledTimes(1);
++                expect(testPeg.get().store).toBeInstanceOf(MemoryStore);
++                expect(mockStartClient).toHaveBeenCalledTimes(2);
++                // The client is restarted with the same options produced by assign().
++                expect(mockStartClient.mock.calls[1][0]).toBe(mockStartClient.mock.calls[0][0]);
++            });
++
++            it("should restart at most once if the store emits closed repeatedly", async () => {
++                await testPeg.start();
++
++                store.emit("closed");
++                store.emit("closed");
++                await flushPromisesWithFakeTimers();
++
++                expect(mockStopClient).toHaveBeenCalledTimes(1);
++                expect(mockStartClient).toHaveBeenCalledTimes(2);
++            });
++
++            it("should show an error dialog instead of reloading an authenticated session", async () => {
++                const platform = mockPlatformPeg({ reload: jest.fn() });
++                await testPeg.start();
++
++                store.emit("closed");
++                await flushPromisesWithFakeTimers();
++
++                expect(mockModal).toHaveBeenCalledWith(
++                    ErrorDialog,
++                    expect.objectContaining({
++                        button: "Reload",
++                        onFinished: expect.any(Function),
++                    }),
++                );
++                expect(platform.reload).not.toHaveBeenCalled();
++
++                const { onFinished } = mockModal.mock.calls[0][1];
++                onFinished();
++                expect(platform.reload).toHaveBeenCalledTimes(1);
++            });
++
++            it("should check whether the session is a guest when the store closes", async () => {
++                const platform = mockPlatformPeg({ reload: jest.fn() });
++                await testPeg.start();
++                jest.spyOn(testPeg.get(), "isGuest").mockReturnValue(true);
++
++                store.emit("closed");
++                await flushPromisesWithFakeTimers();
++
++                expect(platform.reload).toHaveBeenCalledTimes(1);
++                expect(mockStopClient).not.toHaveBeenCalled();
++                expect(mockModal).not.toHaveBeenCalled();
++            });
++
++            it("should tolerate a missing client", async () => {
++                (testPeg as any).matrixClient = null;
++                await expect((testPeg as any).onStoreClosed()).resolves.toBeUndefined();
++            });
++
++            it("should tolerate a missing store", async () => {
++                jest.spyOn(testPeg.get(), "stopClient").mockImplementation(() => {});
++                jest.spyOn(testPeg.get(), "startClient").mockResolvedValue(undefined);
++                testPeg.get().store = undefined as any;
++
++                await expect((testPeg as any).onStoreClosed()).resolves.toBeUndefined();
++                expect(testPeg.get().store).toBeInstanceOf(MemoryStore);
++            });
++        });
++
++        it("should leave guest sessions unchanged when the store closes", async () => {
++            const platform = mockPlatformPeg({ reload: jest.fn() });
++            testPeg.replaceUsingCreds({
++                accessToken: "SEKRET",
++                homeserverUrl: "http://example.com",
++                userId: "@guest:example.com",
++                deviceId: "TEST_DEVICE_ID",
++                guest: true,
++            });
++            jest.spyOn(testPeg.get(), "initCrypto").mockResolvedValue(undefined);
++            const mockStopClient = jest.spyOn(testPeg.get(), "stopClient").mockImplementation(() => {});
++            const mockStartClient = jest.spyOn(testPeg.get(), "startClient").mockResolvedValue(undefined);
++
++            const store = new EventEmitter() as EventEmitter & { startup: jest.Mock };
++            store.startup = jest.fn().mockResolvedValue(undefined);
++            testPeg.get().store = store as any;
++
++            await testPeg.start();
++            store.emit("closed");
++            await flushPromisesWithFakeTimers();
++
++            expect(mockStopClient).not.toHaveBeenCalled();
++            expect(testPeg.get().store).toBe(store);
++            expect(mockStartClient).toHaveBeenCalledTimes(1);
++            expect(platform.reload).toHaveBeenCalledTimes(1);
++        });
+     });
+ });

@@ -1,0 +1,82 @@
+diff --git a/dspy/streaming/streaming_listener.py b/dspy/streaming/streaming_listener.py
+index 98fd4aca..a29ad2d0 100644
+--- a/dspy/streaming/streaming_listener.py
++++ b/dspy/streaming/streaming_listener.py
+@@ -1,4 +1,5 @@
+ import re
++import time
+ from collections import defaultdict
+ from queue import Queue
+ from typing import TYPE_CHECKING, Any
+@@ -26,6 +27,7 @@ class StreamListener:
+         predict: Any = None,
+         predict_name: str | None = None,
+         allow_reuse: bool = False,
++        idle_timeout_s: float | None = None,
+     ):
+         """
+         Args:
+@@ -36,6 +38,7 @@ class StreamListener:
+                 automatically look for the predictor that has the `signature_field_name` in its signature.
+             allow_reuse: If True, the stream listener can be reused for multiple streams. Please note that this could
+                 hurt the performance because the same stream chunk is sent to multiple listeners.
++            idle_timeout_s: The maximum time to wait between chunks before terminating the stream.
+         """
+         self.signature_field_name = signature_field_name
+         self.predict = predict
+@@ -47,6 +50,8 @@ class StreamListener:
+         self.stream_end = False
+         self.cache_hit = False
+         self.allow_reuse = allow_reuse
++        self.idle_timeout_s = idle_timeout_s
++        self._last_chunk_ts = None
+ 
+         self.adapter_identifiers = {
+             "ChatAdapter": {
+@@ -101,6 +106,9 @@ class StreamListener:
+         except Exception:
+             return
+ 
++        if chunk_message:
++            self._last_chunk_ts = time.time()
++
+         if chunk_message and start_identifier in chunk_message:
+             # If the cache is hit, the chunk_message could be the full response. When it happens we can
+             # directly end the stream listening. In some models like gemini, each stream chunk can be multiple
+@@ -168,6 +176,36 @@ class StreamListener:
+             if token:
+                 return StreamResponse(self.predict_name, self.signature_field_name, token)
+ 
++    def tick(self, now_ts: float | None = None) -> StreamResponse | None:
++        """Periodically called to check for idle timeouts."""
++        if self.idle_timeout_s is None or not self.stream_start or self.stream_end:
++            return None
++
++        now = now_ts if now_ts is not None else time.time()
++
++        if self._last_chunk_ts is not None and now - self._last_chunk_ts > self.idle_timeout_s:
++            self.stream_end = True
++
++            # Reset state unconditionally
++            self.field_start_queue = []
++            self.field_end_queue = Queue()
++            self.stream_start = False
++            self.cache_hit = False
++
++            # Set is_last_chunk=True if the field exists (added in a separate feature)
++            kwargs = {}
++            if "is_last_chunk" in StreamResponse.__dataclass_fields__:
++                kwargs["is_last_chunk"] = True
++
++            return StreamResponse(
++                predict_name=self.predict_name,
++                signature_field_name=self.signature_field_name,
++                chunk="",
++                **kwargs,
++            )
++        return None
++
++
+     def flush(self) -> str:
+         """Flush all tokens in the field end queue.
+ 

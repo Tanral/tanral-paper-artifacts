@@ -1,0 +1,167 @@
+diff --git a/repro.py b/repro.py
+new file mode 100644
+index 0000000..498deb7
+--- /dev/null
++++ b/repro.py
+@@ -0,0 +1,41 @@
++import click
++from click.core import Option
++
++def test_auto_complete():
++    @click.command()
++    @click.option("--user", auto_complete=True)
++    @click.option("--branch", auto_complete=True)
++    @click.option("--file", auto_complete=True)
++    @click.option("--env", auto_complete=True)
++    @click.option("--normal")
++    def cli(user, branch, file, env, normal):
++        pass
++
++    ctx = click.Context(cli)
++    
++    user_opt = next(p for p in cli.params if p.name == "user")
++    branch_opt = next(p for p in cli.params if p.name == "branch")
++    file_opt = next(p for p in cli.params if p.name == "file")
++    env_opt = next(p for p in cli.params if p.name == "env")
++    normal_opt = next(p for p in cli.params if p.name == "normal")
++
++    assert user_opt.auto_complete is True
++    assert normal_opt.auto_complete is False
++    
++    # Check info_dict
++    info = user_opt.to_info_dict()
++    assert info["auto_complete"] is True
++    
++    info_normal = normal_opt.to_info_dict()
++    assert info_normal["auto_complete"] is False
++
++    # Since we haven't implemented the logic yet, these will fail
++    # or return empty lists.
++    
++    print("Test setup successful")
++
++if __name__ == "__main__":
++    try:
++        test_auto_complete()
++    except Exception as e:
++        print(f"Error: {e}")
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..518fcfd 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -2188,6 +2188,7 @@ class Parameter:
+             "multiple": self.multiple,
+             "default": self.default,
+             "envvar": self.envvar,
++            "auto_complete": getattr(self, "auto_complete", False),
+         }
+ 
+     def __repr__(self) -> str:
+@@ -2462,6 +2463,59 @@ class Parameter:
+         return self.type.shell_complete(ctx, self, incomplete)
+ 
+ 
++def _complete_user(ctx: Context, param: Parameter, incomplete: str) -> list[CompletionItem]:
++    try:
++        import pwd
++        return [
++            CompletionItem(u.pw_name)
++            for u in pwd.getpwall()
++            if u.pw_name.startswith(incomplete)
++        ]
++    except ImportError:
++        return []
++
++
++def _complete_branch(ctx: Context, param: Parameter, incomplete: str) -> list[CompletionItem]:
++    import subprocess
++    try:
++        out = subprocess.check_output(
++            ["git", "branch", "-a", "--format=%(refname:short)"],
++            stderr=subprocess.DEVNULL,
++            encoding="utf-8",
++        )
++        return [
++            CompletionItem(line.strip())
++            for line in out.splitlines()
++            if line.strip().startswith(incomplete)
++        ]
++    except (subprocess.CalledProcessError, FileNotFoundError):
++        return []
++
++
++def _complete_file(ctx: Context, param: Parameter, incomplete: str) -> list[CompletionItem]:
++    return param.type.shell_complete(ctx, param, incomplete)
++
++
++def _complete_env(ctx: Context, param: Parameter, incomplete: str) -> list[CompletionItem]:
++    import os
++    return [
++        CompletionItem(key) for key in os.environ if key.startswith(incomplete)
++    ]
++
++
++_SMART_COMPLETIONS: dict[str, t.Callable[[Context, Parameter, str], list[CompletionItem]]] = {
++    "user": _complete_user,
++    "username": _complete_user,
++    "branch": _complete_branch,
++    "file": _complete_file,
++    "path": _complete_file,
++    "env": _complete_env,
++    "environment": _complete_env,
++}
++
++
++
++
+ class Option(Parameter):
+     """Options are usually optional values on the command line and
+     have some extra features that arguments don't have.
+@@ -2506,6 +2560,7 @@ class Option(Parameter):
+                                context.
+     :param help: the help string.
+     :param hidden: hide this option from help outputs.
++    :param auto_complete: Enable smart auto-completion for this option.
+     :param attrs: Other command arguments described in :class:`Parameter`.
+ 
+     .. versionchanged:: 8.2
+@@ -2549,8 +2604,11 @@ class Option(Parameter):
+         show_choices: bool = True,
+         show_envvar: bool = False,
+         deprecated: bool | str = False,
++        auto_complete: bool = False,
+         **attrs: t.Any,
+     ) -> None:
++        self.auto_complete = auto_complete
++
+         if help:
+             help = inspect.cleandoc(help)
+ 
+@@ -2662,6 +2720,27 @@ class Option(Parameter):
+                 if self.is_flag:
+                     raise TypeError("'count' is not valid with 'is_flag'.")
+ 
++    def shell_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
++        results = super().shell_complete(ctx, incomplete)
++
++        if not results and self.auto_complete:
++            return self._smart_complete(ctx, incomplete)
++
++        return results
++
++    def _smart_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
++        from .shell_completion import CompletionItem
++
++        names = [self.name] if self.name else []
++        names.extend(opt.lstrip("-").replace("-", "_") for opt in self.opts)
++
++        for name in names:
++            if name in _SMART_COMPLETIONS:
++                return _SMART_COMPLETIONS[name](ctx, self, incomplete)
++
++        return []
++
++
+     def to_info_dict(self) -> dict[str, t.Any]:
+         info_dict = super().to_info_dict()
+         info_dict.update(

@@ -1,0 +1,139 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..4045fe0c
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,8 @@
++# Repository Knowledge
++
++## Internationalization Extension
++- Added LRU caching support to `InternationalizationExtension`.
++- The cache size is configurable via `environment.i18n_cache_size`, default is 128.
++- Cache is cleared when new translation callables are installed.
++- Cache stores results for `gettext`, `ngettext`, `pgettext`, and `npgettext`.
++- Cache keys include the function name and all arguments to ensure correctness.
+diff --git a/src/jinja2/ext.py b/src/jinja2/ext.py
+index d21b83aa..263510be 100644
+--- a/src/jinja2/ext.py
++++ b/src/jinja2/ext.py
+@@ -256,6 +256,7 @@ class InternationalizationExtension(Extension):
+ 
+     def __init__(self, environment: Environment) -> None:
+         super().__init__(environment)
++        self._init_cache()
+         environment.globals["_"] = _gettext_alias
+         environment.extend(
+             install_gettext_translations=self._install,
+@@ -264,8 +265,46 @@ class InternationalizationExtension(Extension):
+             uninstall_gettext_translations=self._uninstall,
+             extract_translations=self._extract,
+             newstyle_gettext=False,
++            i18n_cache_size=128,
+         )
+ 
++    def _init_cache(self) -> None:
++        self._cache: t.Dict[str, str] = {}
++        self._cache_order: t.List[str] = []
++        self._update_cache_size()
++
++    def _update_cache_size(self) -> None:
++        self._cache_size = getattr(self.environment, "i18n_cache_size", 128)
++        while len(self._cache) > self._cache_size:
++            if not self._cache_order:
++                break
++            key = self._cache_order.pop(0)
++            self._cache.pop(key, None)
++
++    def _get_from_cache(self, key: str) -> t.Optional[str]:
++        self._update_cache_size()
++        if key in self._cache:
++            self._cache_order.remove(key)
++            self._cache_order.append(key)
++            return self._cache[key]
++        return None
++
++    def _put_in_cache(self, key: str, value: str) -> None:
++        self._update_cache_size()
++        if self._cache_size <= 0:
++            return
++        if key in self._cache:
++            self._cache_order.remove(key)
++        self._cache[key] = value
++        self._cache_order.append(key)
++        if len(self._cache) > self._cache_size:
++            old_key = self._cache_order.pop(0)
++            self._cache.pop(old_key, None)
++
++    def clear_cache(self) -> None:
++        self._cache.clear()
++        self._cache_order.clear()
++
+     def _install(
+         self, translations: "_SupportedTranslations", newstyle: t.Optional[bool] = None
+     ) -> None:
+@@ -322,6 +361,65 @@ class InternationalizationExtension(Extension):
+     ) -> None:
+         if newstyle is not None:
+             self.environment.newstyle_gettext = newstyle  # type: ignore
++
++        self.clear_cache()
++
++        # wrapper for gettext
++        original_gettext = gettext
++
++        def gettext_with_cache(message: str) -> str:
++            key = f"gettext:{message}"
++            rv = self._get_from_cache(key)
++            if rv is None:
++                rv = original_gettext(message)
++                self._put_in_cache(key, rv)
++            return rv
++
++        gettext = gettext_with_cache
++
++        # wrapper for ngettext
++        original_ngettext = ngettext
++
++        def ngettext_with_cache(singular: str, plural: str, n: int) -> str:
++            key = f"ngettext:{singular}:{plural}:{n}"
++            rv = self._get_from_cache(key)
++            if rv is None:
++                rv = original_ngettext(singular, plural, n)
++                self._put_in_cache(key, rv)
++            return rv
++
++        ngettext = ngettext_with_cache
++
++        # wrapper for pgettext
++        if pgettext is not None:
++            original_pgettext = pgettext
++
++            def pgettext_with_cache(context: str, message: str) -> str:
++                key = f"pgettext:{context}:{message}"
++                rv = self._get_from_cache(key)
++                if rv is None:
++                    rv = original_pgettext(context, message)
++                    self._put_in_cache(key, rv)
++                return rv
++
++            pgettext = pgettext_with_cache
++
++        # wrapper for npgettext
++        if npgettext is not None:
++            original_npgettext = npgettext
++
++            def npgettext_with_cache(
++                context: str, singular: str, plural: str, n: int
++            ) -> str:
++                key = f"npgettext:{context}:{singular}:{plural}:{n}"
++                rv = self._get_from_cache(key)
++                if rv is None:
++                    rv = original_npgettext(context, singular, plural, n)
++                    self._put_in_cache(key, rv)
++                return rv
++
++            npgettext = npgettext_with_cache
++
+         if self.environment.newstyle_gettext:  # type: ignore
+             gettext = _make_new_gettext(gettext)
+             ngettext = _make_new_ngettext(ngettext)

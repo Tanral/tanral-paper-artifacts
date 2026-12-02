@@ -1,0 +1,232 @@
+diff --git a/src/jinja2/ext.py b/src/jinja2/ext.py
+index d21b83aa..577e3810 100644
+--- a/src/jinja2/ext.py
++++ b/src/jinja2/ext.py
+@@ -256,6 +256,7 @@ class InternationalizationExtension(Extension):
+ 
+     def __init__(self, environment: Environment) -> None:
+         super().__init__(environment)
++        self._init_cache()
+         environment.globals["_"] = _gettext_alias
+         environment.extend(
+             install_gettext_translations=self._install,
+@@ -264,8 +265,44 @@ class InternationalizationExtension(Extension):
+             uninstall_gettext_translations=self._uninstall,
+             extract_translations=self._extract,
+             newstyle_gettext=False,
++            i18n_cache_size=128,
+         )
+ 
++    def _init_cache(self) -> None:
++        self._cache: t.Dict[t.Any, str] = {}
++        self._cache_size: int = 0
++        self._cache_order: t.List[t.Any] = []
++        self._update_cache_size()
++
++    def _update_cache_size(self) -> None:
++        self._cache_size = getattr(self.environment, "i18n_cache_size", 128)
++        while len(self._cache) > self._cache_size:
++            key = self._cache_order.pop(0)
++            self._cache.pop(key, None)
++
++    def _get_from_cache(self, key: t.Any) -> t.Optional[str]:
++        if key in self._cache:
++            self._cache_order.remove(key)
++            self._cache_order.append(key)
++            return self._cache[key]
++        return None
++
++    def _put_in_cache(self, key: t.Any, value: str) -> None:
++        self._update_cache_size()
++        if self._cache_size <= 0:
++            return
++        if key in self._cache:
++            self._cache_order.remove(key)
++        self._cache[key] = value
++        self._cache_order.append(key)
++        if len(self._cache) > self._cache_size:
++            oldest_key = self._cache_order.pop(0)
++            self._cache.pop(oldest_key, None)
++
++    def clear_cache(self) -> None:
++        self._cache.clear()
++        self._cache_order.clear()
++
+     def _install(
+         self, translations: "_SupportedTranslations", newstyle: t.Optional[bool] = None
+     ) -> None:
+@@ -322,15 +359,81 @@ class InternationalizationExtension(Extension):
+     ) -> None:
+         if newstyle is not None:
+             self.environment.newstyle_gettext = newstyle  # type: ignore
++
++        self._update_cache_size()
++        self.clear_cache()
++
++        # Capture the original callables to avoid issues with reassignment
++        # and closures.
++        origin_gettext = gettext
++        origin_ngettext = ngettext
++        origin_pgettext = pgettext
++        origin_npgettext = npgettext
++
++        @pass_context
++        def cached_gettext(context: Context, string: str) -> str:
++            key = ("gettext", context.get("LANGUAGE"), string)
++            rv = self._get_from_cache(key)
++            if rv is None:
++                rv = context.call(origin_gettext, string)
++                self._put_in_cache(key, rv)
++            return rv
++
++        @pass_context
++        def cached_ngettext(context: Context, singular: str, plural: str, n: int) -> str:
++            key = ("ngettext", context.get("LANGUAGE"), singular, plural, n)
++            rv = self._get_from_cache(key)
++            if rv is None:
++                rv = context.call(origin_ngettext, singular, plural, n)
++                self._put_in_cache(key, rv)
++            return rv
++
++        cached_pgettext = None
++        if origin_pgettext is not None:
++
++            @pass_context
++            def cached_pgettext(context: Context, ctx: str, string: str) -> str:
++                key = ("pgettext", context.get("LANGUAGE"), ctx, string)
++                rv = self._get_from_cache(key)
++                if rv is None:
++                    rv = context.call(origin_pgettext, ctx, string)  # type: ignore
++                    self._put_in_cache(key, rv)
++                return rv
++
++        cached_npgettext = None
++        if origin_npgettext is not None:
++
++            @pass_context
++            def cached_npgettext(
++                context: Context, ctx: str, singular: str, plural: str, n: int
++            ) -> str:
++                key = ("npgettext", context.get("LANGUAGE"), ctx, singular, plural, n)
++                rv = self._get_from_cache(key)
++                if rv is None:
++                    rv = context.call(
++                        origin_npgettext, ctx, singular, plural, n  # type: ignore
++                    )
++                    self._put_in_cache(key, rv)
++                return rv
++
+         if self.environment.newstyle_gettext:  # type: ignore
+-            gettext = _make_new_gettext(gettext)
+-            ngettext = _make_new_ngettext(ngettext)
++            gettext = _make_new_gettext(cached_gettext)
++            ngettext = _make_new_ngettext(cached_ngettext)
+ 
+-            if pgettext is not None:
+-                pgettext = _make_new_pgettext(pgettext)
++            if cached_pgettext is not None:
++                pgettext = _make_new_pgettext(cached_pgettext)
++            else:
++                pgettext = None
+ 
+-            if npgettext is not None:
+-                npgettext = _make_new_npgettext(npgettext)
++            if cached_npgettext is not None:
++                npgettext = _make_new_npgettext(cached_npgettext)
++            else:
++                npgettext = None
++        else:
++            gettext = cached_gettext
++            ngettext = cached_ngettext
++            pgettext = cached_pgettext
++            npgettext = cached_npgettext
+ 
+         self.environment.globals.update(
+             gettext=gettext, ngettext=ngettext, pgettext=pgettext, npgettext=npgettext
+@@ -339,6 +442,7 @@ class InternationalizationExtension(Extension):
+     def _uninstall(self, translations: "_SupportedTranslations") -> None:
+         for key in ("gettext", "ngettext", "pgettext", "npgettext"):
+             self.environment.globals.pop(key, None)
++        self.clear_cache()
+ 
+     def _extract(
+         self,
+@@ -362,9 +466,10 @@ class InternationalizationExtension(Extension):
+         plural_expr: t.Optional[nodes.Expr] = None
+         plural_expr_assignment: t.Optional[nodes.Assign] = None
+         variables: t.Dict[str, nodes.Expr] = {}
++        metadata: t.Dict[str, str] = {}
+         trimmed = None
+         while parser.stream.current.type != "block_end":
+-            if variables:
++            if variables or metadata:
+                 parser.stream.expect("comma")
+ 
+             # skip colon for python compatibility
+@@ -372,13 +477,34 @@ class InternationalizationExtension(Extension):
+                 break
+ 
+             token = parser.stream.expect("name")
+-            if token.value in variables:
++            if token.value in variables or token.value in metadata:
+                 parser.fail(
+                     f"translatable variable {token.value!r} defined twice.",
+                     token.lineno,
+                     exc=TemplateAssertionError,
+                 )
+ 
++            # metadata parameters
++            if token.value in ("note", "created", "modified"):
++                if parser.stream.current.type != "assign":
++                    parser.fail(
++                        f"metadata parameter {token.value!r} requires a value assignment.",
++                        token.lineno,
++                        exc=TemplateAssertionError,
++                    )
++                next(parser.stream)
++                val_node = parser.parse_expression()
++                if not isinstance(val_node, nodes.Const) or not isinstance(
++                    val_node.value, str
++                ):
++                    parser.fail(
++                        f"metadata parameter {token.value!r} must be a string literal.",
++                        token.lineno,
++                        exc=TemplateAssertionError,
++                    )
++                metadata[token.value] = val_node.value
++                continue
++
+             # expressions
+             if parser.stream.current.type == "assign":
+                 next(parser.stream)
+@@ -459,6 +585,7 @@ class InternationalizationExtension(Extension):
+             plural_expr,
+             bool(referenced),
+             num_called_num and have_plural,
++            metadata,
+         )
+         node.set_lineno(lineno)
+         if plural_expr_assignment is not None:
+@@ -514,6 +641,7 @@ class InternationalizationExtension(Extension):
+         plural_expr: t.Optional[nodes.Expr],
+         vars_referenced: bool,
+         num_called_num: bool,
++        metadata: t.Dict[str, str],
+     ) -> nodes.Output:
+         """Generates a useful node from the data provided."""
+         newstyle = self.environment.newstyle_gettext  # type: ignore
+@@ -568,7 +696,13 @@ class InternationalizationExtension(Extension):
+                         ]
+                     ),
+                 )
+-        return nodes.Output([node])
++
++        res = nodes.Output([node])
++
++        if metadata:
++            res.trans_metadata = metadata
++
++        return res
+ 
+ 
+ class ExprStmtExtension(Extension):

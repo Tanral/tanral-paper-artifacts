@@ -1,0 +1,783 @@
+diff --git a/chi.go b/chi.go
+index a1691bb..a3b2fbe 100644
+--- a/chi.go
++++ b/chi.go
+@@ -74,6 +74,9 @@ type Router interface {
+ 	// With adds inline middlewares for an endpoint handler.
+ 	With(middlewares ...func(http.Handler) http.Handler) Router
+ 
++	// WithPriority sets the priority for the next route(s) registered on the router.
++	WithPriority(priority int) Router
++
+ 	// Group adds a new inline-Router along the current routing
+ 	// path, with a fresh middleware stack for the inline-Router.
+ 	Group(fn func(r Router)) Router
+diff --git a/findRoute.txt b/findRoute.txt
+new file mode 100644
+index 0000000..ef96b67
+--- /dev/null
++++ b/findRoute.txt
+@@ -0,0 +1,154 @@
++func (n *node) findRoute(rctx *Context, method methodTyp, path string) *node {
++	nn := n
++	search := path
++
++	if nn.combined == nil {
++		nn.combine()
++	}
++
++	for _, xn := range nn.combined {
++		ntyp := xn.typ
++		xsearch := search
++
++		switch ntyp {
++		case ntStatic:
++			var label byte
++			if xsearch != "" {
++				label = xsearch[0]
++			}
++			if xn.label != label || !strings.HasPrefix(xsearch, xn.prefix) {
++				continue
++			}
++			xsearch = xsearch[len(xn.prefix):]
++
++		case ntParam, ntRegexp:
++			// short-circuit and return no matching route for empty param values
++			if xsearch == "" {
++				continue
++			}
++
++			// label for param nodes is the delimiter byte
++			p := strings.IndexByte(xsearch, xn.tail)
++
++			if p < 0 {
++				if xn.tail == '/' {
++					p = len(xsearch)
++				} else {
++					continue
++				}
++			} else if ntyp == ntRegexp && p == 0 {
++				continue
++			}
++
++			if ntyp == ntRegexp && xn.rex != nil {
++				if !xn.rex.MatchString(xsearch[:p]) {
++					continue
++				}
++			} else if strings.IndexByte(xsearch[:p], '/') != -1 {
++				// avoid a match across path segments
++				continue
++			}
++
++			prevlen := len(rctx.routeParams.Values)
++			rctx.routeParams.Values = append(rctx.routeParams.Values, xsearch[:p])
++			xsearch = xsearch[p:]
++
++			if len(xsearch) == 0 {
++				if xn.isLeaf() {
++					h := xn.endpoints[method]
++					if h != nil && h.handler != nil {
++						rctx.routeParams.Keys = append(rctx.routeParams.Keys, h.paramKeys...)
++						return xn
++					}
++
++					for endpoints := range xn.endpoints {
++						if endpoints == mALL || endpoints == mSTUB {
++							continue
++						}
++						rctx.methodsAllowed = append(rctx.methodsAllowed, endpoints)
++					}
++
++					// flag that the routing context found a route, but not a corresponding
++					// supported method
++					rctx.methodNotAllowed = true
++				}
++			}
++
++			// recursively find the next node on this branch
++			fin := xn.findRoute(rctx, method, xsearch)
++			if fin != nil {
++				return fin
++			}
++
++			// not found on this branch, reset vars
++			rctx.routeParams.Values = rctx.routeParams.Values[:prevlen]
++			continue
++
++		default:
++			// catch-all nodes
++			prevlen := len(rctx.routeParams.Values)
++			rctx.routeParams.Values = append(rctx.routeParams.Values, xsearch)
++			xsearch = ""
++
++			if xn.isLeaf() {
++				h := xn.endpoints[method]
++				if h != nil && h.handler != nil {
++					rctx.routeParams.Keys = append(rctx.routeParams.Keys, h.paramKeys...)
++					return xn
++				}
++
++				for endpoints := range xn.endpoints {
++					if endpoints == mALL || endpoints == mSTUB {
++						continue
++					}
++					rctx.methodsAllowed = append(rctx.methodsAllowed, endpoints)
++				}
++				rctx.methodNotAllowed = true
++			}
++
++			// recursively find the next node..
++			fin := xn.findRoute(rctx, method, xsearch)
++			if fin != nil {
++				return fin
++			}
++
++			// Did not find final handler, let's remove the param here if it was set
++			rctx.routeParams.Values = rctx.routeParams.Values[:prevlen]
++			continue
++		}
++
++		if xn == nil {
++			continue
++		}
++
++		// did we find it yet?
++		if len(xsearch) == 0 {
++			if xn.isLeaf() {
++				h := xn.endpoints[method]
++				if h != nil && h.handler != nil {
++					rctx.routeParams.Keys = append(rctx.routeParams.Keys, h.paramKeys...)
++					return xn
++				}
++
++				for endpoints := range xn.endpoints {
++					if endpoints == mALL || endpoints == mSTUB {
++						continue
++					}
++					rctx.methodsAllowed = append(rctx.methodsAllowed, endpoints)
++				}
++
++				// flag that the routing context found a route, but not a corresponding
++				// supported method
++				rctx.methodNotAllowed = true
++			}
++		}
++
++		// recursively find the next node..
++		fin := xn.findRoute(rctx, method, xsearch)
++		if fin != nil {
++			return fin
++		}
++	}
++
++	return nil
++}
+diff --git a/metrics.go b/metrics.go
+new file mode 100644
+index 0000000..2f43d0d
+--- /dev/null
++++ b/metrics.go
+@@ -0,0 +1,53 @@
++package chi
++
++import (
++	"context"
++	"net/http"
++	"time"
++)
++
++// MetricsCollector is an interface for collecting route metrics.
++type MetricsCollector interface {
++	RecordHit(ctx context.Context, r *http.Request, duration time.Duration)
++}
++
++// RouteMetric contains information about a route hit.
++type RouteMetric struct {
++	Pattern   string
++	Method    string
++	Path      string
++	Duration  time.Duration
++	URLParams map[string]string
++}
++
++// SimpleMetricsCollector implements MetricsCollector with a callback function.
++type SimpleMetricsCollector struct {
++	Callback func(metric RouteMetric)
++}
++
++// RecordHit implements MetricsCollector by invoking the callback function.
++func (c *SimpleMetricsCollector) RecordHit(ctx context.Context, r *http.Request, duration time.Duration) {
++	if c.Callback == nil {
++		return
++	}
++
++	rctx := RouteContext(ctx)
++	if rctx == nil {
++		return
++	}
++
++	params := make(map[string]string, len(rctx.URLParams.Keys))
++	for i := 0; i < len(rctx.URLParams.Keys); i++ {
++		params[rctx.URLParams.Keys[i]] = rctx.URLParams.Values[i]
++	}
++
++	metric := RouteMetric{
++		Pattern:   rctx.RoutePattern(),
++		Method:    r.Method,
++		Path:      r.URL.Path,
++		Duration:  duration,
++		URLParams: params,
++	}
++
++	c.Callback(metric)
++}
+diff --git a/metrics_test.go b/metrics_test.go
+new file mode 100644
+index 0000000..cf6fd03
+--- /dev/null
++++ b/metrics_test.go
+@@ -0,0 +1,114 @@
++package chi
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++)
++
++func TestMetrics(t *testing.T) {
++	var collectedMetric RouteMetric
++	collector := &SimpleMetricsCollector{
++		Callback: func(metric RouteMetric) {
++			collectedMetric = metric
++		},
++	}
++
++	r := NewRouter()
++	r.SetMetricsCollector(collector)
++
++	r.Get("/users/{id}", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("ok"))
++	})
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	resp, err := http.Get(ts.URL + "/users/123")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if resp.StatusCode != http.StatusOK {
++		t.Errorf("expected 200, got %d", resp.StatusCode)
++	}
++
++	if collectedMetric.Pattern != "/users/{id}" {
++		t.Errorf("expected pattern /users/{id}, got %s", collectedMetric.Pattern)
++	}
++	if collectedMetric.Method != "GET" {
++		t.Errorf("expected method GET, got %s", collectedMetric.Method)
++	}
++	if collectedMetric.Path != "/users/123" {
++		t.Errorf("expected path /users/123, got %s", collectedMetric.Path)
++	}
++	if collectedMetric.URLParams["id"] != "123" {
++		t.Errorf("expected id 123, got %s", collectedMetric.URLParams["id"])
++	}
++	if collectedMetric.Duration <= 0 {
++		t.Errorf("expected duration > 0, got %v", collectedMetric.Duration)
++	}
++}
++
++func TestMetricsSubrouter(t *testing.T) {
++	var collectedMetrics []RouteMetric
++	collector := &SimpleMetricsCollector{
++		Callback: func(metric RouteMetric) {
++			collectedMetrics = append(collectedMetrics, metric)
++		},
++	}
++
++	r := NewRouter()
++	r.SetMetricsCollector(collector)
++
++	apiRouter := NewRouter()
++	apiRouter.Get("/users/{id}", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("ok"))
++	})
++
++	r.Mount("/api", apiRouter)
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	http.Get(ts.URL + "/api/users/123")
++
++	if len(collectedMetrics) != 1 {
++		t.Fatalf("expected 1 metric, got %d", len(collectedMetrics))
++	}
++
++	m := collectedMetrics[0]
++	if m.Pattern != "/api/users/{id}" {
++		t.Errorf("expected pattern /api/users/{id}, got %s", m.Pattern)
++	}
++	if m.URLParams["id"] != "123" {
++		t.Errorf("expected id 123, got %s", m.URLParams["id"])
++	}
++}
++
++func TestMetricsNotFound(t *testing.T) {
++	var collectedMetric RouteMetric
++	collector := &SimpleMetricsCollector{
++		Callback: func(metric RouteMetric) {
++			collectedMetric = metric
++		},
++	}
++
++	r := NewRouter()
++	r.SetMetricsCollector(collector)
++
++	// We must define at least one route so that r.handler is initialized
++	// and r.routeHTTP is called.
++	r.Get("/dummy", func(w http.ResponseWriter, r *http.Request) {})
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	http.Get(ts.URL + "/unknown")
++
++	if collectedMetric.Path != "/unknown" {
++		t.Errorf("expected path /unknown, got %s", collectedMetric.Path)
++	}
++	if collectedMetric.Pattern != "" {
++		t.Errorf("expected empty pattern for 404, got %s", collectedMetric.Pattern)
++	}
++}
+diff --git a/mux.go b/mux.go
+index 56fa4d2..2530f4d 100644
+--- a/mux.go
++++ b/mux.go
+@@ -6,6 +6,7 @@ import (
+ 	"net/http"
+ 	"strings"
+ 	"sync"
++	"time"
+ )
+ 
+ var _ Router = &Mux{}
+@@ -45,6 +46,12 @@ type Mux struct {
+ 	// Controls the behaviour of middleware chain generation when a mux
+ 	// is registered as an inline group inside another mux.
+ 	inline bool
++
++	// Metrics collector for route hits
++	metricsCollector MetricsCollector
++
++	// Priority for the next route(s) registered on the router
++	priority int
+ }
+ 
+ // NewMux returns a newly initialized Mux object that implements the Router
+@@ -57,6 +64,12 @@ func NewMux() *Mux {
+ 	return mux
+ }
+ 
++
++// SetMetricsCollector sets the metrics collector for the Mux.
++func (mx *Mux) SetMetricsCollector(collector MetricsCollector) {
++	mx.metricsCollector = collector
++}
++
+ // ServeHTTP is the single method of the http.Handler interface that makes
+ // Mux interoperable with the standard library. It uses a sync.Pool to get and
+ // reuse routing contexts for each request.
+@@ -420,12 +433,14 @@ func (mx *Mux) handle(method methodTyp, pattern string, handler http.Handler) *n
+ 	}
+ 
+ 	// Add the endpoint to the tree and return the node
+-	return mx.tree.InsertRoute(method, pattern, h)
++	return mx.tree.InsertRoute(method, pattern, h, mx.priority)
+ }
+ 
+ // routeHTTP routes a http.Request through the Mux routing tree to serve
+ // the matching handler for a particular http method.
+ func (mx *Mux) routeHTTP(w http.ResponseWriter, r *http.Request) {
++	t1 := time.Now()
++
+ 	// Grab the route context object
+ 	rctx := r.Context().Value(RouteCtxKey).(*Context)
+ 
+@@ -449,12 +464,18 @@ func (mx *Mux) routeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	method, ok := methodMap[rctx.RouteMethod]
+ 	if !ok {
+ 		mx.MethodNotAllowedHandler().ServeHTTP(w, r)
++		if mx.metricsCollector != nil {
++			mx.metricsCollector.RecordHit(r.Context(), r, time.Since(t1))
++		}
+ 		return
+ 	}
+ 
+ 	// Find the route
+ 	if _, _, h := mx.tree.FindRoute(rctx, method, routePath); h != nil {
+ 		h.ServeHTTP(w, r)
++		if mx.metricsCollector != nil {
++			mx.metricsCollector.RecordHit(r.Context(), r, time.Since(t1))
++		}
+ 		return
+ 	}
+ 	if rctx.methodNotAllowed {
+@@ -462,6 +483,9 @@ func (mx *Mux) routeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	} else {
+ 		mx.NotFoundHandler().ServeHTTP(w, r)
+ 	}
++	if mx.metricsCollector != nil {
++		mx.metricsCollector.RecordHit(r.Context(), r, time.Since(t1))
++	}
+ }
+ 
+ func (mx *Mux) nextRoutePath(rctx *Context) string {
+diff --git a/priority.go b/priority.go
+new file mode 100644
+index 0000000..cbbddb0
+--- /dev/null
++++ b/priority.go
+@@ -0,0 +1,21 @@
++package chi
++
++import "net/http"
++
++// WithPriority sets the priority for the next route(s) registered on the router.
++// Higher values mean higher priority.
++func (mx *Mux) WithPriority(priority int) Router {
++	newMux := &Mux{
++		parent:                  mx,
++		tree:                    mx.tree,
++		pool:                    mx.pool,
++		notFoundHandler:         mx.notFoundHandler,
++		methodNotAllowedHandler: mx.methodNotAllowedHandler,
++		middlewares:             make([]func(http.Handler) http.Handler, len(mx.middlewares)),
++		inline:                  mx.inline,
++		metricsCollector:        mx.metricsCollector,
++		priority:                priority,
++	}
++	copy(newMux.middlewares, mx.middlewares)
++	return newMux
++}
+diff --git a/tree.go b/tree.go
+index c7d3bc5..b30b9ff 100644
+--- a/tree.go
++++ b/tree.go
+@@ -108,6 +108,12 @@ type node struct {
+ 
+ 	// first byte of the prefix
+ 	label byte
++
++	// priority of the node
++	priority int
++
++	// combined children nodes sorted by priority
++	combined nodes
+ }
+ 
+ // endpoints is a mapping of http method constants to handlers
+@@ -134,7 +140,7 @@ func (s endpoints) Value(method methodTyp) *endpoint {
+ 	return mh
+ }
+ 
+-func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handler) *node {
++func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handler, priority int) *node {
+ 	var parent *node
+ 	search := pattern
+ 
+@@ -143,6 +149,7 @@ func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handle
+ 		if len(search) == 0 {
+ 			// Insert or update the node's leaf handler
+ 			n.setEndpoint(method, handler, pattern)
++			n.priority = priority
+ 			return n
+ 		}
+ 
+@@ -169,7 +176,7 @@ func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handle
+ 		// No edge, create one
+ 		if n == nil {
+ 			child := &node{label: label, tail: segTail, prefix: search}
+-			hn := parent.addChild(child, search)
++			hn := parent.addChild(child, search, priority)
+ 			hn.setEndpoint(method, handler, pattern)
+ 
+ 			return hn
+@@ -197,20 +204,22 @@ func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handle
+ 
+ 		// Split the node
+ 		child := &node{
+-			typ:    ntStatic,
+-			prefix: search[:commonPrefix],
++			typ:      ntStatic,
++			prefix:   search[:commonPrefix],
++			priority: n.priority,
+ 		}
+ 		parent.replaceChild(search[0], segTail, child)
+ 
+ 		// Restore the existing node
+ 		n.label = n.prefix[commonPrefix]
+ 		n.prefix = n.prefix[commonPrefix:]
+-		child.addChild(n, n.prefix)
++		child.addChild(n, n.prefix, n.priority)
+ 
+ 		// If the new key is a subset, set the method/handler on this node and finish.
+ 		search = search[commonPrefix:]
+ 		if len(search) == 0 {
+ 			child.setEndpoint(method, handler, pattern)
++			child.priority = priority
+ 			return child
+ 		}
+ 
+@@ -220,7 +229,7 @@ func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handle
+ 			label:  search[0],
+ 			prefix: search,
+ 		}
+-		hn := child.addChild(subchild, search)
++		hn := child.addChild(subchild, search, priority)
+ 		hn.setEndpoint(method, handler, pattern)
+ 		return hn
+ 	}
+@@ -230,12 +239,13 @@ func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handle
+ // For a URL router like chi's, we split the static, param, regexp and wildcard segments
+ // into different nodes. In addition, addChild will recursively call itself until every
+ // pattern segment is added to the url pattern tree as individual nodes, depending on type.
+-func (n *node) addChild(child *node, prefix string) *node {
++func (n *node) addChild(child *node, prefix string, priority int) *node {
+ 	search := prefix
+ 
+ 	// handler leaf node added to the tree is the child.
+ 	// this may be overridden later down the flow
+ 	hn := child
++	child.priority = priority
+ 
+ 	// Parse next segment
+ 	segTyp, _, segRexpat, segTail, segStartIdx, segEndIdx := patNextSegment(search)
+@@ -285,7 +295,7 @@ func (n *node) addChild(child *node, prefix string) *node {
+ 					label:  search[0],
+ 					prefix: search,
+ 				}
+-				hn = child.addChild(nn, search)
++				hn = child.addChild(nn, search, priority)
+ 			}
+ 
+ 		} else if segStartIdx > 0 {
+@@ -304,13 +314,14 @@ func (n *node) addChild(child *node, prefix string) *node {
+ 				label: search[0],
+ 				tail:  segTail,
+ 			}
+-			hn = child.addChild(nn, search)
++			hn = child.addChild(nn, search, priority)
+ 
+ 		}
+ 	}
+ 
+ 	n.children[child.typ] = append(n.children[child.typ], child)
+ 	n.children[child.typ].Sort()
++	n.combine()
+ 	return hn
+ }
+ 
+@@ -320,6 +331,7 @@ func (n *node) replaceChild(label, tail byte, child *node) {
+ 			n.children[child.typ][i] = child
+ 			n.children[child.typ][i].label = label
+ 			n.children[child.typ][i].tail = tail
++			n.combine()
+ 			return
+ 		}
+ 	}
+@@ -400,24 +412,21 @@ func (n *node) findRoute(rctx *Context, method methodTyp, path string) *node {
+ 	nn := n
+ 	search := path
+ 
+-	for t, nds := range nn.children {
+-		ntyp := nodeTyp(t)
+-		if len(nds) == 0 {
+-			continue
+-		}
++	if nn.combined == nil {
++		nn.combine()
++	}
+ 
+-		var xn *node
++	for _, xn := range nn.combined {
++		ntyp := xn.typ
+ 		xsearch := search
+ 
+-		var label byte
+-		if search != "" {
+-			label = search[0]
+-		}
+-
+ 		switch ntyp {
+ 		case ntStatic:
+-			xn = nds.findEdge(label)
+-			if xn == nil || !strings.HasPrefix(xsearch, xn.prefix) {
++			var label byte
++			if xsearch != "" {
++				label = xsearch[0]
++			}
++			if xn.label != label || !strings.HasPrefix(xsearch, xn.prefix) {
+ 				continue
+ 			}
+ 			xsearch = xsearch[len(xn.prefix):]
+@@ -428,75 +437,94 @@ func (n *node) findRoute(rctx *Context, method methodTyp, path string) *node {
+ 				continue
+ 			}
+ 
+-			// serially loop through each node grouped by the tail delimiter
+-			for idx := 0; idx < len(nds); idx++ {
+-				xn = nds[idx]
++			// label for param nodes is the delimiter byte
++			p := strings.IndexByte(xsearch, xn.tail)
+ 
+-				// label for param nodes is the delimiter byte
+-				p := strings.IndexByte(xsearch, xn.tail)
+-
+-				if p < 0 {
+-					if xn.tail == '/' {
+-						p = len(xsearch)
+-					} else {
+-						continue
+-					}
+-				} else if ntyp == ntRegexp && p == 0 {
++			if p < 0 {
++				if xn.tail == '/' {
++					p = len(xsearch)
++				} else {
+ 					continue
+ 				}
++			} else if ntyp == ntRegexp && p == 0 {
++				continue
++			}
+ 
+-				if ntyp == ntRegexp && xn.rex != nil {
+-					if !xn.rex.MatchString(xsearch[:p]) {
+-						continue
+-					}
+-				} else if strings.IndexByte(xsearch[:p], '/') != -1 {
+-					// avoid a match across path segments
++			if ntyp == ntRegexp && xn.rex != nil {
++				if !xn.rex.MatchString(xsearch[:p]) {
+ 					continue
+ 				}
++			} else if strings.IndexByte(xsearch[:p], '/') != -1 {
++				// avoid a match across path segments
++				continue
++			}
+ 
+-				prevlen := len(rctx.routeParams.Values)
+-				rctx.routeParams.Values = append(rctx.routeParams.Values, xsearch[:p])
+-				xsearch = xsearch[p:]
++			prevlen := len(rctx.routeParams.Values)
++			rctx.routeParams.Values = append(rctx.routeParams.Values, xsearch[:p])
++			xsearch = xsearch[p:]
+ 
+-				if len(xsearch) == 0 {
+-					if xn.isLeaf() {
+-						h := xn.endpoints[method]
+-						if h != nil && h.handler != nil {
+-							rctx.routeParams.Keys = append(rctx.routeParams.Keys, h.paramKeys...)
+-							return xn
+-						}
++			if len(xsearch) == 0 {
++				if xn.isLeaf() {
++					h := xn.endpoints[method]
++					if h != nil && h.handler != nil {
++						rctx.routeParams.Keys = append(rctx.routeParams.Keys, h.paramKeys...)
++						return xn
++					}
+ 
+-						for endpoints := range xn.endpoints {
+-							if endpoints == mALL || endpoints == mSTUB {
+-								continue
+-							}
+-							rctx.methodsAllowed = append(rctx.methodsAllowed, endpoints)
++					for endpoints := range xn.endpoints {
++						if endpoints == mALL || endpoints == mSTUB {
++							continue
+ 						}
+-
+-						// flag that the routing context found a route, but not a corresponding
+-						// supported method
+-						rctx.methodNotAllowed = true
++						rctx.methodsAllowed = append(rctx.methodsAllowed, endpoints)
+ 					}
+-				}
+ 
+-				// recursively find the next node on this branch
+-				fin := xn.findRoute(rctx, method, xsearch)
+-				if fin != nil {
+-					return fin
++					// flag that the routing context found a route, but not a corresponding
++					// supported method
++					rctx.methodNotAllowed = true
+ 				}
++			}
+ 
+-				// not found on this branch, reset vars
+-				rctx.routeParams.Values = rctx.routeParams.Values[:prevlen]
+-				xsearch = search
++			// recursively find the next node on this branch
++			fin := xn.findRoute(rctx, method, xsearch)
++			if fin != nil {
++				return fin
+ 			}
+ 
+-			rctx.routeParams.Values = append(rctx.routeParams.Values, "")
++			// not found on this branch, reset vars
++			rctx.routeParams.Values = rctx.routeParams.Values[:prevlen]
++			continue
+ 
+ 		default:
+ 			// catch-all nodes
+-			rctx.routeParams.Values = append(rctx.routeParams.Values, search)
+-			xn = nds[0]
++			prevlen := len(rctx.routeParams.Values)
++			rctx.routeParams.Values = append(rctx.routeParams.Values, xsearch)
+ 			xsearch = ""
++
++			if xn.isLeaf() {
++				h := xn.endpoints[method]
++				if h != nil && h.handler != nil {
++					rctx.routeParams.Keys = append(rctx.routeParams.Keys, h.paramKeys...)
++					return xn
++				}
++
++				for endpoints := range xn.endpoints {
++					if endpoints == mALL || endpoints == mSTUB {
++						continue
++					}
++					rctx.methodsAllowed = append(rctx.methodsAllowed, endpoints)
++				}
++				rctx.methodNotAllowed = true
++			}
++
++			// recursively find the next node..
++			fin := xn.findRoute(rctx, method, xsearch)
++			if fin != nil {
++				return fin
++			}
++
++			// Did not find final handler, let's remove the param here if it was set
++			rctx.routeParams.Values = rctx.routeParams.Values[:prevlen]
++			continue
+ 		}
+ 
+ 		if xn == nil {
+@@ -530,14 +558,6 @@ func (n *node) findRoute(rctx *Context, method methodTyp, path string) *node {
+ 		if fin != nil {
+ 			return fin
+ 		}
+-
+-		// Did not find final handler, let's remove the param here if it was set
+-		if xn.typ > ntStatic {
+-			if len(rctx.routeParams.Values) > 0 {
+-				rctx.routeParams.Values = rctx.routeParams.Values[:len(rctx.routeParams.Values)-1]
+-			}
+-		}
+-
+ 	}
+ 
+ 	return nil

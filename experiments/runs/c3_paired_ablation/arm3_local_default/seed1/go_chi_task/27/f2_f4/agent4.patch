@@ -1,0 +1,232 @@
+diff --git a/mux.go b/mux.go
+index 56fa4d2..b549a72 100644
+--- a/mux.go
++++ b/mux.go
+@@ -127,7 +127,7 @@ func (mx *Mux) Handle(pattern string, handler http.Handler) {
+ // HandleFunc adds the route `pattern` that matches any http method to
+ // execute the `handlerFn` http.HandlerFunc.
+ func (mx *Mux) HandleFunc(pattern string, handlerFn http.HandlerFunc) {
+-	mx.handle(mALL, pattern, handlerFn)
++	mx.Handle(pattern, handlerFn)
+ }
+ 
+ // Method adds the route `pattern` that matches `method` http method to
+@@ -365,7 +365,7 @@ func (mx *Mux) Middlewares() Middlewares {
+ // Note: the *Context state is updated during execution, so manage
+ // the state carefully or make a NewRouteContext().
+ func (mx *Mux) Match(rctx *Context, method, path string) bool {
+-	m, ok := methodMap[method]
++	m, ok := methodMap[strings.ToUpper(method)]
+ 	if !ok {
+ 		return false
+ 	}
+@@ -446,7 +446,7 @@ func (mx *Mux) routeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	if rctx.RouteMethod == "" {
+ 		rctx.RouteMethod = r.Method
+ 	}
+-	method, ok := methodMap[rctx.RouteMethod]
++	method, ok := methodMap[strings.ToUpper(rctx.RouteMethod)]
+ 	if !ok {
+ 		mx.MethodNotAllowedHandler().ServeHTTP(w, r)
+ 		return
+diff --git a/mux_test.go b/mux_test.go
+index 9190cb5..e5e1945 100644
+--- a/mux_test.go
++++ b/mux_test.go
+@@ -1923,3 +1923,67 @@ func BenchmarkMux(b *testing.B) {
+ 		})
+ 	}
+ }
++
++func TestMethodInHandleFunc(t *testing.T) {
++	r := NewRouter()
++	r.HandleFunc("GET /hi", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("hi"))
++	})
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	res, err := http.Get(ts.URL + "/hi")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if res.StatusCode != http.StatusOK {
++		t.Errorf("expected status 200, got %d", res.StatusCode)
++	}
++
++	res, err = http.Post(ts.URL+"/hi", "text/plain", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if res.StatusCode == http.StatusOK {
++		t.Errorf("expected status 404 or 405 for POST, got %d", res.StatusCode)
++	}
++}
++
++func TestMethodCaseInsensitivity(t *testing.T) {
++	r := NewRouter()
++	r.Handle("get /case", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("case"))
++	}))
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	res, err := http.Get(ts.URL + "/case")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if res.StatusCode != http.StatusOK {
++		t.Errorf("expected status 200, got %d", res.StatusCode)
++	}
++}
++
++func TestMethodAlias(t *testing.T) {
++	r := NewRouter()
++	// Test if DEL works for DELETE
++	r.Handle("DEL /delete", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("deleted"))
++	}))
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	req, _ := http.NewRequest("DELETE", ts.URL+"/delete", nil)
++	res, err := http.DefaultClient.Do(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if res.StatusCode != http.StatusOK {
++		t.Errorf("expected status 200 for DELETE, got %d", res.StatusCode)
++	}
++}
+diff --git a/reproduce_issue_test.go b/reproduce_issue_test.go
+new file mode 100644
+index 0000000..6d503da
+--- /dev/null
++++ b/reproduce_issue_test.go
+@@ -0,0 +1,89 @@
++package chi
++
++import (
++"io/ioutil"
++"net/http"
++"net/http/httptest"
++"testing"
++)
++
++func TestHandleMethodPrefix(t *testing.T) {
++	r := NewRouter()
++	r.Handle("GET /prefix/*", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("get prefix"))
++	}))
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	// Matches /prefix/hello
++	res, _ := http.Get(ts.URL + "/prefix/hello")
++	body, _ := ioutil.ReadAll(res.Body)
++	res.Body.Close()
++	if string(body) != "get prefix" {
++		t.Errorf("expected 'get prefix' for /prefix/hello, got '%s'", string(body))
++	}
++
++	// Does it match /prefix ?
++	res, _ = http.Get(ts.URL + "/prefix")
++	body, _ = ioutil.ReadAll(res.Body)
++	res.Body.Close()
++	if res.StatusCode == 200 {
++		t.Logf("/prefix matched: %s", string(body))
++	} else {
++		t.Logf("/prefix did not match: %d", res.StatusCode)
++	}
++
++	// Does it match /prefix/ ?
++	res, _ = http.Get(ts.URL + "/prefix/")
++	body, _ = ioutil.ReadAll(res.Body)
++	res.Body.Close()
++	if string(body) != "get prefix" {
++		t.Errorf("expected 'get prefix' for /prefix/, got '%s'", string(body))
++	}
++}
++
++func TestGetPrefix(t *testing.T) {
++	r := NewRouter()
++	r.Get("/prefix/*", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("get prefix"))
++	})
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	res, _ := http.Get(ts.URL + "/prefix")
++	if res.StatusCode == 200 {
++		t.Log("/prefix matched")
++	} else {
++		t.Logf("/prefix did not match: %d", res.StatusCode)
++	}
++}
++
++
++func TestHandleFuncMethodPrefix(t *testing.T) {
++r := NewRouter()
++defer func() {
++if recover() == nil {
++t.Errorf("expected panic for HandleFunc with method prefix, but it didn't")
++}
++}()
++r.HandleFunc("GET /prefix/*", func(w http.ResponseWriter, r *http.Request) {
++w.Write([]byte("get prefix"))
++})
++}
++
++func TestHandleNoSpacePrefix(t *testing.T) {
++r := NewRouter()
++r.Handle("GET /path*", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++w.Write([]byte("ok"))
++}))
++ts := httptest.NewServer(r)
++defer ts.Close()
++res, _ := http.Get(ts.URL + "/pathways")
++defer res.Body.Close()
++body, _ := ioutil.ReadAll(res.Body)
++if string(body) != "ok" {
++t.Errorf("expected 'ok', got '%s'", string(body))
++}
++}
+diff --git a/tree.go b/tree.go
+index c7d3bc5..45789e6 100644
+--- a/tree.go
++++ b/tree.go
+@@ -41,6 +41,7 @@ var methodMap = map[string]methodTyp{
+ 	http.MethodPost:    mPOST,
+ 	http.MethodPut:     mPUT,
+ 	http.MethodTrace:   mTRACE,
++	"DEL":              mDELETE,
+ }
+ 
+ var reverseMethodMap = map[methodTyp]string{
+@@ -71,6 +72,7 @@ func RegisterMethod(method string) {
+ 	}
+ 	mt := methodTyp(2 << n)
+ 	methodMap[method] = mt
++	reverseMethodMap[mt] = method
+ 	mALL |= mt
+ }
+ 
+@@ -791,12 +793,7 @@ func longestPrefix(k1, k2 string) int {
+ }
+ 
+ func methodTypString(method methodTyp) string {
+-	for s, t := range methodMap {
+-		if method == t {
+-			return s
+-		}
+-	}
+-	return ""
++	return reverseMethodMap[method]
+ }
+ 
+ type nodes []*node

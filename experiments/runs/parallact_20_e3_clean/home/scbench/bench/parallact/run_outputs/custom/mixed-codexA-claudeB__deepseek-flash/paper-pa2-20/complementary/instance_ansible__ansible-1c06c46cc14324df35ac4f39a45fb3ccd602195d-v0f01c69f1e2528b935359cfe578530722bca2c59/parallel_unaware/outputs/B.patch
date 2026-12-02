@@ -1,0 +1,54 @@
+diff --git a/lib/ansible/_internal/_yaml/_constructor.py b/lib/ansible/_internal/_yaml/_constructor.py
+index dd72d37de3..89561236ea 100644
+--- a/lib/ansible/_internal/_yaml/_constructor.py
++++ b/lib/ansible/_internal/_yaml/_constructor.py
+@@ -149,6 +149,16 @@ class AnsibleInstrumentedConstructor(_BaseConstructor):
+         yield data
+         data.extend(self.construct_sequence(node))
+ 
++    def construct_yaml_vault(self, node: Node) -> EncryptedString:
++        ciphertext = self._resolve_and_construct_object(node)
++
++        if not isinstance(ciphertext, str):
++            raise AnsibleConstructorError(problem=f"the {node.tag!r} tag requires a string value", problem_mark=node.start_mark)
++
++        # Vaulted values are never trusted as templates. `EncryptedString` drops any `TrustedAsTemplate` tag it is given,
++        # so only the origin metadata is retained.
++        return AnsibleTagHelper.tag_copy(ciphertext, EncryptedString(ciphertext=AnsibleTagHelper.untag(ciphertext)))
++
+     def _resolve_and_construct_object(self, node):
+         # use a copied node to avoid mutating existing node and tripping the recursion check in construct_object
+         copied_node = copy.copy(node)
+@@ -179,6 +189,7 @@ class AnsibleInstrumentedConstructor(_BaseConstructor):
+             'tag:yaml.org,2002:set': cls.construct_yaml_set,
+             'tag:yaml.org,2002:str': cls.construct_yaml_str,
+             'tag:yaml.org,2002:timestamp': cls.construct_yaml_timestamp,
++            '!vault': cls.construct_yaml_vault,
+         }
+ 
+         for tag, constructor in constructors.items():
+@@ -205,16 +216,6 @@ class AnsibleConstructor(AnsibleInstrumentedConstructor):
+         finally:
+             self._unsafe_depth -= 1
+ 
+-    def construct_yaml_vault(self, node: Node) -> EncryptedString:
+-        ciphertext = self._resolve_and_construct_object(node)
+-
+-        if not isinstance(ciphertext, str):
+-            raise AnsibleConstructorError(problem=f"the {node.tag!r} tag requires a string value", problem_mark=node.start_mark)
+-
+-        encrypted_string = AnsibleTagHelper.tag_copy(ciphertext, EncryptedString(ciphertext=AnsibleTagHelper.untag(ciphertext)))
+-
+-        return encrypted_string
+-
+     def construct_yaml_vault_encrypted(self, node: Node) -> EncryptedString:
+         origin = self._node_position_info(node)
+         display.deprecated(
+@@ -232,7 +233,6 @@ class AnsibleConstructor(AnsibleInstrumentedConstructor):
+ 
+         constructors: dict[str, t.Callable] = {
+             '!unsafe': cls.construct_yaml_unsafe,
+-            '!vault': cls.construct_yaml_vault,
+             '!vault-encrypted': cls.construct_yaml_vault_encrypted,
+         }
+ 

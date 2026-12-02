@@ -1,0 +1,95 @@
+diff --git a/src/activitypub/helpers.js b/src/activitypub/helpers.js
+index fefeb8be06..bf29beea5e 100644
+--- a/src/activitypub/helpers.js
++++ b/src/activitypub/helpers.js
+@@ -94,15 +94,34 @@ Helpers.resolveLocalUid = async (input) => {
+ 		const { host, pathname } = new URL(input);
+ 
+ 		if (host === nconf.get('url_parsed').host) {
+-			slug = pathname.replace(nconf.get('relative_path'), '').split('/').filter(Boolean)[1];
++			const relativePath = nconf.get('relative_path') || '';
++			const normalizedPath = pathname.replace(/\/+$/, '') || '/';
++			const normalizedBase = relativePath.replace(/\/+$/, '') || '/';
++
++			// The base site URL is the application actor
++			if (normalizedPath === normalizedBase) {
++				return 0;
++			}
++
++			slug = pathname.replace(relativePath, '').split('/').filter(Boolean)[1];
+ 		} else {
+ 			throw new Error('[[error:activitypub.invalid-id]]');
+ 		}
+ 	} else if (input.indexOf('@') !== -1) { // Webfinger
+ 		([slug] = input.replace(/^acct:/, '').split('@'));
++
++		// A hostname-style identifier (e.g. `example.org@example.org`) refers to
++		// the application actor
++		const { host, hostname } = nconf.get('url_parsed');
++		if (slug === host || slug === hostname) {
++			return 0;
++		}
+ 	} else {
+ 		throw new Error('[[error:activitypub.invalid-id]]');
+ 	}
+ 
++	if (!slug) {
++		return null;
++	}
+ 	return await user.getUidByUserslug(slug);
+ };
+diff --git a/src/activitypub/inbox.js b/src/activitypub/inbox.js
+index 9434c29688..e7b659f229 100644
+--- a/src/activitypub/inbox.js
++++ b/src/activitypub/inbox.js
+@@ -38,7 +38,8 @@ inbox.update = async (req) => {
+ inbox.follow = async (req) => {
+ 	// Sanity checks
+ 	const localUid = await helpers.resolveLocalUid(req.body.object);
+-	if (!localUid) {
++	// The application actor is represented by uid 0, which is a valid follow target
++	if (!Number.isInteger(localUid) || localUid < 0) {
+ 		throw new Error('[[error:invalid-uid]]');
+ 	}
+ 
+@@ -68,7 +69,8 @@ inbox.follow = async (req) => {
+ };
+ 
+ inbox.isFollowed = async (actorId, uid) => {
+-	if (actorId.indexOf('@') === -1 || parseInt(uid, 10) <= 0) {
++	uid = parseInt(uid, 10);
++	if (!actorId || Number.isNaN(uid) || uid < 0) {
+ 		return false;
+ 	}
+ 	return await db.isSortedSetMember(`followersRemote:${uid}`, actorId);
+diff --git a/src/activitypub/index.js b/src/activitypub/index.js
+index 57227a2e20..0c7001473e 100644
+--- a/src/activitypub/index.js
++++ b/src/activitypub/index.js
+@@ -222,7 +222,8 @@ ActivityPub.send = async (uid, targets, payload) => {
+ 
+ 	payload = {
+ 		'@context': 'https://www.w3.org/ns/activitystreams',
+-		actor: `${nconf.get('url')}/user/${userslug}`,
++		// uid 0 is the application actor, whose id is the base site URL
++		actor: parseInt(uid, 10) > 0 ? `${nconf.get('url')}/user/${userslug}` : `${nconf.get('url')}`,
+ 		...payload,
+ 	};
+ 
+diff --git a/src/routes/activitypub.js b/src/routes/activitypub.js
+index b96e57f83d..1bdc73de08 100644
+--- a/src/routes/activitypub.js
++++ b/src/routes/activitypub.js
+@@ -17,6 +17,12 @@ module.exports = function (app, middleware, controllers) {
+ 	app.get('/', middlewares, controllers.activitypub.actors.application);
+ 	app.get('/user/:userslug', middlewares, controllers.activitypub.actors.user);
+ 
++	app.get('/inbox', middlewares, controllers.activitypub.getInbox);
++	app.post('/inbox', [...middlewares, middleware.activitypub.validate], controllers.activitypub.postInbox);
++
++	app.get('/outbox', middlewares, controllers.activitypub.getOutbox);
++	app.post('/outbox', middlewares, controllers.activitypub.postOutbox);
++
+ 	app.get('/user/:userslug/inbox', middlewares, controllers.activitypub.getInbox);
+ 	app.post('/user/:userslug/inbox', [...middlewares, middleware.activitypub.validate], controllers.activitypub.postInbox);
+ 

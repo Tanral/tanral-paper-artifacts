@@ -1,0 +1,54 @@
+diff --git a/lib/ansible/_internal/_yaml/_constructor.py b/lib/ansible/_internal/_yaml/_constructor.py
+index dd72d37de3..a56e9d4a12 100644
+--- a/lib/ansible/_internal/_yaml/_constructor.py
++++ b/lib/ansible/_internal/_yaml/_constructor.py
+@@ -36,7 +36,7 @@ class _BaseConstructor(SafeConstructor, metaclass=abc.ABCMeta):
+ 
+ 
+ class AnsibleInstrumentedConstructor(_BaseConstructor):
+-    """Ansible constructor which supports Ansible custom behavior such as `Origin` tagging, but no Ansible-specific YAML tags."""
++    """Ansible constructor which supports Ansible custom behavior such as `Origin` tagging and the `!vault` tag, but no other Ansible-specific YAML tags."""
+ 
+     name: t.Any  # provided by the YAML parser, which retrieves it from the stream
+ 
+@@ -138,6 +138,19 @@ class AnsibleInstrumentedConstructor(_BaseConstructor):
+ 
+         return AnsibleTagHelper.tag(value, self._node_position_info(node))
+ 
++    def construct_yaml_vault(self, node: Node) -> EncryptedString:
++        """Construct an `EncryptedString` from a `!vault` scalar, preserving origin metadata without granting template trust."""
++        ciphertext = self._resolve_and_construct_object(node)
++
++        if not isinstance(ciphertext, str):
++            raise AnsibleConstructorError(problem=f"the {node.tag!r} tag requires a string value", problem_mark=node.start_mark)
++
++        # Preserve the ciphertext exactly as written and copy the scalar node's origin metadata.
++        # Encrypted values are never trusted for templating.
++        encrypted_string = EncryptedString(ciphertext=AnsibleTagHelper.untag(ciphertext))
++
++        return AnsibleTagHelper.tag(encrypted_string, self._node_position_info(node))
++
+     def construct_yaml_set(self, node):
+         data = AnsibleTagHelper.tag(set(), self._node_position_info(node))
+         yield data
+@@ -167,6 +180,7 @@ class AnsibleInstrumentedConstructor(_BaseConstructor):
+     @classmethod
+     def _register_constructors(cls) -> None:
+         constructors: dict[str, t.Callable] = {
++            '!vault': cls.construct_yaml_vault,
+             'tag:yaml.org,2002:binary': cls.construct_yaml_binary,
+             'tag:yaml.org,2002:float': cls.construct_yaml_float,
+             'tag:yaml.org,2002:int': cls.construct_yaml_int,
+diff --git a/lib/ansible/_internal/_yaml/_loader.py b/lib/ansible/_internal/_yaml/_loader.py
+index fa14006c0f..fc453a01d0 100644
+--- a/lib/ansible/_internal/_yaml/_loader.py
++++ b/lib/ansible/_internal/_yaml/_loader.py
+@@ -37,7 +37,7 @@ else:
+ 
+ 
+ class AnsibleInstrumentedLoader(_YamlParser, AnsibleInstrumentedConstructor, Resolver):
+-    """Ansible YAML loader which supports Ansible custom behavior such as `Origin` tagging, but no Ansible-specific YAML tags."""
++    """Ansible YAML loader which supports Ansible custom behavior such as `Origin` tagging and the `!vault` tag, but no other Ansible-specific YAML tags."""
+ 
+     def __init__(self, stream: str | bytes | _io.IOBase) -> None:
+         _YamlParser.__init__(self, stream)

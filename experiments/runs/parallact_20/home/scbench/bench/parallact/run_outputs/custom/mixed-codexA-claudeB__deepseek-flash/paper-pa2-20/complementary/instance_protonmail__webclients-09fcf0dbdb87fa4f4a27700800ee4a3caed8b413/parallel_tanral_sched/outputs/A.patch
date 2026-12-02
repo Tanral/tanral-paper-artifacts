@@ -1,0 +1,128 @@
+diff --git a/applications/mail/src/app/helpers/elements.test.ts b/applications/mail/src/app/helpers/elements.test.ts
+index 2472a68f6..0a25d53dc 100644
+--- a/applications/mail/src/app/helpers/elements.test.ts
++++ b/applications/mail/src/app/helpers/elements.test.ts
+@@ -3,7 +3,7 @@ import { MailSettings } from '@proton/shared/lib/interfaces';
+ import { Message } from '@proton/shared/lib/interfaces/mail/Message';
+ 
+ import { Conversation, ConversationLabel } from '../models/conversation';
+-import { getCounterMap, getDate, isConversation, isMessage, isUnread, sort } from './elements';
++import { getCounterMap, getDate, isConversation, isMessage, isProton, isUnread, sort } from './elements';
+ 
+ describe('elements', () => {
+     describe('isConversation / isMessage', () => {
+@@ -20,6 +20,27 @@ describe('elements', () => {
+         });
+     });
+ 
++    describe('isProton', () => {
++        it('should return false for an undefined element', () => {
++            expect(isProton(undefined)).toBe(false);
++        });
++
++        it('should use the IsProton property of a message', () => {
++            const element = { ConversationID: 'something', IsProton: 1 } as Message;
++            expect(isProton(element)).toBe(true);
++        });
++
++        it('should use the IsProton property of a conversation', () => {
++            const element: Conversation = { ID: 'conversationID', IsProton: 1 };
++            expect(isProton(element)).toBe(true);
++        });
++
++        it('should return false when the element is not from Proton', () => {
++            const element: Conversation = { ID: 'conversationID', IsProton: 0 };
++            expect(isProton(element)).toBe(false);
++        });
++    });
++
+     describe('sort', () => {
+         it('should sort by time', () => {
+             const elements = [
+diff --git a/applications/mail/src/app/helpers/elements.ts b/applications/mail/src/app/helpers/elements.ts
+index 25bbddd6a..78aca13aa 100644
+--- a/applications/mail/src/app/helpers/elements.ts
++++ b/applications/mail/src/app/helpers/elements.ts
+@@ -40,6 +40,7 @@ export const getCurrentType = ({ labelID, mailSettings, location }: TypeParams)
+ export const isMessage = (element: Element | undefined): boolean =>
+     typeof (element as Message)?.ConversationID === 'string';
+ export const isConversation = (element: Element | undefined): boolean => !isMessage(element);
++export const isProton = (element: Element | undefined) => !!element?.IsProton;
+ 
+ /**
+  * Get the date of an element.
+diff --git a/applications/mail/src/app/models/conversation.ts b/applications/mail/src/app/models/conversation.ts
+index 5354f366d..b3182be73 100644
+--- a/applications/mail/src/app/models/conversation.ts
++++ b/applications/mail/src/app/models/conversation.ts
+@@ -5,6 +5,7 @@ import { AttachmentInfo } from '@proton/shared/lib/interfaces/mail/Message';
+ export interface Conversation {
+     ID: string;
+     DisplaySenderImage?: number;
++    IsProton?: number;
+     Subject?: string;
+     Size?: number;
+     Time?: number;
+diff --git a/applications/mail/src/app/models/encryptedSearch.ts b/applications/mail/src/app/models/encryptedSearch.ts
+index 1f5685f8b..131faf3f7 100644
+--- a/applications/mail/src/app/models/encryptedSearch.ts
++++ b/applications/mail/src/app/models/encryptedSearch.ts
+@@ -8,6 +8,7 @@ export type ESBaseMessage = Pick<
+     Message,
+     | 'ID'
+     | 'DisplaySenderImage'
++    | 'IsProton'
+     | 'Order'
+     | 'ConversationID'
+     | 'Subject'
+diff --git a/packages/shared/lib/interfaces/mail/Message.ts b/packages/shared/lib/interfaces/mail/Message.ts
+index dadd58211..63ad85cd0 100644
+--- a/packages/shared/lib/interfaces/mail/Message.ts
++++ b/packages/shared/lib/interfaces/mail/Message.ts
+@@ -35,6 +35,7 @@ export interface MessageMetadata {
+     ID: string;
+     Order: number;
+     DisplaySenderImage: number;
++    IsProton?: number;
+     ConversationID: string;
+     Subject: string;
+     Unread: number;
+diff --git a/packages/shared/lib/mail/messages.ts b/packages/shared/lib/mail/messages.ts
+index d6f538520..26ca466d7 100644
+--- a/packages/shared/lib/mail/messages.ts
++++ b/packages/shared/lib/mail/messages.ts
+@@ -108,6 +108,7 @@ export const isBounced = (message: Pick<Message, 'Sender' | 'Subject'>) => {
+ };
+ 
+ export const getSender = (message?: Pick<Message, 'Sender'>) => message?.Sender;
++export const isProton = (message?: Partial<Pick<Message, 'IsProton'>>) => !!message?.IsProton;
+ export const getRecipients = (message?: Partial<Message>) => {
+     const { ToList = [], CCList = [], BCCList = [] } = message || {};
+     return [...ToList, ...CCList, ...BCCList];
+diff --git a/packages/shared/test/mail/message.spec.ts b/packages/shared/test/mail/message.spec.ts
+index 6a0c4906b..ee095a102 100644
+--- a/packages/shared/test/mail/message.spec.ts
++++ b/packages/shared/test/mail/message.spec.ts
+@@ -1,5 +1,5 @@
+ import { Message } from '../../lib/interfaces/mail/Message';
+-import { isBounced } from '../../lib/mail/messages';
++import { isBounced, isProton } from '../../lib/mail/messages';
+ 
+ describe('isBounced helper', () => {
+     const generateMessage = (sender: string, subject: string) =>
+@@ -25,3 +25,15 @@ describe('isBounced helper', () => {
+         expect(isBounced(generateMessage('MAILER-DAEMON@protonmail.com', 'Do you like fishing?'))).toEqual(false);
+     });
+ });
++
++describe('isProton helper', () => {
++    it('should return true when IsProton is set', () => {
++        expect(isProton({ IsProton: 1 })).toEqual(true);
++    });
++
++    it('should return false when IsProton is not set', () => {
++        expect(isProton({ IsProton: 0 })).toEqual(false);
++        expect(isProton({})).toEqual(false);
++        expect(isProton(undefined)).toEqual(false);
++    });
++});

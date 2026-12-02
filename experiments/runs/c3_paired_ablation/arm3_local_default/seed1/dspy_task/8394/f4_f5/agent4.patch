@@ -1,0 +1,351 @@
+diff --git a/dspy/clients/cache.py b/dspy/clients/cache.py
+index bfa7dbde..03f7a850 100644
+--- a/dspy/clients/cache.py
++++ b/dspy/clients/cache.py
+@@ -2,6 +2,7 @@ import copy
+ import inspect
+ import logging
+ import threading
++from collections import Counter
+ from functools import wraps
+ from hashlib import sha256
+ from typing import Any, Dict, Optional
+@@ -58,6 +59,17 @@ class Cache:
+             self.disk_cache = {}
+ 
+         self._lock = threading.RLock()
++        self._stats = Counter(hits=0, mem_hits=0, disk_hits=0, misses=0)
++
++    def stats(self) -> Dict[str, int]:
++        """Return the current global counter dict."""
++        with self._lock:
++            return dict(self._stats)
++
++    def reset_stats(self) -> None:
++        """Clear all global counters."""
++        with self._lock:
++            self._stats = Counter(hits=0, mem_hits=0, disk_hits=0, misses=0)
+ 
+     def __contains__(self, key: str) -> bool:
+         """Check if a key is in the cache."""
+@@ -106,13 +118,36 @@ class Cache:
+         if self.enable_memory_cache and key in self.memory_cache:
+             with self._lock:
+                 response = self.memory_cache[key]
++                self._stats["mem_hits"] += 1
++                self._stats["hits"] += 1
++            from dspy.dsp.utils.settings import settings
++
++            usage_tracker = settings.usage_tracker
++            if usage_tracker:
++                usage_tracker.add_cache_event("mem_hit")
+         elif self.enable_disk_cache and key in self.disk_cache:
+             # Found on disk but not in memory cache, add to memory cache
+             response = self.disk_cache[key]
++            with self._lock:
++                self._stats["disk_hits"] += 1
++                self._stats["hits"] += 1
++            from dspy.dsp.utils.settings import settings
++
++            usage_tracker = settings.usage_tracker
++            if usage_tracker:
++                usage_tracker.add_cache_event("disk_hit")
++
+             if self.enable_memory_cache:
+                 with self._lock:
+                     self.memory_cache[key] = response
+         else:
++            with self._lock:
++                self._stats["misses"] += 1
++            from dspy.dsp.utils.settings import settings
++
++            usage_tracker = settings.usage_tracker
++            if usage_tracker:
++                usage_tracker.add_cache_event("miss")
+             return None
+ 
+         response = copy.deepcopy(response)
+diff --git a/dspy/primitives/prediction.py b/dspy/primitives/prediction.py
+index 670b816b..f9a52e54 100644
+--- a/dspy/primitives/prediction.py
++++ b/dspy/primitives/prediction.py
+@@ -10,6 +10,7 @@ class Prediction(Example):
+ 
+         self._completions = None
+         self._lm_usage = None
++        self._cache_usage = None
+ 
+     def get_lm_usage(self):
+         return self._lm_usage
+@@ -17,6 +18,12 @@ class Prediction(Example):
+     def set_lm_usage(self, value):
+         self._lm_usage = value
+ 
++    def get_cache_usage(self):
++        return self._cache_usage
++
++    def set_cache_usage(self, value):
++        self._cache_usage = value
++
+     @classmethod
+     def from_completions(cls, list_or_dict, signature=None):
+         obj = cls()
+diff --git a/dspy/primitives/program.py b/dspy/primitives/program.py
+index 39457c36..41ba95bb 100644
+--- a/dspy/primitives/program.py
++++ b/dspy/primitives/program.py
+@@ -59,6 +59,7 @@ class Module(BaseModule, metaclass=ProgramMeta):
+                 with track_usage() as usage_tracker:
+                     output = self.forward(*args, **kwargs)
+                 output.set_lm_usage(usage_tracker.get_total_tokens())
++                output.set_cache_usage(usage_tracker.get_total_cache())
+                 return output
+ 
+             return self.forward(*args, **kwargs)
+@@ -74,6 +75,7 @@ class Module(BaseModule, metaclass=ProgramMeta):
+                 with track_usage() as usage_tracker:
+                     output = await self.aforward(*args, **kwargs)
+                     output.set_lm_usage(usage_tracker.get_total_tokens())
++                    output.set_cache_usage(usage_tracker.get_total_cache())
+                     return output
+ 
+             return await self.aforward(*args, **kwargs)
+diff --git a/dspy/utils/usage_tracker.py b/dspy/utils/usage_tracker.py
+index 5199f3ad..2fa2e1a5 100644
+--- a/dspy/utils/usage_tracker.py
++++ b/dspy/utils/usage_tracker.py
+@@ -1,6 +1,6 @@
+ """Usage tracking utilities for DSPy."""
+ 
+-from collections import defaultdict
++from collections import Counter, defaultdict
+ from contextlib import contextmanager
+ from typing import Any
+ 
+@@ -19,6 +19,7 @@ class UsageTracker:
+         #     ],
+         # }
+         self.usage_data = defaultdict(list)
++        self.cache_data = Counter()
+ 
+     def _flatten_usage_entry(self, usage_entry) -> dict[str, dict[str, Any]]:
+         result = dict(usage_entry)
+@@ -49,6 +50,17 @@ class UsageTracker:
+         if len(usage_entry) > 0:
+             self.usage_data[lm].append(self._flatten_usage_entry(usage_entry))
+ 
++    def add_cache_event(self, event_type: str):
++        """Add a cache event to the tracker."""
++        if event_type == "mem_hit":
++            self.cache_data["mem_hits"] += 1
++            self.cache_data["hits"] += 1
++        elif event_type == "disk_hit":
++            self.cache_data["disk_hits"] += 1
++            self.cache_data["hits"] += 1
++        elif event_type == "miss":
++            self.cache_data["misses"] += 1
++
+     def get_total_tokens(self) -> dict[str, dict[str, Any]]:
+         """Calculate total tokens from all tracked usage."""
+         total_usage_by_lm = {}
+@@ -59,6 +71,10 @@ class UsageTracker:
+             total_usage_by_lm[lm] = total_usage
+         return total_usage_by_lm
+ 
++    def get_total_cache(self) -> dict[str, int]:
++        """Calculate total cache events from all tracked usage."""
++        return dict(self.cache_data)
++
+ 
+ @contextmanager
+ def track_usage():
+diff --git a/repro_cache_stats.py b/repro_cache_stats.py
+new file mode 100644
+index 00000000..312df509
+--- /dev/null
++++ b/repro_cache_stats.py
+@@ -0,0 +1,95 @@
++import dspy
++import litellm
++from dspy.utils.usage_tracker import track_usage
++
++def test_cache_stats():
++    # 1. Test global stats
++    dspy.cache.reset_stats()
++    stats = dspy.cache.stats()
++    assert stats == {'hits': 0, 'mem_hits': 0, 'disk_hits': 0, 'misses': 0}
++
++    # Create a simple program
++    class SimpleModule(dspy.Module):
++        def __init__(self):
++            super().__init__()
++            self.predictor = dspy.Predict("question -> answer")
++        
++        def forward(self, question):
++            return self.predictor(question=question)
++
++    # Mock LM to avoid real API calls
++    class MockLM(dspy.LM):
++        def __init__(self):
++            super().__init__("openai/gpt-4o-mini")
++            self.count = 0
++            # Manually wrap forward with request_cache
++            from dspy.clients.cache import request_cache
++            self.forward = request_cache(
++                cache_arg_name="request",
++                ignored_args_for_cache_key=["api_key", "api_base", "base_url"]
++            )(self.forward_raw)
++
++        def forward_raw(self, request, **kwargs):
++            self.count += 1
++            # Mocking the structure returned by litellm_completion
++            class Choice:
++                def __init__(self, text):
++                    self.message = type('obj', (object,), {'content': text})
++                    self.finish_reason = "stop"
++                    self.get = lambda k, d=None: getattr(self, k, d)
++            
++            choices = [Choice('{"answer": "Answer ' + str(self.count) + '"}')]
++            results = type('ModelResponse', (object,), {
++                'choices': choices,
++                'usage': type('Usage', (object,), {'total_tokens': 10, 'get': lambda self, k, d=None: getattr(self, k, d)})(),
++                'model': self.model,
++                'get': lambda self, key, default=None: getattr(self, key, default)
++            })()
++            return results
++        
++        def __call__(self, prompt=None, messages=None, **kwargs):
++            return self.forward(request=dict(model=self.model, messages=messages, **kwargs))
++
++    mock_lm = MockLM()
++    
++    with dspy.settings.context(lm=mock_lm, track_usage=True):
++        program = SimpleModule()
++        
++        # Clear cache first to ensure misses
++        dspy.cache.reset_memory_cache()
++        dspy.cache.reset_stats()
++
++        # First call: miss
++        print("Executing Call 1")
++        res1 = program(question="What is 1+1?")
++        print(f"res1 cache usage: {res1.get_cache_usage()}")
++        assert res1.get_cache_usage().get('misses', 0) == 1
++        assert res1.get_cache_usage().get('hits', 0) == 0
++        
++        # Second call: hit
++        print("Executing Call 2")
++        res2 = program(question="What is 1+1?")
++        print(f"res2 cache usage: {res2.get_cache_usage()}")
++        assert res2.get_cache_usage().get('hits', 0) == 1
++        assert res2.get_cache_usage().get('mem_hits', 0) == 1
++        assert res2.get_cache_usage().get('misses', 0) == 0
++        
++        # Third call: another question (miss)
++        res3 = program(question="What is 2+2?")
++        assert res3.get_cache_usage()['misses'] == 1
++        assert res3.get_cache_usage()['hits'] == 0
++
++    # Verify global stats
++    global_stats = dspy.cache.stats()
++    assert global_stats['hits'] == 1
++    assert global_stats['mem_hits'] == 1
++    assert global_stats['misses'] == 2
++
++    # Reset stats
++    dspy.cache.reset_stats()
++    assert dspy.cache.stats()['hits'] == 0
++
++    print("All tests passed!")
++
++if __name__ == "__main__":
++    test_cache_stats()
+diff --git a/verify_cache_stats.py b/verify_cache_stats.py
+new file mode 100644
+index 00000000..1744da7d
+--- /dev/null
++++ b/verify_cache_stats.py
+@@ -0,0 +1,83 @@
++import dspy
++import litellm
++import ujson
++from dspy.utils.usage_tracker import track_usage
++
++def test_cache_stats():
++    # 1. Test global stats
++    dspy.cache.reset_stats()
++    
++    # Mock LM to avoid real API calls
++    class MockLM(dspy.LM):
++        def __init__(self):
++            super().__init__("openai/gpt-4o-mini")
++            self.count = 0
++
++        def forward(self, prompt=None, messages=None, **kwargs):
++            print(f"DEBUG: MockLM.forward called, count={self.count}")
++            # Mocking the structure returned by litellm_completion
++            class Choice:
++                def __init__(self, text):
++                    self.message = type('obj', (object,), {'content': text})
++                    self.finish_reason = "stop"
++                    self.get = lambda k, d=None: getattr(self, k, d)
++            
++            choices = [Choice('{"answer": "Answer ' + str(self.count) + '"}')]
++            results = type('ModelResponse', (object,), {
++                'choices': choices,
++                'usage': type('Usage', (object,), {
++                    'total_tokens': 10, 
++                    'get': lambda self, k, d=None: getattr(self, k, d),
++                    'keys': lambda self: ['total_tokens'],
++                    '__iter__': lambda self: iter(['total_tokens']),
++                    '__getitem__': lambda self, k: getattr(self, k)
++                })(),
++                'model': self.model,
++                'get': lambda self, key, default=None: getattr(self, key, default)
++            })()
++            return results
++    
++    mock_lm = MockLM()
++    
++    class SimpleProgram(dspy.Module):
++        def __init__(self):
++            super().__init__()
++            self.predictor = dspy.Predict("question -> answer")
++        def forward(self, question):
++            return self.predictor(question=question)
++
++    program = SimpleProgram()
++    
++    with dspy.settings.context(lm=mock_lm, track_usage=True):
++        # Clear cache first to ensure misses
++        dspy.cache.reset_memory_cache()
++        dspy.cache.reset_stats()
++
++        print("Executing Call 1")
++        res1 = program(question="What is 1+1?")
++        
++        # Verify Call 1: Miss
++        stats = dspy.cache.stats()
++        print(f"Global stats after call 1: {stats}")
++        assert stats['misses'] == 1
++        
++        print(f"res1 cache usage: {res1.get_cache_usage()}")
++        assert res1.get_cache_usage().get('misses', 0) == 1
++        
++        print("Executing Call 2 (cached)")
++        res2 = program(question="What is 1+1?")
++        
++        # Verify Call 2: Hit
++        stats = dspy.cache.stats()
++        print(f"Global stats after call 2: {stats}")
++        assert stats['hits'] == 1
++        assert stats['mem_hits'] == 1
++        
++        print(f"res2 cache usage: {res2.get_cache_usage()}")
++        assert res2.get_cache_usage().get('hits', 0) == 1
++        assert res2.get_cache_usage().get('mem_hits', 0) == 1
++
++    print("\nAll cache statistics tests passed!")
++
++if __name__ == "__main__":
++    test_cache_stats()

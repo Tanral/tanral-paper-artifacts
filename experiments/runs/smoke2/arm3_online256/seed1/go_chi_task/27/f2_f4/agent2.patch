@@ -1,0 +1,301 @@
+diff --git a/mux.go b/mux.go
+index 56fa4d2..296cd82 100644
+--- a/mux.go
++++ b/mux.go
+@@ -107,27 +107,28 @@ func (mx *Mux) Use(middlewares ...func(http.Handler) http.Handler) {
+ // Handle adds the route `pattern` that matches any http method to
+ // execute the `handler` http.Handler.
+ func (mx *Mux) Handle(pattern string, handler http.Handler) {
++	method, path := mx.parseMethodPattern(pattern)
++	mx.handle(method, path, handler)
++}
++
++// HandleFunc adds the route `pattern` that matches any http method to
++// execute the `handlerFn` http.HandlerFunc.
++func (mx *Mux) HandleFunc(pattern string, handlerFn http.HandlerFunc) {
++	method, path := mx.parseMethodPattern(pattern)
++	mx.handle(method, path, handlerFn)
++}
++
++func (mx *Mux) parseMethodPattern(pattern string) (methodTyp, string) {
+ 	parts := strings.SplitN(pattern, " ", 2)
+-	if len(parts) == 2 {
++	if len(parts) == 2 && !strings.HasPrefix(parts[0], "/") {
+ 		methodStr := strings.ToUpper(parts[0])
+-		path := parts[1]
+-
+ 		method, ok := methodMap[methodStr]
+ 		if !ok {
+ 			panic("chi: invalid HTTP method specified in pattern: " + methodStr)
+ 		}
+-
+-		mx.handle(method, path, handler)
+-		return
++		return method, parts[1]
+ 	}
+-
+-	mx.handle(mALL, pattern, handler)
+-}
+-
+-// HandleFunc adds the route `pattern` that matches any http method to
+-// execute the `handlerFn` http.HandlerFunc.
+-func (mx *Mux) HandleFunc(pattern string, handlerFn http.HandlerFunc) {
+-	mx.handle(mALL, pattern, handlerFn)
++	return mALL, pattern
+ }
+ 
+ // Method adds the route `pattern` that matches `method` http method to
+@@ -365,7 +366,7 @@ func (mx *Mux) Middlewares() Middlewares {
+ // Note: the *Context state is updated during execution, so manage
+ // the state carefully or make a NewRouteContext().
+ func (mx *Mux) Match(rctx *Context, method, path string) bool {
+-	m, ok := methodMap[method]
++	m, ok := methodMap[strings.ToUpper(method)]
+ 	if !ok {
+ 		return false
+ 	}
+@@ -446,7 +447,7 @@ func (mx *Mux) routeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	if rctx.RouteMethod == "" {
+ 		rctx.RouteMethod = r.Method
+ 	}
+-	method, ok := methodMap[rctx.RouteMethod]
++	method, ok := methodMap[strings.ToUpper(rctx.RouteMethod)]
+ 	if !ok {
+ 		mx.MethodNotAllowedHandler().ServeHTTP(w, r)
+ 		return
+diff --git a/mux_test.go b/mux_test.go
+index 9190cb5..6e53557 100644
+--- a/mux_test.go
++++ b/mux_test.go
+@@ -596,6 +596,7 @@ func TestMuxWith(t *testing.T) {
+ 			cmwHandler1++
+ 			r = r.WithContext(context.WithValue(r.Context(), ctxKey{"inline1"}, "yes"))
+ 			next.ServeHTTP(w, r)
++
+ 		})
+ 	}
+ 	mw2 := func(next http.Handler) http.Handler {
+@@ -715,6 +716,90 @@ func TestMuxHandlePatternValidation(t *testing.T) {
+ 	}
+ }
+ 
++func TestMuxHandleFuncPatternValidation(t *testing.T) {
++	testCases := []struct {
++		name           string
++		pattern        string
++		shouldPanic    bool
++		method         string // Method to be used for the test request
++		path           string // Path to be used for the test request
++		expectedBody   string // Expected response body
++		expectedStatus int    // Expected HTTP status code
++	}{
++		// Valid patterns
++		{
++			name:           "Valid pattern without HTTP GET",
++			pattern:        "/user/{id}",
++			shouldPanic:    false,
++			method:         "GET",
++			path:           "/user/123",
++			expectedBody:   "without-prefix GET",
++			expectedStatus: http.StatusOK,
++		},
++		{
++			name:           "Valid pattern with HTTP POST",
++			pattern:        "POST /products/{id}",
++			shouldPanic:    false,
++			method:         "POST",
++			path:           "/products/456",
++			expectedBody:   "with-prefix POST",
++			expectedStatus: http.StatusOK,
++		},
++		{
++			name:           "Valid pattern with prefix matching",
++			pattern:        "GET /api/v1/*",
++			shouldPanic:    false,
++			method:         "GET",
++			path:           "/api/v1/users",
++			expectedBody:   "get api v1",
++			expectedStatus: http.StatusOK,
++		},
++		// Invalid patterns
++		{
++			name:        "Invalid pattern with no method",
++			pattern:     "INVALID/user/{id}",
++			shouldPanic: true,
++		},
++		{
++			name:        "Invalid pattern with supported method",
++			pattern:     "GET/user/{id}",
++			shouldPanic: true,
++		},
++		{
++			name:        "Invalid pattern with unsupported method",
++			pattern:     "UNSUPPORTED /unsupported-method",
++			shouldPanic: true,
++		},
++	}
++
++	for _, tc := range testCases {
++		t.Run(tc.name, func(t *testing.T) {
++			defer func() {
++				if r := recover(); r != nil && !tc.shouldPanic {
++					t.Errorf("Unexpected panic for pattern %s", tc.pattern)
++				}
++			}()
++
++			r := NewRouter()
++			r.HandleFunc(tc.pattern, func(w http.ResponseWriter, r *http.Request) {
++				w.Write([]byte(tc.expectedBody))
++			})
++
++			if !tc.shouldPanic {
++				ts := httptest.NewServer(r)
++				defer ts.Close()
++
++				resp, body := testRequest(t, ts, tc.method, tc.path, nil)
++				if body != tc.expectedBody || resp.StatusCode != tc.expectedStatus {
++					t.Errorf("Expected status %d and body %s; got status %d and body %s for pattern %s",
++						tc.expectedStatus, tc.expectedBody, resp.StatusCode, body, tc.pattern)
++				}
++			}
++		})
++	}
++}
++
++
+ func TestRouterFromMuxWith(t *testing.T) {
+ 	t.Parallel()
+ 
+@@ -1872,6 +1957,71 @@ func (k ctxKey) String() string {
+ 	return "context value " + k.name
+ }
+ 
++func TestHandlePrefix(t *testing.T) {
++	r := NewRouter()
++
++	r.Handle("GET /api/v1/*", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("get api v1: " + URLParam(r, "*")))
++	}))
++
++	r.Handle("POST /api/v1/*", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("post api v1: " + URLParam(r, "*")))
++	}))
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	if _, body := testRequest(t, ts, "GET", "/api/v1/users", nil); body != "get api v1: users" {
++		t.Errorf("expected 'get api v1: users', got '%s'", body)
++	}
++
++	if _, body := testRequest(t, ts, "POST", "/api/v1/users", nil); body != "post api v1: users" {
++		t.Errorf("expected 'post api v1: users', got '%s'", body)
++	}
++}
++
++func TestHandleFuncPrefix(t *testing.T) {
++	r := NewRouter()
++
++	r.HandleFunc("GET /api/v2/*", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("get api v2: " + URLParam(r, "*")))
++	})
++
++	r.HandleFunc("POST /api/v2/*", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("post api v2: " + URLParam(r, "*")))
++	})
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	if _, body := testRequest(t, ts, "GET", "/api/v2/users", nil); body != "get api v2: users" {
++		t.Errorf("expected 'get api v2: users', got '%s'", body)
++	}
++
++	if _, body := testRequest(t, ts, "POST", "/api/v2/users", nil); body != "post api v2: users" {
++		t.Errorf("expected 'post api v2: users', got '%s'", body)
++	}
++}
++
++func TestHandleFuncPrefixMatchBase(t *testing.T) {
++	r := NewRouter()
++
++	r.HandleFunc("GET /api/v3/*", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("get api v3: " + URLParam(r, "*")))
++	})
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	if resp, body := testRequest(t, ts, "GET", "/api/v3", nil); resp.StatusCode != 404 {
++		t.Errorf("expected 404 for base path without slash, got %d '%s'", resp.StatusCode, body)
++	}
++
++	if _, body := testRequest(t, ts, "GET", "/api/v3/", nil); body != "get api v3: " {
++		t.Errorf("expected 'get api v3: ' for base path with slash, got '%s'", body)
++	}
++}
++
+ func BenchmarkMux(b *testing.B) {
+ 	h1 := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+ 	h2 := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+@@ -1923,3 +2073,48 @@ func BenchmarkMux(b *testing.B) {
+ 		})
+ 	}
+ }
++
++func TestMethodAliasesAndCaseInsensitivity(t *testing.T) {
++r := NewRouter()
++
++r.HandleFunc("get /case-insensitive", func(w http.ResponseWriter, r *http.Request) {
++w.Write([]byte("get"))
++})
++r.HandleFunc("DEL /alias", func(w http.ResponseWriter, r *http.Request) {
++w.Write([]byte("delete"))
++})
++r.Method("get", "/method-case", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++w.Write([]byte("method-get"))
++}))
++
++ts := httptest.NewServer(r)
++defer ts.Close()
++
++tests := []struct {
++method string
++path   string
++want   string
++}{
++{"GET", "/case-insensitive", "get"},
++{"get", "/case-insensitive", "get"},
++{"DELETE", "/alias", "delete"},
++{"DEL", "/alias", "delete"},
++{"GET", "/method-case", "method-get"},
++{"get", "/method-case", "method-get"},
++}
++
++for _, tt := range tests {
++req, _ := http.NewRequest(tt.method, ts.URL+tt.path, nil)
++res, err := http.DefaultClient.Do(req)
++if err != nil {
++t.Fatal(err)
++}
++if res.StatusCode != http.StatusOK {
++t.Errorf("%s %s: expected status 200, got %d", tt.method, tt.path, res.StatusCode)
++}
++body, _ := io.ReadAll(res.Body)
++if string(body) != tt.want {
++t.Errorf("%s %s: expected body %q, got %q", tt.method, tt.path, tt.want, string(body))
++}
++}
++}
+diff --git a/tree.go b/tree.go
+index c7d3bc5..4e78d2f 100644
+--- a/tree.go
++++ b/tree.go
+@@ -41,6 +41,7 @@ var methodMap = map[string]methodTyp{
+ 	http.MethodPost:    mPOST,
+ 	http.MethodPut:     mPUT,
+ 	http.MethodTrace:   mTRACE,
++	"DEL":              mDELETE,
+ }
+ 
+ var reverseMethodMap = map[methodTyp]string{

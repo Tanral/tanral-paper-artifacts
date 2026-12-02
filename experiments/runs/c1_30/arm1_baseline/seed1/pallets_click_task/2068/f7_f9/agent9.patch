@@ -1,0 +1,94 @@
+diff --git a/src/click/_termui_impl.py b/src/click/_termui_impl.py
+index 7b97bfb..afe2752 100644
+--- a/src/click/_termui_impl.py
++++ b/src/click/_termui_impl.py
+@@ -483,11 +483,13 @@ class Editor:
+         self,
+         editor: str | None = None,
+         env: cabc.Mapping[str, str] | None = None,
++        isolate_env: bool = False,
+         require_save: bool = True,
+         extension: str = ".txt",
+     ) -> None:
+         self.editor = editor
+         self.env = env
++        self.isolate_env = isolate_env
+         self.require_save = require_save
+         self.extension = extension
+ 
+@@ -505,13 +507,46 @@ class Editor:
+                 return editor
+         return "vi"
+ 
++    def _filter_environ(self, env: cabc.Mapping[str, str]) -> dict[str, str]:
++        keep_prefixes = ("LC_", "LANG")
++        keep_exact = {
++            "PATH",
++            "HOME",
++            "USER",
++            "LOGNAME",
++            "SHELL",
++            "TERM",
++            "DISPLAY",
++            "EDITOR",
++            "VISUAL",
++        }
++        sensitive_patterns = ("TOKEN", "KEY", "SECRET", "PASS", "AUTH", "CREDENTIALS")
++        filtered = {}
++
++        for k, v in env.items():
++            k_upper = k.upper()
++            is_essential = k_upper in keep_exact or any(
++                k_upper.startswith(p) for p in keep_prefixes
++            )
++            is_sensitive = any(p in k_upper for p in sensitive_patterns)
++
++            if is_essential or not is_sensitive:
++                filtered[k] = v
++
++        return filtered
++
+     def edit_file(self, filename: str) -> None:
+         import subprocess
+ 
+         editor = self.get_editor()
+         environ: dict[str, str] | None = None
+ 
+-        if self.env:
++        if self.isolate_env:
++            if self.env is not None:
++                environ = dict(self.env)
++            else:
++                environ = self._filter_environ(os.environ)
++        elif self.env:
+             environ = os.environ.copy()
+             environ.update(self.env)
+ 
+diff --git a/src/click/termui.py b/src/click/termui.py
+index e14e670..5951005 100644
+--- a/src/click/termui.py
++++ b/src/click/termui.py
+@@ -647,6 +647,7 @@ def edit(
+     text: t.AnyStr | None = None,
+     editor: str | None = None,
+     env: cabc.Mapping[str, str] | None = None,
++    isolate_env: bool = False,
+     require_save: bool = True,
+     extension: str = ".txt",
+     filename: str | None = None,
+@@ -669,6 +670,7 @@ def edit(
+     :param editor: optionally the editor to use.  Defaults to automatic
+                    detection.
+     :param env: environment variables to forward to the editor.
++    :param isolate_env: filter out potentially sensitive environment variables.
+     :param require_save: if this is true, then not saving in the editor
+                          will make the return value become `None`.
+     :param extension: the extension to tell the editor about.  This defaults
+@@ -681,6 +683,7 @@ def edit(
+     from ._termui_impl import Editor
+ 
+     ed = Editor(editor=editor, env=env, require_save=require_save, extension=extension)
++    ed.isolate_env = isolate_env
+ 
+     if filename is None:
+         return ed.edit(text)

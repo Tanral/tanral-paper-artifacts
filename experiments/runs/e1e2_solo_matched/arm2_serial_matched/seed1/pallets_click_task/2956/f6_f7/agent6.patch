@@ -1,0 +1,96 @@
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..07f4544 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -1360,6 +1360,39 @@ class Command:
+         try:
+             try:
+                 with self.make_context(prog_name, args, **extra) as ctx:
++                    for param in self.get_params(ctx):
++                        if (
++                            isinstance(param, Option)
++                            and isinstance(param.default, dict)
++                            and ctx.get_parameter_source(param.name)
++                            == ParameterSource.DEFAULT
++                        ):
++                            new_default = None
++
++                            for src_opt_name, mapping in param.default.items():
++                                for p in self.get_params(ctx):
++                                    if src_opt_name in p.opts:
++                                        src_value = ctx.params.get(p.name)  # type: ignore
++                                        src_value_str = (
++                                            "True"
++                                            if src_value is True
++                                            else "False"
++                                            if src_value is False
++                                            else str(src_value)
++                                        )
++
++                                        if src_value_str in mapping:
++                                            new_default = mapping[src_value_str]
++
++                                        break
++
++                            if new_default is not None:
++                                ctx.params[param.name] = param.process_value(  # type: ignore
++                                    ctx, new_default
++                                )
++                            elif param.required:
++                                raise MissingParameter(ctx=ctx, param=param)
++
+                     rv = self.invoke(ctx)
+                     if not standalone_mode:
+                         return rv
+@@ -2348,7 +2381,11 @@ class Parameter:
+     def process_value(self, ctx: Context, value: t.Any) -> t.Any:
+         value = self.type_cast_value(ctx, value)
+ 
+-        if self.required and self.value_is_missing(value):
++        if (
++            self.required
++            and self.value_is_missing(value)
++            and not (self.param_type_name == "option" and isinstance(self.default, dict))
++        ):
+             raise MissingParameter(ctx=ctx, param=self)
+ 
+         if self.callback is not None:
+@@ -2637,6 +2674,13 @@ class Option(Parameter):
+         self.show_choices = show_choices
+         self.show_envvar = show_envvar
+ 
++        if isinstance(self.default, dict):
++            for k, v in self.default.items():
++                if not isinstance(k, str):
++                    raise TypeError("Dynamic default keys must be strings")
++                if not isinstance(v, dict):
++                    raise TypeError("Dynamic default values must be dictionaries")
++
+         if __debug__:
+             if deprecated and prompt:
+                 raise ValueError("`deprecated` options cannot use `prompt`.")
+@@ -2861,9 +2905,13 @@ class Option(Parameter):
+         elif ctx.show_default is not None:
+             show_default = ctx.show_default
+ 
+-        if show_default_is_str or (show_default and (default_value is not None)):
++        if show_default_is_str or (
++            show_default and (default_value is not None or isinstance(self.default, dict))
++        ):
+             if show_default_is_str:
+                 default_string = f"({self.show_default})"
++            elif isinstance(self.default, dict):
++                default_string = _("(dynamic)")
+             elif isinstance(default_value, (list, tuple)):
+                 default_string = ", ".join(str(d) for d in default_value)
+             elif inspect.isfunction(default_value):
+@@ -2912,6 +2960,9 @@ class Option(Parameter):
+     def get_default(
+         self, ctx: Context, call: bool = True
+     ) -> t.Any | t.Callable[[], t.Any] | None:
++        if isinstance(self.default, dict):
++            return None
++
+         # If we're a non boolean flag our default is more complex because
+         # we need to look at all flags in the same group to figure out
+         # if we're the default one in which case we return the flag

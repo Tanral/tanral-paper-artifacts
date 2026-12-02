@@ -1,0 +1,262 @@
+diff --git a/src/click/_termui_impl.py b/src/click/_termui_impl.py
+index 7b97bfb..d490a2c 100644
+--- a/src/click/_termui_impl.py
++++ b/src/click/_termui_impl.py
+@@ -485,11 +485,13 @@ class Editor:
+         env: cabc.Mapping[str, str] | None = None,
+         require_save: bool = True,
+         extension: str = ".txt",
++        editor_args: list[str] | None = None,
+     ) -> None:
+         self.editor = editor
+         self.env = env
+         self.require_save = require_save
+         self.extension = extension
++        self.editor_args = editor_args
+ 
+     def get_editor(self) -> str:
+         if self.editor is not None:
+@@ -505,8 +507,12 @@ class Editor:
+                 return editor
+         return "vi"
+ 
+-    def edit_file(self, filename: str) -> None:
++    def edit_files(self, filenames: str | cabc.Iterable[str]) -> None:
+         import subprocess
++        import shlex
++
++        if isinstance(filenames, str):
++            filenames = [filenames]
+ 
+         editor = self.get_editor()
+         environ: dict[str, str] | None = None
+@@ -515,8 +521,16 @@ class Editor:
+             environ = os.environ.copy()
+             environ.update(self.env)
+ 
++        args = []
++
++        if self.editor_args:
++            args.extend(self.editor_args)
++
++        args.extend(filenames)
++        args_str = " ".join(shlex.quote(a) for a in args)
++
+         try:
+-            c = subprocess.Popen(f'{editor} "{filename}"', env=environ, shell=True)
++            c = subprocess.Popen(f"{editor} {args_str}", env=environ, shell=True)
+             exit_code = c.wait()
+             if exit_code != 0:
+                 raise ClickException(
+@@ -527,6 +541,9 @@ class Editor:
+                 _("{editor}: Editing failed: {e}").format(editor=editor, e=e)
+             ) from e
+ 
++    def edit_file(self, filename: str) -> None:
++        return self.edit_files(filename)
++
+     def edit(self, text: t.AnyStr | None) -> t.AnyStr | None:
+         import tempfile
+ 
+@@ -559,7 +576,7 @@ class Editor:
+             # recorded, so get the new recorded value.
+             timestamp = os.path.getmtime(name)
+ 
+-            self.edit_file(name)
++            self.edit_files(name)
+ 
+             if self.require_save and os.path.getmtime(name) == timestamp:
+                 return None
+diff --git a/src/click/termui.py b/src/click/termui.py
+index e14e670..834edae 100644
+--- a/src/click/termui.py
++++ b/src/click/termui.py
+@@ -643,13 +643,38 @@ def secho(
+     return echo(message, file=file, nl=nl, err=err, color=color)
+ 
+ 
++@t.overload
++def edit(
++    text: t.AnyStr,
++    editor: str | None = None,
++    env: cabc.Mapping[str, str] | None = None,
++    require_save: bool = True,
++    extension: str = ".txt",
++    filename: None = None,
++    editor_args: list[str] | None = None,
++) -> t.AnyStr | None: ...
++
++
++@t.overload
++def edit(
++    text: None = None,
++    editor: str | None = None,
++    env: cabc.Mapping[str, str] | None = None,
++    require_save: bool = True,
++    extension: str = ".txt",
++    filename: str | cabc.Iterable[str] | None = None,
++    editor_args: list[str] | None = None,
++) -> None: ...
++
++
+ def edit(
+     text: t.AnyStr | None = None,
+     editor: str | None = None,
+     env: cabc.Mapping[str, str] | None = None,
+     require_save: bool = True,
+     extension: str = ".txt",
+-    filename: str | None = None,
++    filename: str | cabc.Iterable[str] | None = None,
++    editor_args: list[str] | None = None,
+ ) -> t.AnyStr | None:
+     r"""Edits the given text in the defined editor.  If an editor is given
+     (should be the full path to the executable but the regular operating
+@@ -677,15 +702,26 @@ def edit(
+     :param filename: if provided it will edit this file instead of the
+                      provided text contents.  It will not use a temporary
+                      file as an indirection in that case.
++    :param editor_args: a list of arguments to pass to the editor.
++
++    .. versionchanged:: 8.2.0
++        The ``filename`` parameter accepts an iterable of strings to edit
++        multiple files at once.
+     """
+     from ._termui_impl import Editor
+ 
+-    ed = Editor(editor=editor, env=env, require_save=require_save, extension=extension)
++    ed = Editor(
++        editor=editor,
++        env=env,
++        require_save=require_save,
++        extension=extension,
++        editor_args=editor_args,
++    )
+ 
+     if filename is None:
+         return ed.edit(text)
+ 
+-    ed.edit_file(filename)
++    ed.edit_files(filename)
+     return None
+ 
+ 
+diff --git a/tests/test_editor_args.py b/tests/test_editor_args.py
+new file mode 100644
+index 0000000..5cd29f3
+--- /dev/null
++++ b/tests/test_editor_args.py
+@@ -0,0 +1,80 @@
++import click
++import pytest
++import sys
++import os
++
++def test_edit_with_args(tmp_path):
++    f1 = tmp_path / "file.txt"
++    f1.write_text("initial")
++    
++    # Editor script that checks for specific arguments
++    editor_script = tmp_path / "editor.py"
++    editor_script.write_text("""
++import sys
++args = sys.argv[1:]
++if '--check-arg' in args:
++    filename = args[-1]
++    with open(filename, 'a') as f:
++        f.write(' with-arg')
++""")
++    
++    click.edit(filename=str(f1), editor=f"{sys.executable} {editor_script}", editor_args=["--check-arg"])
++    
++    assert f1.read_text() == "initial with-arg"
++
++def test_edit_with_multiple_args(tmp_path):
++    f1 = tmp_path / "file.txt"
++    f1.write_text("initial")
++    
++    editor_script = tmp_path / "editor.py"
++    editor_script.write_text("""
++import sys
++args = sys.argv[1:]
++if '--arg1' in args and '--arg2' in args:
++    filename = args[-1]
++    with open(filename, 'a') as f:
++        f.write(' both-args')
++""")
++    
++    click.edit(filename=str(f1), editor=f"{sys.executable} {editor_script}", editor_args=["--arg1", "--arg2"])
++    
++    assert f1.read_text() == "initial both-args"
++
++def test_edit_text_with_args(tmp_path):
++    # When editing text, it uses a temporary file
++    editor_script = tmp_path / "editor.py"
++    editor_script.write_text("""
++import sys
++args = sys.argv[1:]
++if '--text-arg' in args:
++    filename = args[-1]
++    with open(filename, 'w') as f:
++        f.write('text from editor with arg')
++""")
++    
++    result = click.edit("initial text", editor=f"{sys.executable} {editor_script}", editor_args=["--text-arg"])
++    assert result == "text from editor with arg"
++
++def test_edit_multiple_files_with_args(tmp_path):
++    f1 = tmp_path / "file1.txt"
++    f2 = tmp_path / "file2.txt"
++    f1.write_text("f1")
++    f2.write_text("f2")
++    
++    editor_script = tmp_path / "editor.py"
++    editor_script.write_text("""
++import sys
++args = sys.argv[1:]
++if '--multi-arg' in args:
++    # Arguments after --multi-arg but before filenames
++    # In our implementation, it should be: editor --multi-arg file1 file2
++    files = [a for a in args if a.endswith('.txt')]
++    for f in files:
++        with open(f, 'a') as fp:
++            fp.write(' edited')
++""")
++    
++    click.edit(filename=[str(f1), str(f2)], editor=f"{sys.executable} {editor_script}", editor_args=["--multi-arg"])
++    
++    assert f1.read_text() == "f1 edited"
++    assert f2.read_text() == "f2 edited"
+diff --git a/tests/test_termui.py b/tests/test_termui.py
+index 8fdfe8d..7e2eb65 100644
+--- a/tests/test_termui.py
++++ b/tests/test_termui.py
+@@ -470,3 +470,29 @@ def test_false_show_default_cause_no_default_display_in_prompt(runner):
+     # is False
+     result = runner.invoke(cmd, input="my-input", standalone_mode=False)
+     assert "my-default-value" not in result.output
++
++def test_edit_multiple(runner):
++    import os
++    import sys
++    import tempfile
++    from click.termui import edit
++
++    with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as f1, \
++         tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as f2:
++        f1.write(b"file1")
++        f1.close()
++        f2.write(b"file2")
++        f2.close()
++
++        try:
++            editor = f"{sys.executable} -c \"import sys; [open(f, 'a').write('Edited') for f in sys.argv[1:]]\""
++            edit(filename=[f1.name, f2.name], editor=editor)
++
++            with open(f1.name, "r") as f:
++                assert f.read() == "file1Edited"
++            with open(f2.name, "r") as f:
++                assert f.read() == "file2Edited"
++        finally:
++            os.unlink(f1.name)
++            os.unlink(f2.name)
++

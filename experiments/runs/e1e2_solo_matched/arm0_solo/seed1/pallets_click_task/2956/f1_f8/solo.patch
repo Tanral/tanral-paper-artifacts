@@ -1,0 +1,255 @@
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..e9220bf 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -307,6 +307,9 @@ class Context:
+         #: the collected prefixes of the command's options.
+         self._opt_prefixes: set[str] = set(parent._opt_prefixes) if parent else set()
+ 
++        self._track_changes = command.track_changes
++        self._option_history: dict[str, list[dict[str, t.Any]]] = {}
++
+         if obj is None and parent is not None:
+             obj = parent.obj
+ 
+@@ -839,6 +842,45 @@ class Context:
+         """
+         return self._parameter_source.get(name)
+ 
++    def get_option_history(self, name_or_flag: str) -> list[dict[str, t.Any]] | None:
++        """Retrieve the history of an option's values.
++
++        :param name_or_flag: The parameter name or one of its option flags.
++        :return: A list of history records, or ``None`` if tracking is disabled.
++        """
++        if not self._track_changes:
++            return None
++
++        name = name_or_flag
++        if name_or_flag.startswith("-"):
++            for param in self.command.params:
++                if isinstance(param, Option) and name_or_flag in param.opts:
++                    name = param.name  # type: ignore
++                    break
++
++        return self._option_history.get(name, [])
++
++    def _record_option_history(
++        self, name: str, value: t.Any, source: ParameterSource
++    ) -> None:
++        """Internal method to record the change of an option value.
++
++        :param name: The name of the parameter.
++        :param value: The new value.
++        :param source: The source of the value.
++        """
++        if not self._track_changes:
++            return
++
++        import time
++
++        if name not in self._option_history:
++            self._option_history[name] = []
++
++        self._option_history[name].append(
++            {"value": value, "source": source, "timestamp": time.time()}
++        )
++
+ 
+ class Command:
+     """Commands are the basic building block of command line interfaces in
+@@ -916,6 +958,7 @@ class Command:
+         no_args_is_help: bool = False,
+         hidden: bool = False,
+         deprecated: bool | str = False,
++        track_changes: bool = False,
+     ) -> None:
+         #: the name the command thinks it has.  Upon registering a command
+         #: on a :class:`Group` the group will default the command name
+@@ -945,6 +988,7 @@ class Command:
+         self.no_args_is_help = no_args_is_help
+         self.hidden = hidden
+         self.deprecated = deprecated
++        self.track_changes = track_changes
+ 
+     def to_info_dict(self, ctx: Context) -> dict[str, t.Any]:
+         return {
+@@ -1521,9 +1565,10 @@ class Group(Command):
+         subcommand_metavar: str | None = None,
+         chain: bool = False,
+         result_callback: t.Callable[..., t.Any] | None = None,
++        track_changes: bool = False,
+         **kwargs: t.Any,
+     ) -> None:
+-        super().__init__(name, **kwargs)
++        super().__init__(name, track_changes=track_changes, **kwargs)
+ 
+         if commands is None:
+             commands = {}
+@@ -2411,6 +2456,7 @@ class Parameter:
+                 echo(style(message, fg="red"), err=True)
+ 
+             ctx.set_parameter_source(self.name, source)  # type: ignore
++            ctx._record_option_history(self.name, value, source)  # type: ignore
+ 
+             try:
+                 value = self.process_value(ctx, value)
+@@ -2549,6 +2595,7 @@ class Option(Parameter):
+         show_choices: bool = True,
+         show_envvar: bool = False,
+         deprecated: bool | str = False,
++        auto_complete: bool = False,
+         **attrs: t.Any,
+     ) -> None:
+         if help:
+@@ -2582,6 +2629,7 @@ class Option(Parameter):
+         self.prompt_required = prompt_required
+         self.hide_input = hide_input
+         self.hidden = hidden
++        self.auto_complete = auto_complete
+ 
+         # If prompt is enabled but not required, then the option can be
+         # used as a flag to indicate using prompt or flag_value.
+@@ -2671,6 +2719,7 @@ class Option(Parameter):
+             flag_value=self.flag_value,
+             count=self.count,
+             hidden=self.hidden,
++            auto_complete=getattr(self, "auto_complete", False),
+         )
+         return info_dict
+ 
+@@ -2679,6 +2728,66 @@ class Option(Parameter):
+         if self.show_envvar:
+             result += f" (env var: '{self.envvar}')"
+         return result
++    def shell_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
++        """Return a list of completions for the incomplete value. If a
++        ``shell_complete`` function was given during init, it is used.
++        Otherwise, if ``auto_complete`` is enabled, smart completion is used.
++        Otherwise, the :attr:`type`
++        :meth:`~click.types.ParamType.shell_complete` function is used.
++
++        :param ctx: Invocation context for this command.
++        :param incomplete: Value being completed. May be empty.
++
++        .. versionadded:: 8.0
++        """
++        if self._custom_shell_complete is not None:
++            return super().shell_complete(ctx, incomplete)
++
++        if self.auto_complete:
++            return self._smart_complete(ctx, incomplete)
++
++        return super().shell_complete(ctx, incomplete)
++
++    def _smart_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
++        """Perform smart auto-completion based on the option name and context."""
++        from .shell_completion import CompletionItem
++
++        if any(opt == "--user" for opt in self.opts):
++            try:
++                import pwd
++
++                return [
++                    CompletionItem(entry.pw_name)
++                    for entry in pwd.getpwall()
++                    if entry.pw_name.startswith(incomplete)
++                ]
++            except ImportError:
++                return []
++
++        if any(opt == "--branch" for opt in self.opts):
++            try:
++                import subprocess
++
++                out = subprocess.check_output(
++                    ["git", "branch", "-a", "--format=%(refname:short)"],
++                    stderr=subprocess.DEVNULL,
++                    text=True,
++                )
++                return [
++                    CompletionItem(line)
++                    for line in out.splitlines()
++                    if line.startswith(incomplete)
++                ]
++            except (subprocess.CalledProcessError, FileNotFoundError):
++                return []
++
++        if any(opt == "--file" for opt in self.opts):
++            from .types import Path
++
++            return Path().shell_complete(ctx, self, incomplete)
++
++        return []
++
+ 
+     def _parse_decls(
+         self, decls: cabc.Sequence[str], expose_value: bool
+diff --git a/src/click/decorators.py b/src/click/decorators.py
+index 21f4c34..7f73824 100644
+--- a/src/click/decorators.py
++++ b/src/click/decorators.py
+@@ -168,6 +168,7 @@ def command(
+ def command(
+     name: str | _AnyCallable | None = None,
+     cls: type[CmdType] | None = None,
++    track_changes: bool = False,
+     **attrs: t.Any,
+ ) -> Command | t.Callable[[_AnyCallable], Command | CmdType]:
+     r"""Creates a new :class:`Command` and uses the decorated function as
+@@ -245,7 +246,13 @@ def command(
+             if sep and suffix in {"command", "cmd", "group", "grp"}:
+                 cmd_name = cmd_left
+ 
+-        cmd = cls(name=cmd_name, callback=f, params=params, **attrs)
++        cmd = cls(
++            name=cmd_name,
++            callback=f,
++            params=params,
++            track_changes=track_changes,
++            **attrs,
++        )
+         cmd.__doc__ = f.__doc__
+         return cmd
+ 
+@@ -293,6 +300,7 @@ def group(
+ def group(
+     name: str | _AnyCallable | None = None,
+     cls: type[GrpType] | None = None,
++    track_changes: bool = False,
+     **attrs: t.Any,
+ ) -> Group | t.Callable[[_AnyCallable], Group | GrpType]:
+     """Creates a new :class:`Group` with a function as callback.  This
+@@ -306,9 +314,9 @@ def group(
+         cls = t.cast("type[GrpType]", Group)
+ 
+     if callable(name):
+-        return command(cls=cls, **attrs)(name)
++        return command(cls=cls, track_changes=track_changes, **attrs)(name)
+ 
+-    return command(name, cls, **attrs)
++    return command(name, cls, track_changes=track_changes, **attrs)
+ 
+ 
+ def _param_memo(f: t.Callable[..., t.Any], param: Parameter) -> None:
+@@ -350,7 +358,10 @@ def argument(
+ 
+ 
+ def option(
+-    *param_decls: str, cls: type[Option] | None = None, **attrs: t.Any
++    *param_decls: str,
++    cls: type[Option] | None = None,
++    auto_complete: bool = False,
++    **attrs: t.Any,
+ ) -> t.Callable[[FC], FC]:
+     """Attaches an option to the command.  All positional arguments are
+     passed as parameter declarations to :class:`Option`; all keyword
+@@ -371,7 +382,7 @@ def option(
+         cls = Option
+ 
+     def decorator(f: FC) -> FC:
+-        _param_memo(f, cls(param_decls, **attrs))
++        _param_memo(f, cls(param_decls, auto_complete=auto_complete, **attrs))
+         return f
+ 
+     return decorator

@@ -1,0 +1,199 @@
+diff --git a/Tests/test_imageops.py b/Tests/test_imageops.py
+index 3621aa50f..f9c55baf0 100644
+--- a/Tests/test_imageops.py
++++ b/Tests/test_imageops.py
+@@ -469,6 +469,75 @@ def test_exif_transpose_in_place() -> None:
+         assert 0x0112 not in im.getexif()
+         assert_image_equal(im, expected)
+ 
++def test_exif_transpose_tuple_xmp() -> None:
++    im = hopper()
++    im.getexif()[0x0112] = 3
++    im.info["xmp"] = (
++        b'some xmp data <tiff:Orientation>3</tiff:Orientation>',
++        b"more xmp data",
++    )
++
++    ImageOps.exif_transpose(im, in_place=True)
++
++    assert im.info["xmp"] == (b"some xmp data ", b"more xmp data")
++    assert im.getexif().get(0x0112) is None
++
++
++def test_exif_transpose_logging() -> None:
++    # Test with a callable
++    messages = []
++
++    def logger(msg: str) -> None:
++        messages.append(msg)
++
++    with Image.open("Tests/images/hopper.jpg") as im:
++        # hopper.jpg doesn't have orientation tag (defaults to 1)
++        ImageOps.exif_transpose(im, logger=logger)
++
++    assert "Orientation tag: 1" in messages
++    # No transposition or removal should be logged
++    assert len(messages) == 1
++
++    messages.clear()
++    with Image.open("Tests/images/hopper_orientation_6.jpg") as im:
++        ImageOps.exif_transpose(im, logger=logger)
++
++    assert "Orientation tag: 6" in messages
++    assert "Transposing image with method" in messages[1]
++    assert "Removing orientation tag from EXIF" in messages
++
++    # Test with a logger-like object
++    import logging
++
++    class ListHandler(logging.Handler):
++        def __init__(self) -> None:
++            super().__init__()
++            self.messages: list[str] = []
++
++        def emit(self, record: logging.LogRecord) -> None:
++            self.messages.append(record.getMessage())
++
++    logger_obj = logging.getLogger("test_exif_transpose")
++    logger_obj.setLevel(logging.DEBUG)
++    handler = ListHandler()
++    logger_obj.addHandler(handler)
++
++    with Image.open("Tests/images/hopper_orientation_6.jpg") as im:
++        ImageOps.exif_transpose(im, logger=logger_obj)
++
++    assert "Orientation tag: 6" in handler.messages
++    assert any("Transposing image with method" in msg for msg in handler.messages)
++    assert "Removing orientation tag from EXIF" in handler.messages
++
++    # Test with XMP orientation
++    messages.clear()
++    with Image.open("Tests/images/xmp_tags_orientation.png") as im:
++        ImageOps.exif_transpose(im, logger=logger)
++    assert any("Removing orientation from XML:com.adobe.xmp info" in msg for msg in messages)
++    assert any("Removing orientation from xmp info" in msg for msg in messages)
++
++
++
+ 
+ def test_autocontrast_unsupported_mode() -> None:
+     im = Image.new("RGBA", (1, 1))
+diff --git a/src/PIL/ImageOps.py b/src/PIL/ImageOps.py
+index fef1d7328..62b4081a7 100644
+--- a/src/PIL/ImageOps.py
++++ b/src/PIL/ImageOps.py
+@@ -19,10 +19,11 @@
+ from __future__ import annotations
+ 
+ import functools
++import logging
+ import operator
+ import re
+ from collections.abc import Sequence
+-from typing import Literal, Protocol, cast, overload
++from typing import Any, Callable, Literal, Protocol, cast, overload
+ 
+ from . import ExifTags, Image, ImagePalette
+ 
+@@ -674,16 +675,29 @@ def solarize(image: Image.Image, threshold: int = 128) -> Image.Image:
+ 
+ 
+ @overload
+-def exif_transpose(image: Image.Image, *, in_place: Literal[True]) -> None: ...
++def exif_transpose(
++    image: Image.Image,
++    *,
++    in_place: Literal[True],
++    logger: logging.Logger | Callable[[str], Any] | None = None,
++) -> None: ...
+ 
+ 
+ @overload
+ def exif_transpose(
+-    image: Image.Image, *, in_place: Literal[False] = False
++    image: Image.Image,
++    *,
++    in_place: Literal[False] = False,
++    logger: logging.Logger | Callable[[str], Any] | None = None,
+ ) -> Image.Image: ...
+ 
+ 
+-def exif_transpose(image: Image.Image, *, in_place: bool = False) -> Image.Image | None:
++def exif_transpose(
++    image: Image.Image,
++    *,
++    in_place: bool = False,
++    logger: logging.Logger | Callable[[str], Any] | None = None,
++) -> Image.Image | None:
+     """
+     If an image has an EXIF Orientation tag, other than 1, transpose the image
+     accordingly, and remove the orientation data.
+@@ -694,10 +708,19 @@ def exif_transpose(image: Image.Image, *, in_place: bool = False) -> Image.Image
+         If ``False`` (default), a new :py:class:`~PIL.Image.Image` object is returned
+         with the transposition applied. If there is no transposition, a copy of the
+         image will be returned.
++    :param logger: A logger object or a callable that will receive messages.
+     """
++    def _log(message: str) -> None:
++        if logger:
++            if isinstance(logger, logging.Logger):
++                logger.debug(message)
++            else:
++                logger(message)
++
+     image.load()
+     image_exif = image.getexif()
+     orientation = image_exif.get(ExifTags.Base.Orientation, 1)
++    _log(f"Orientation tag: {orientation}")
+     method = {
+         2: Image.Transpose.FLIP_LEFT_RIGHT,
+         3: Image.Transpose.ROTATE_180,
+@@ -708,6 +731,7 @@ def exif_transpose(image: Image.Image, *, in_place: bool = False) -> Image.Image
+         8: Image.Transpose.ROTATE_90,
+     }.get(orientation)
+     if method is not None:
++        _log(f"Transposing image with method {method}")
+         if in_place:
+             image.im = image.im.transpose(method)
+             image._size = image.im.size
+@@ -717,6 +741,7 @@ def exif_transpose(image: Image.Image, *, in_place: bool = False) -> Image.Image
+ 
+         exif = exif_image.getexif()
+         if ExifTags.Base.Orientation in exif:
++            _log("Removing orientation tag from EXIF")
+             del exif[ExifTags.Base.Orientation]
+             if "exif" in exif_image.info:
+                 exif_image.info["exif"] = exif.tobytes()
+@@ -724,16 +749,27 @@ def exif_transpose(image: Image.Image, *, in_place: bool = False) -> Image.Image
+                 exif_image.info["Raw profile type exif"] = exif.tobytes().hex()
+             for key in ("XML:com.adobe.xmp", "xmp"):
+                 if key in exif_image.info:
++                    _log(f"Removing orientation from {key} info")
+                     for pattern in (
+                         r'tiff:Orientation="([0-9])"',
+                         r"<tiff:Orientation>([0-9])</tiff:Orientation>",
+                     ):
+                         value = exif_image.info[key]
+-                        exif_image.info[key] = (
+-                            re.sub(pattern, "", value)
+-                            if isinstance(value, str)
+-                            else re.sub(pattern.encode(), b"", value)
+-                        )
++                        if isinstance(value, str):
++                            exif_image.info[key] = re.sub(pattern, "", value)
++                        elif isinstance(value, bytes):
++                            exif_image.info[key] = re.sub(pattern.encode(), b"", value)
++                        elif isinstance(value, tuple):
++                            exif_image.info[key] = tuple(
++                                re.sub(pattern, "", v)
++                                if isinstance(v, str)
++                                else (
++                                    re.sub(pattern.encode(), b"", v)
++                                    if isinstance(v, bytes)
++                                    else v
++                                )
++                                for v in value
++                            )
+         if not in_place:
+             return transposed_image
+     elif not in_place:

@@ -1,0 +1,186 @@
+diff --git a/mux.go b/mux.go
+index 56fa4d2..23f6765 100644
+--- a/mux.go
++++ b/mux.go
+@@ -107,27 +107,37 @@ func (mx *Mux) Use(middlewares ...func(http.Handler) http.Handler) {
+ // Handle adds the route `pattern` that matches any http method to
+ // execute the `handler` http.Handler.
+ func (mx *Mux) Handle(pattern string, handler http.Handler) {
+-	parts := strings.SplitN(pattern, " ", 2)
+-	if len(parts) == 2 {
+-		methodStr := strings.ToUpper(parts[0])
+-		path := parts[1]
++	method := mALL
++	path := pattern
+ 
+-		method, ok := methodMap[methodStr]
+-		if !ok {
++	if parts := strings.SplitN(pattern, " ", 2); len(parts) == 2 {
++		methodStr := strings.ToUpper(parts[0])
++		if m, ok := methodMap[methodStr]; ok {
++			method = m
++			path = parts[1]
++
++			if len(path) > 2 && strings.HasSuffix(path, "/*") {
++				prefix := path[:len(path)-2]
++				if prefix == "" {
++					prefix = "/"
++				}
++				mx.handle(method, prefix, handler)
++				if !strings.HasSuffix(prefix, "/") {
++					mx.handle(method, prefix+"/", handler)
++				}
++			}
++		} else {
+ 			panic("chi: invalid HTTP method specified in pattern: " + methodStr)
+ 		}
+-
+-		mx.handle(method, path, handler)
+-		return
+ 	}
+ 
+-	mx.handle(mALL, pattern, handler)
++	mx.handle(method, path, handler)
+ }
+ 
+ // HandleFunc adds the route `pattern` that matches any http method to
+ // execute the `handlerFn` http.HandlerFunc.
+ func (mx *Mux) HandleFunc(pattern string, handlerFn http.HandlerFunc) {
+-	mx.handle(mALL, pattern, handlerFn)
++	mx.Handle(pattern, handlerFn)
+ }
+ 
+ // Method adds the route `pattern` that matches `method` http method to
+@@ -365,7 +375,7 @@ func (mx *Mux) Middlewares() Middlewares {
+ // Note: the *Context state is updated during execution, so manage
+ // the state carefully or make a NewRouteContext().
+ func (mx *Mux) Match(rctx *Context, method, path string) bool {
+-	m, ok := methodMap[method]
++	m, ok := methodMap[strings.ToUpper(method)]
+ 	if !ok {
+ 		return false
+ 	}
+@@ -446,7 +456,7 @@ func (mx *Mux) routeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	if rctx.RouteMethod == "" {
+ 		rctx.RouteMethod = r.Method
+ 	}
+-	method, ok := methodMap[rctx.RouteMethod]
++	method, ok := methodMap[strings.ToUpper(rctx.RouteMethod)]
+ 	if !ok {
+ 		mx.MethodNotAllowedHandler().ServeHTTP(w, r)
+ 		return
+diff --git a/mux_test.go b/mux_test.go
+index 9190cb5..55483a4 100644
+--- a/mux_test.go
++++ b/mux_test.go
+@@ -1923,3 +1923,76 @@ func BenchmarkMux(b *testing.B) {
+ 		})
+ 	}
+ }
++
++func TestMethodAliasesAndCaseInsensitivity(t *testing.T) {
++	r := NewRouter()
++
++	r.Handle("get /handle-get", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("handle-get"))
++	}))
++
++	r.HandleFunc("post /handlefunc-post", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("handlefunc-post"))
++	})
++
++	r.Handle("DEL /handle-del", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("handle-del"))
++	}))
++
++	r.HandleFunc("del /handlefunc-del", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("handlefunc-del"))
++	})
++
++	r.Method("get", "/method-get", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("method-get"))
++	}))
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	tests := []struct {
++		method string
++		path   string
++		expect string
++	}{
++		{"GET", "/handle-get", "handle-get"},
++		{"POST", "/handlefunc-post", "handlefunc-post"},
++		{"DELETE", "/handle-del", "handle-del"},
++		{"DELETE", "/handlefunc-del", "handlefunc-del"},
++		{"GET", "/method-get", "method-get"},
++	}
++
++	for _, tt := range tests {
++		req, _ := http.NewRequest(tt.method, ts.URL+tt.path, nil)
++		resp, _ := http.DefaultClient.Do(req)
++		if resp.StatusCode != http.StatusOK {
++			t.Errorf("%s %s: expected status 200, got %d", tt.method, tt.path, resp.StatusCode)
++			continue
++		}
++		body, _ := ioutil.ReadAll(resp.Body)
++		resp.Body.Close()
++		if string(body) != tt.expect {
++			t.Errorf("%s %s: expected body %q, got %q", tt.method, tt.path, tt.expect, string(body))
++		}
++	}
++}
++
++func TestMuxHandlePrefix(t *testing.T) {
++	r := NewRouter()
++	r.Handle("GET /api/*", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("api prefix"))
++	}))
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	for _, path := range []string{"/api/foo", "/api/", "/api"} {
++		res, err := http.Get(ts.URL + path)
++		if err != nil {
++			t.Fatalf("path %s: error: %v", path, err)
++		}
++		if res.StatusCode != 200 {
++			t.Errorf("path %s: expected status 200, got %d", path, res.StatusCode)
++		}
++	}
++}
+diff --git a/tree.go b/tree.go
+index c7d3bc5..5ed1e3c 100644
+--- a/tree.go
++++ b/tree.go
+@@ -34,6 +34,7 @@ var mALL = mCONNECT | mDELETE | mGET | mHEAD |
+ var methodMap = map[string]methodTyp{
+ 	http.MethodConnect: mCONNECT,
+ 	http.MethodDelete:  mDELETE,
++	"DEL":              mDELETE,
+ 	http.MethodGet:     mGET,
+ 	http.MethodHead:    mHEAD,
+ 	http.MethodOptions: mOPTIONS,
+@@ -71,6 +72,7 @@ func RegisterMethod(method string) {
+ 	}
+ 	mt := methodTyp(2 << n)
+ 	methodMap[method] = mt
++	reverseMethodMap[mt] = method
+ 	mALL |= mt
+ }
+ 
+@@ -791,12 +793,7 @@ func longestPrefix(k1, k2 string) int {
+ }
+ 
+ func methodTypString(method methodTyp) string {
+-	for s, t := range methodMap {
+-		if method == t {
+-			return s
+-		}
+-	}
+-	return ""
++	return reverseMethodMap[method]
+ }
+ 
+ type nodes []*node

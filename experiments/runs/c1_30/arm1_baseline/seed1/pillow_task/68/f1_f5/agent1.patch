@@ -1,0 +1,120 @@
+diff --git a/Tests/test_imageops.py b/Tests/test_imageops.py
+index 3621aa50f..058c36d03 100644
+--- a/Tests/test_imageops.py
++++ b/Tests/test_imageops.py
+@@ -458,6 +458,29 @@ def test_exif_transpose_xml_without_xmp() -> None:
+         assert 0x0112 not in transposed_im.getexif()
+ 
+ 
++def test_exif_transpose_xmp_tuple() -> None:
++    im = Image.new("RGB", (100, 100))
++    exif = im.getexif()
++    exif[0x0112] = 2
++    im.info["exif"] = exif.tobytes()
++
++    # Add XMP data as a tuple in the info dictionary
++    xmp_data = (
++        b"<?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?>",
++        b"<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description rdf:about='' xmlns:tiff='http://ns.adobe.com/tiff/1.0/' tiff:Orientation=\"2\"/></rdf:RDF></x:xmpmeta>",
++        b"<?xpacket end='w'?>",
++    )
++    im.info["xmp"] = xmp_data
++
++    transposed_im = ImageOps.exif_transpose(im)
++    assert transposed_im.info["xmp"] == (
++        b"<?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?>",
++        b"<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description rdf:about='' xmlns:tiff='http://ns.adobe.com/tiff/1.0/' /></rdf:RDF></x:xmpmeta>",
++        b"<?xpacket end='w'?>",
++    )
++    assert 0x0112 not in transposed_im.getexif()
++
++
+ def test_exif_transpose_in_place() -> None:
+     with Image.open("Tests/images/orientation_rectangle.jpg") as im:
+         assert im.size == (2, 1)
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 000000000..38e8a2cf8
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,51 @@
++
++import unittest
++from PIL import Image, ImageOps
++import io
++
++class TestExifTransposeXmpTuple(unittest.TestCase):
++    def test_exif_transpose_xmp_tuple(self):
++        # Create a simple image with orientation and XMP data as a tuple
++        im = Image.new("RGB", (100, 100))
++        exif = im.getexif()
++        exif[274] = 2  # Orientation: FLIP_LEFT_RIGHT
++        im.info["exif"] = exif.tobytes()
++        
++        # Add XMP data as a tuple in the info dictionary
++        # In the reported issue, it's mentioned it happens when XMP data is wrapped in <?xpacket> tags
++        # and stored as a tuple.
++        xmp_data = (b"<?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?>", b"<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description rdf:about='' xmlns:tiff='http://ns.adobe.com/tiff/1.0/' tiff:Orientation=\"2\"/></rdf:RDF></x:xmpmeta>", b"<?xpacket end='w'?>")
++        im.info["xmp"] = xmp_data
++        
++        # This should not raise TypeError
++        print(f"Image info before: {im.info}")
++        print(f"Image EXIF before: {list(im.getexif().items())}")
++        try:
++            transposed_im = ImageOps.exif_transpose(im)
++            print(f"Image info after: {transposed_im.info}")
++            print(f"Image EXIF after: {list(transposed_im.getexif().items())}")
++        except TypeError as e:
++            self.fail(f"exif_transpose raised TypeError: {e}")
++        
++        # Check if transposed correctly
++        self.assertEqual(transposed_im.size, (100, 100))
++        # Orientation should be removed from exif
++        self.assertNotIn(274, transposed_im.getexif())
++
++    def test_exif_transpose_xmp_tuple_tag(self):
++        # Create a simple image with orientation and XMP data as a tuple using tag format
++        im = Image.new("RGB", (100, 100))
++        exif = im.getexif()
++        exif[274] = 2  # Orientation: FLIP_LEFT_RIGHT
++        im.info["exif"] = exif.tobytes()
++        
++        xmp_data = (b"<?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?>", b"<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description rdf:about='' xmlns:tiff='http://ns.adobe.com/tiff/1.0/'><tiff:Orientation>2</tiff:Orientation></rdf:Description></rdf:RDF></x:xmpmeta>", b"<?xpacket end='w'?>")
++        im.info["xmp"] = xmp_data
++        
++        transposed_im = ImageOps.exif_transpose(im)
++        
++        self.assertNotIn(b"<tiff:Orientation>2</tiff:Orientation>", transposed_im.info["xmp"][1])
++        self.assertNotIn(274, transposed_im.getexif())
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/PIL/ImageOps.py b/src/PIL/ImageOps.py
+index fef1d7328..15756574d 100644
+--- a/src/PIL/ImageOps.py
++++ b/src/PIL/ImageOps.py
+@@ -729,11 +729,19 @@ def exif_transpose(image: Image.Image, *, in_place: bool = False) -> Image.Image
+                         r"<tiff:Orientation>([0-9])</tiff:Orientation>",
+                     ):
+                         value = exif_image.info[key]
+-                        exif_image.info[key] = (
+-                            re.sub(pattern, "", value)
+-                            if isinstance(value, str)
+-                            else re.sub(pattern.encode(), b"", value)
+-                        )
++                        if isinstance(value, (list, tuple)):
++                            exif_image.info[key] = type(value)(
++                                re.sub(pattern, "", v)
++                                if isinstance(v, str)
++                                else re.sub(pattern.encode(), b"", v)
++                                if isinstance(v, (bytes, bytearray))
++                                else v
++                                for v in value
++                            )
++                        elif isinstance(value, str):
++                            exif_image.info[key] = re.sub(pattern, "", value)
++                        elif isinstance(value, (bytes, bytearray)):
++                            exif_image.info[key] = re.sub(pattern.encode(), b"", value)
+         if not in_place:
+             return transposed_image
+     elif not in_place:

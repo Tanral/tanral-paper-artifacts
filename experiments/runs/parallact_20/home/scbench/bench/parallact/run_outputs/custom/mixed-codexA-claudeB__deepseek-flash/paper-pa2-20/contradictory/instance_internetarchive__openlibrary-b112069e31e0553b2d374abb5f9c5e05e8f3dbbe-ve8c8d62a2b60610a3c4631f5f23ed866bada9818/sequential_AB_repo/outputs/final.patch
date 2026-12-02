@@ -1,0 +1,268 @@
+diff --git a/openlibrary/catalog/add_book/__init__.py b/openlibrary/catalog/add_book/__init__.py
+index f3476c48d0..1d88e57da3 100644
+--- a/openlibrary/catalog/add_book/__init__.py
++++ b/openlibrary/catalog/add_book/__init__.py
+@@ -71,6 +71,12 @@ re_lang = re.compile('^/languages/([a-z]{3})$')
+ ISBD_UNIT_PUNCT = ' : '  # ISBD cataloging title-unit separator punctuation
+ SUSPECT_PUBLICATION_DATES: Final = ["1900", "January 1, 1900", "1900-01-01"]
+ SOURCE_RECORDS_REQUIRING_DATE_SCRUTINY: Final = ["amazon", "bwb", "promise"]
++# Throw-away values that satisfy validation until real metadata is available.
++PLACEHOLDER_METADATA_VALUES: Final = {
++    'authors': [{'name': '????'}],
++    'publish_date': '????',
++    'publishers': ['????'],
++}
+ 
+ 
+ type_map = {
+@@ -798,11 +804,11 @@ def normalize_import_record(rec: dict) -> None:
+     # valid publishers, authors, and publish_date. If data are unavailable, we
+     # provide throw-away data which validates. We use ["????"] as an override,
+     # but this must be removed prior to import.
+-    if rec.get('publishers') == ["????"]:
++    if rec.get('publishers') == PLACEHOLDER_METADATA_VALUES['publishers']:
+         rec.pop('publishers')
+-    if rec.get('authors') == [{"name": "????"}]:
++    if rec.get('authors') == PLACEHOLDER_METADATA_VALUES['authors']:
+         rec.pop('authors')
+-    if rec.get('publish_date') == "????":
++    if rec.get('publish_date') == PLACEHOLDER_METADATA_VALUES['publish_date']:
+         rec.pop('publish_date')
+ 
+     # Remove suspect publication dates from certain sources (e.g. 1900 from Amazon).
+@@ -987,6 +993,16 @@ def should_overwrite_promise_item(
+     return bool(safeget(lambda: edition['source_records'][0], '').startswith("promise"))
+ 
+ 
++def _is_missing_or_placeholder(rec: dict[str, Any], field: str) -> bool:
++    """Return True if `field` is absent/empty or holds a legacy '????' placeholder."""
++    value = rec.get(field)
++    if not value:
++        return True
++    return field in PLACEHOLDER_METADATA_VALUES and (
++        value == PLACEHOLDER_METADATA_VALUES[field]
++    )
++
++
+ def supplement_rec_with_import_item_metadata(
+     rec: dict[str, Any], identifier: str
+ ) -> None:
+@@ -1009,7 +1025,9 @@ def supplement_rec_with_import_item_metadata(
+     if import_item := ImportItem.find_staged_or_pending([identifier]).first():
+         import_item_metadata = json.loads(import_item.get("data", '{}'))
+         for field in import_fields:
+-            if not rec.get(field) and (staged_field := import_item_metadata.get(field)):
++            if _is_missing_or_placeholder(rec, field) and (
++                staged_field := import_item_metadata.get(field)
++            ):
+                 rec[field] = staged_field
+ 
+ 
+diff --git a/openlibrary/catalog/add_book/tests/test_add_book.py b/openlibrary/catalog/add_book/tests/test_add_book.py
+index ed3bdb09a6..89e2504852 100644
+--- a/openlibrary/catalog/add_book/tests/test_add_book.py
++++ b/openlibrary/catalog/add_book/tests/test_add_book.py
+@@ -1,3 +1,4 @@
++import json
+ import os
+ import pytest
+ 
+@@ -20,6 +21,7 @@ from openlibrary.catalog.add_book import (
+     should_overwrite_promise_item,
+     SourceNeedsISBN,
+     split_subtitle,
++    supplement_rec_with_import_item_metadata,
+     validate_record,
+ )
+ 
+@@ -1745,3 +1747,89 @@ class TestNormalizeImportRecord:
+         """
+         normalize_import_record(rec=rec)
+         assert rec == expected
++
++
++class TestSupplementRecWithImportItemMetadata:
++    @pytest.fixture()
++    def mock_staged_item(self, monkeypatch):
++        from openlibrary.core.imports import ImportItem
++
++        def set_metadata(metadata):
++            class _ResultSet:
++                def first(self):
++                    return {'data': json.dumps(metadata)}
++
++            monkeypatch.setattr(
++                ImportItem,
++                'find_staged_or_pending',
++                staticmethod(lambda identifiers: _ResultSet()),
++            )
++
++        return set_metadata
++
++    def test_placeholder_values_are_replaced(self, mock_staged_item):
++        mock_staged_item(
++            {
++                'authors': [{'name': 'A Real Author'}],
++                'publish_date': '2001',
++                'publishers': ['A Real Publisher'],
++            }
++        )
++        rec = {
++            'title': 'title',
++            'authors': [{'name': '????'}],
++            'publish_date': '????',
++            'publishers': ['????'],
++        }
++
++        supplement_rec_with_import_item_metadata(rec, 'someid')
++
++        assert rec == {
++            'title': 'title',
++            'authors': [{'name': 'A Real Author'}],
++            'publish_date': '2001',
++            'publishers': ['A Real Publisher'],
++        }
++
++    def test_genuine_values_are_preserved(self, mock_staged_item):
++        mock_staged_item(
++            {
++                'authors': [{'name': 'Staged Author'}],
++                'publish_date': '2001',
++                'publishers': ['Staged Publisher'],
++            }
++        )
++        rec = {
++            'title': 'title',
++            'authors': [{'name': 'Original Author'}],
++            'publish_date': '1999',
++            'publishers': ['Original Publisher'],
++        }
++
++        supplement_rec_with_import_item_metadata(rec, 'someid')
++
++        assert rec == {
++            'title': 'title',
++            'authors': [{'name': 'Original Author'}],
++            'publish_date': '1999',
++            'publishers': ['Original Publisher'],
++        }
++
++    def test_absent_and_empty_values_are_filled(self, mock_staged_item):
++        mock_staged_item(
++            {
++                'authors': [{'name': 'Staged Author'}],
++                'publish_date': '2001',
++                'publishers': ['Staged Publisher'],
++            }
++        )
++        rec = {'title': 'title', 'publishers': []}
++
++        supplement_rec_with_import_item_metadata(rec, 'someid')
++
++        assert rec == {
++            'title': 'title',
++            'authors': [{'name': 'Staged Author'}],
++            'publish_date': '2001',
++            'publishers': ['Staged Publisher'],
++        }
+diff --git a/openlibrary/plugins/importapi/import_validator.py b/openlibrary/plugins/importapi/import_validator.py
+index 41b23d4b3b..82282f938a 100644
+--- a/openlibrary/plugins/importapi/import_validator.py
++++ b/openlibrary/plugins/importapi/import_validator.py
+@@ -1,19 +1,27 @@
+-from typing import Annotated, Any, TypeVar
++from typing import Annotated, Any, Final, TypeVar
+ 
+ from annotated_types import MinLen
+-from pydantic import BaseModel, ValidationError
++from pydantic import BaseModel, ValidationError, model_validator
+ 
+ T = TypeVar("T")
+ 
+ NonEmptyList = Annotated[list[T], MinLen(1)]
+ NonEmptyStr = Annotated[str, MinLen(1)]
+ 
++STRONG_IDENTIFIERS: Final = {"isbn_10", "isbn_13", "lccn"}
++
+ 
+ class Author(BaseModel):
+     name: NonEmptyStr
+ 
+ 
+-class Book(BaseModel):
++class CompleteBookPlus(BaseModel):
++    """
++    The model for a complete book, plus source_records and publishers.
++
++    A complete book has title, authors, and publish_date. See #9440.
++    """
++
+     title: NonEmptyStr
+     source_records: NonEmptyList[NonEmptyStr]
+     authors: NonEmptyList[Author]
+@@ -21,16 +29,61 @@ class Book(BaseModel):
+     publish_date: NonEmptyStr
+ 
+ 
++class StrongIdentifierBookPlus(BaseModel):
++    """
++    The model for a book with a title, strong identifier, plus source_records.
++
++    Having one or more strong identifiers is sufficient here. See #9440.
++    """
++
++    title: NonEmptyStr
++    source_records: NonEmptyList[NonEmptyStr]
++    isbn_10: NonEmptyList[NonEmptyStr] | None = None
++    isbn_13: NonEmptyList[NonEmptyStr] | None = None
++    lccn: NonEmptyList[NonEmptyStr] | None = None
++
++    @model_validator(mode="after")
++    def at_least_one_valid_strong_identifier(self):
++        if not any([self.isbn_10, self.isbn_13, self.lccn]):
++            raise ValueError(
++                f"At least one of the following must be provided: {', '.join(STRONG_IDENTIFIERS)}"
++            )
++
++        return self
++
++
++# Backwards-compatible alias for callers that imported the original model name.
++Book = CompleteBookPlus
++
++
+ class import_validator:
+-    def validate(self, data: dict[str, Any]):
++    def validate(self, data: dict[str, Any]) -> bool:
+         """Validate the given import data.
+ 
+         Return True if the import object is valid.
++
++        Successful validation of either model is sufficient, though an error
++        message will only display for the first model, regardless whether both
++        models are invalid. The goal is to encourage complete records.
++
++        This does *not* verify data is sane.
++        See https://github.com/internetarchive/openlibrary/issues/9440.
+         """
++        errors = []
+ 
+         try:
+-            Book.model_validate(data)
++            CompleteBookPlus.model_validate(data)
++            return True
+         except ValidationError as e:
+-            raise e
++            errors.append(e)
++
++        try:
++            StrongIdentifierBookPlus.model_validate(data)
++            return True
++        except ValidationError as e:
++            errors.append(e)
++
++        if errors:
++            raise errors[0]
+ 
+-        return True
++        return False

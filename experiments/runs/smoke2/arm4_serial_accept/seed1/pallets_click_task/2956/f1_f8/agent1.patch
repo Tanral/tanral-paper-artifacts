@@ -1,0 +1,264 @@
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..69a7933 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -6,6 +6,7 @@ import errno
+ import inspect
+ import os
+ import sys
++import time
+ import typing as t
+ from collections import abc
+ from collections import Counter
+@@ -437,6 +438,8 @@ class Context:
+         self._close_callbacks: list[t.Callable[[], t.Any]] = []
+         self._depth = 0
+         self._parameter_source: dict[str, ParameterSource] = {}
++        self._track_changes = getattr(command, "track_changes", False)
++        self._option_history: dict[str, list[dict[str, t.Any]]] = {}
+         self._exit_stack = ExitStack()
+ 
+     @property
+@@ -839,6 +842,39 @@ class Context:
+         """
+         return self._parameter_source.get(name)
+ 
++    def _record_option_change(self, name: str, value: t.Any, source: ParameterSource) -> None:
++        if not self._track_changes:
++            return
++
++        history = self._option_history.setdefault(name, [])
++        history.append({
++            "value": value,
++            "source": source,
++            "timestamp": time.time(),
++        })
++
++    def get_option_history(self, name: str) -> list[dict[str, t.Any]] | None:
++        """Retrieve the history of changes for a specific option.
++
++        :param name: The name of the parameter or one of its option flags.
++        :return: A list of change records or ``None`` if tracking is disabled.
++        """
++        if not self._track_changes:
++            return None
++
++        param_name = name
++
++        if name.startswith("-"):
++            for param in self.command.params:
++                if (
++                    getattr(param, "param_type_name", None) == "option"
++                    and (name in getattr(param, "opts", []) or name in getattr(param, "secondary_opts", []))
++                ):
++                    param_name = param.name
++                    break
++
++        return self._option_history.get(param_name, [])
++
+ 
+ class Command:
+     """Commands are the basic building block of command line interfaces in
+@@ -916,12 +952,14 @@ class Command:
+         no_args_is_help: bool = False,
+         hidden: bool = False,
+         deprecated: bool | str = False,
++        track_changes: bool = False,
+     ) -> None:
+         #: the name the command thinks it has.  Upon registering a command
+         #: on a :class:`Group` the group will default the command name
+         #: with this information.  You should instead use the
+         #: :class:`Context`\'s :attr:`~Context.info_name` attribute.
+         self.name = name
++        self.track_changes = track_changes
+ 
+         if context_settings is None:
+             context_settings = {}
+@@ -1521,9 +1559,10 @@ class Group(Command):
+         subcommand_metavar: str | None = None,
+         chain: bool = False,
+         result_callback: t.Callable[..., t.Any] | None = None,
++        track_changes: bool = False,
+         **kwargs: t.Any,
+     ) -> None:
+-        super().__init__(name, **kwargs)
++        super().__init__(name, track_changes=track_changes, **kwargs)
+ 
+         if commands is None:
+             commands = {}
+@@ -1981,6 +2020,7 @@ def _check_iter(value: t.Any) -> cabc.Iterator[t.Any]:
+     return iter(value)
+ 
+ 
++
+ class Parameter:
+     r"""A parameter to a command comes in two versions: they are either
+     :class:`Option`\s or :class:`Argument`\s.  Other subclasses are currently
+@@ -2188,6 +2228,7 @@ class Parameter:
+             "multiple": self.multiple,
+             "default": self.default,
+             "envvar": self.envvar,
++            "auto_complete": getattr(self, "auto_complete", False),
+         }
+ 
+     def __repr__(self) -> str:
+@@ -2420,6 +2461,8 @@ class Parameter:
+ 
+                 value = None
+ 
++            ctx._record_option_change(self.name, value, source)
++
+         if self.expose_value:
+             ctx.params[self.name] = value  # type: ignore
+ 
+@@ -2549,6 +2592,7 @@ class Option(Parameter):
+         show_choices: bool = True,
+         show_envvar: bool = False,
+         deprecated: bool | str = False,
++        auto_complete: bool = False,
+         **attrs: t.Any,
+     ) -> None:
+         if help:
+@@ -2582,6 +2626,7 @@ class Option(Parameter):
+         self.prompt_required = prompt_required
+         self.hide_input = hide_input
+         self.hidden = hidden
++        self.auto_complete = auto_complete
+ 
+         # If prompt is enabled but not required, then the option can be
+         # used as a flag to indicate using prompt or flag_value.
+@@ -2662,6 +2707,21 @@ class Option(Parameter):
+                 if self.is_flag:
+                     raise TypeError("'count' is not valid with 'is_flag'.")
+ 
++
++    def shell_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
++        if self._custom_shell_complete is not None:
++            return super().shell_complete(ctx, incomplete)
++
++        if self.auto_complete:
++            smart_results = self._smart_complete(ctx, incomplete)
++            if smart_results:
++                return smart_results
++
++        return super().shell_complete(ctx, incomplete)
++
++    def _smart_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
++        return self.type.smart_complete(ctx, self, incomplete)
++
+     def to_info_dict(self) -> dict[str, t.Any]:
+         info_dict = super().to_info_dict()
+         info_dict.update(
+@@ -2671,6 +2731,7 @@ class Option(Parameter):
+             flag_value=self.flag_value,
+             count=self.count,
+             hidden=self.hidden,
++            auto_complete=self.auto_complete,
+         )
+         return info_dict
+ 
+diff --git a/src/click/types.py b/src/click/types.py
+index 684cb3b..1eee8d1 100644
+--- a/src/click/types.py
++++ b/src/click/types.py
+@@ -27,6 +27,74 @@ if t.TYPE_CHECKING:
+ ParamTypeValue = t.TypeVar("ParamTypeValue")
+ 
+ 
++
++def _complete_user(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    from .shell_completion import CompletionItem
++
++    try:
++        import pwd
++
++        return [
++            CompletionItem(user.pw_name)
++            for user in pwd.getpwall()
++            if user.pw_name.startswith(incomplete)
++        ]
++    except (ImportError, AttributeError):
++        return []
++
++
++def _complete_branch(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    from .shell_completion import CompletionItem
++    import subprocess
++
++    try:
++        result = subprocess.run(
++            ["git", "branch", "-a", "--format=%(refname:short)"],
++            stdout=subprocess.PIPE,
++            stderr=subprocess.DEVNULL,
++            encoding="utf-8",
++        )
++        if result.returncode != 0:
++            return []
++        stdout = result.stdout
++        if isinstance(stdout, bytes):
++            stdout = stdout.decode("utf-8", "replace")
++        branches = stdout.splitlines()
++        return [CompletionItem(b) for b in branches if b.startswith(incomplete)]
++    except Exception:
++        return []
++
++
++def _complete_file(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    from .shell_completion import CompletionItem
++    import glob
++
++    matches = glob.glob(f"{incomplete}*")
++    if matches:
++        return [
++            CompletionItem(m, type="dir" if os.path.isdir(m) else "file")
++            for m in matches
++        ]
++
++    if isinstance(param.type, (Path, File)):
++        return param.type.shell_complete(ctx, param, incomplete)
++    return Path().shell_complete(ctx, param, incomplete)
++
++
++_SMART_COMPLETIONS: dict[
++    str, t.Callable[[Context, Parameter, str], list[CompletionItem]]
++] = {
++    "user": _complete_user,
++    "branch": _complete_branch,
++    "file": _complete_file,
++}
++
+ class ParamType:
+     """Represents the type of a parameter. Validates and converts values
+     from the command line or Python into the correct type.
+@@ -142,6 +210,25 @@ class ParamType:
+         """Helper method to fail with an invalid value message."""
+         raise BadParameter(message, ctx=ctx, param=param)
+ 
++
++    def smart_complete(
++        self, ctx: Context, param: Parameter, incomplete: str
++    ) -> list[CompletionItem]:
++        """Return a list of completions for the incomplete value based on
++        smart patterns.
++
++        :param ctx: Invocation context for this command.
++        :param param: The parameter that is requesting completion.
++        :param incomplete: Value being completed. May be empty.
++
++        .. versionadded:: 8.2
++        """
++        if param.name is not None:
++            for pattern, func in _SMART_COMPLETIONS.items():
++                if pattern in param.name:
++                    return func(ctx, param, incomplete)
++        return []
++
+     def shell_complete(
+         self, ctx: Context, param: Parameter, incomplete: str
+     ) -> list[CompletionItem]:

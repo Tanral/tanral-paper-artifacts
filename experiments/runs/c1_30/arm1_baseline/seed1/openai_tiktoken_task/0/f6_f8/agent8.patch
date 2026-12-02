@@ -1,0 +1,64 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 0000000..d800c9c
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,11 @@
++# Repository Knowledge - tiktoken
++
++## Encoding Feature: Token Pattern Tracking
++- Added `return_repeated_pattern` parameter to `Encoding.encode`.
++- When `True`, returns `(tokens, patterns_dict)` where `patterns_dict` contains the top 3 most frequent adjacent token pairs.
++- Implementation uses `collections.Counter` for efficient counting.
++
++## Development Notes
++- Avoided internet access in tests by using dummy `Encoding` objects with manually defined `mergeable_ranks`.
++- Coordinated with teammates when modifying `tiktoken/core.py` to avoid line conflicts.
++- `requires-python = ">=3.9"`, allowing for modern type hinting (e.g., `dict[...]`).
+diff --git a/tiktoken/core.py b/tiktoken/core.py
+index 6bc9736..b14a064 100644
+--- a/tiktoken/core.py
++++ b/tiktoken/core.py
+@@ -82,7 +82,8 @@ class Encoding:
+         *,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+-    ) -> list[int]:
++        return_repeated_pattern: bool = False,
++    ) -> list[int] | tuple[list[int], dict[tuple[int, int], int]]:
+         """Encodes a string into tokens.
+ 
+         Special tokens are artificial tokens used to unlock capabilities from a model,
+@@ -96,6 +97,8 @@ class Encoding:
+           cause all text corresponding to special tokens to be encoded as natural text.
+         - Setting `allowed_special` to "all" will cause this function to treat all text
+           corresponding to special tokens to be encoded as special tokens.
++        - Setting `return_repeated_pattern` to True will return both the encoded tokens and a
++          dictionary of the most frequent token pairs.
+ 
+         ```
+         >>> enc.encode("hello world")
+@@ -121,7 +124,7 @@ class Encoding:
+                 raise_disallowed_special_token(match.group())
+ 
+         try:
+-            return self._core_bpe.encode(text, allowed_special)
++            tokens = self._core_bpe.encode(text, allowed_special)
+         except UnicodeEncodeError:
+             # BPE operates on bytes, but the regex operates on unicode. If we pass a str that is
+             # invalid UTF-8 to Rust, it will rightfully complain. Here we do a quick and dirty
+@@ -130,7 +133,13 @@ class Encoding:
+             # string, but given that this is input we want to support, maybe that's okay.
+             # Also we use errors="replace" to handle weird things like lone surrogates.
+             text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+-            return self._core_bpe.encode(text, allowed_special)
++            tokens = self._core_bpe.encode(text, allowed_special)
++
++        if return_repeated_pattern:
++            from collections import Counter
++
++            return tokens, dict(Counter(zip(tokens[:-1], tokens[1:])).most_common(3))
++        return tokens
+ 
+     def encode_to_numpy(
+         self,

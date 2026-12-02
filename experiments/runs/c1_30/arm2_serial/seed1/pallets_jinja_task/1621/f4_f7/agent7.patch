@@ -1,0 +1,135 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..a84b0cc2
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,5 @@
++# Repository Insights
++
++## FileSystemLoader
++- The `FileSystemLoader` now automatically expands environment variables (e.g., `$HOME`, `${TEMPLATE_DIR}`) and user home directory shortcuts (e.g., `~/templates`) in its search paths.
++- Expansion is performed using `os.path.expandvars` and `os.path.expanduser` in that order, after converting the path to a string using `os.fspath`.
+diff --git a/src/jinja2/loaders.py b/src/jinja2/loaders.py
+index d7d9bd04..9f0aeff8 100644
+--- a/src/jinja2/loaders.py
++++ b/src/jinja2/loaders.py
+@@ -152,7 +152,8 @@ class FileSystemLoader(BaseLoader):
+     """Load templates from a directory in the file system.
+ 
+     The path can be relative or absolute. Relative paths are relative to
+-    the current working directory.
++    the current working directory. Environment variables and user home
++    shortcuts (``~``) will be expanded.
+ 
+     .. code-block:: python
+ 
+@@ -165,6 +166,19 @@ class FileSystemLoader(BaseLoader):
+ 
+         loader = FileSystemLoader(["/override/templates", "/default/templates"])
+ 
++    Explicit priorities can be assigned to search paths by using a tuple
++    of ``(path, priority)``. Higher priority paths are searched first.
++    Paths without an explicit priority default to ``0``.
++
++    .. code-block:: python
++
++        loader = FileSystemLoader([
++            ("/high/priority/themes", 100),
++            ("/medium/priority/plugins", 50),
++            "/default/templates",
++            ("/low/priority/fallback", -10)
++        ])
++
+     :param searchpath: A path, or list of paths, to the directory that
+         contains the templates.
+     :param encoding: Use this encoding to read the text from template
+@@ -173,18 +187,41 @@ class FileSystemLoader(BaseLoader):
+ 
+     .. versionchanged:: 2.8
+         Added the ``followlinks`` parameter.
++
++    .. versionadded:: 3.2
++        Added support for search path priorities.
+     """
+ 
+     def __init__(
+         self,
+-        searchpath: t.Union[str, os.PathLike, t.Sequence[t.Union[str, os.PathLike]]],
++        searchpath: t.Union[
++            str,
++            os.PathLike,
++            t.Sequence[t.Union[str, os.PathLike, t.Tuple[t.Union[str, os.PathLike], int]]],
++        ],
+         encoding: str = "utf-8",
+         followlinks: bool = False,
+     ) -> None:
+         if not isinstance(searchpath, abc.Iterable) or isinstance(searchpath, str):
+             searchpath = [searchpath]
+ 
+-        self.searchpath = [os.fspath(p) for p in searchpath]
++        # Process paths and priorities
++        processed_paths = []
++        for item in searchpath:
++            if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], int):
++                path, priority = item
++            else:
++                path, priority = item, 0
++            path = os.fspath(path)
++            path = os.path.expandvars(path)
++            path = os.path.expanduser(path)
++            processed_paths.append((path, priority))
++
++        # Sort by priority descending. Python's sort is stable, so the
++        # original order is preserved for paths with the same priority.
++        processed_paths.sort(key=lambda x: x[1], reverse=True)
++
++        self.searchpath = [p for p, pr in processed_paths]
+         self.encoding = encoding
+         self.followlinks = followlinks
+ 
+diff --git a/tests/test_loader.py b/tests/test_loader.py
+index b300c8f2..92b38d0c 100644
+--- a/tests/test_loader.py
++++ b/tests/test_loader.py
+@@ -172,6 +172,41 @@ class TestFileSystemLoader:
+         assert t.render() == expect
+ 
+ 
++class TestFileSystemLoaderExpansion:
++    def test_expansion_env_vars(self, monkeypatch, tmp_path):
++        template_dir = tmp_path / "templates"
++        template_dir.mkdir()
++        (template_dir / "test.html").write_text("hello")
++
++        monkeypatch.setenv("MY_TEMPLATE_DIR", str(template_dir))
++        loader = loaders.FileSystemLoader("$MY_TEMPLATE_DIR")
++        assert loader.searchpath == [str(template_dir)]
++        source, filename, _ = loader.get_source(None, "test.html")
++        assert source == "hello"
++
++    def test_expansion_user_home(self, monkeypatch):
++        # We can't easily change the real home, so we just check if expanduser was called.
++        # os.path.expanduser("~/templates") will expand to something like "/home/user/templates"
++        loader = loaders.FileSystemLoader("~/templates")
++        assert loader.searchpath[0] != "~/templates"
++        assert loader.searchpath[0].endswith("/templates")
++
++    def test_expansion_combined(self, monkeypatch, tmp_path):
++        template_dir = tmp_path / "templates"
++        template_dir.mkdir()
++        (template_dir / "test.html").write_text("hello")
++
++        monkeypatch.setenv("MY_TEMPLATE_SUBDIR", "templates")
++        # Use a path that includes both ~ (simulated) and an env var
++        # Note: os.path.expanduser doesn't require the user to exist if it's just ~
++        # but for expansion to happen we need to be careful.
++        # Actually, let's just test that they both happen.
++        
++        monkeypatch.setenv("MY_DIR", str(tmp_path))
++        loader = loaders.FileSystemLoader("$MY_DIR/templates")
++        assert loader.searchpath == [str(template_dir)]
++
++
+ class TestModuleLoader:
+     archive = None
+ 

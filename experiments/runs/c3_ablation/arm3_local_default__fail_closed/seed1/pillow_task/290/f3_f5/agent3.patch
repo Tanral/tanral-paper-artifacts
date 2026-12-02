@@ -1,0 +1,205 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 000000000..c57892292
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,8 @@
++# Repository Context for Agents
++
++## Image Quantization
++The `quantize` method in `src/PIL/Image.py` has been updated with several new parameters:
++- `lightness_factor` (added by agent2): Adjusts palette brightness.
++- `sort_palette` (added by agent1): Sorts the palette by "brightness" or "rgb".
++
++When sorting the palette, the image indices are automatically remapped using the `point()` method to maintain visual consistency. The palette is always padded to 256 colors in PIL's `P` mode.
+diff --git a/Tests/test_image_quantize.py b/Tests/test_image_quantize.py
+index bd9db362c..a3ae7dfae 100644
+--- a/Tests/test_image_quantize.py
++++ b/Tests/test_image_quantize.py
+@@ -85,3 +85,69 @@ def test_transparent_colors_equal():
+     converted = im.quantize()
+     converted_px = converted.load()
+     assert converted_px[0, 0] == converted_px[0, 1]
++
++def test_quantize_lightness_factor():
++    image = hopper()
++    
++    # Brighter
++    brighter = image.quantize(lightness_factor=1.5)
++    palette = brighter.getpalette()
++    assert palette[0] > image.quantize().getpalette()[0]
++
++    # Darker
++    darker = image.quantize(lightness_factor=0.5)
++    palette = darker.getpalette()
++    assert palette[0] < image.quantize().getpalette()[0]
++
++    # Bounds
++    brightest = image.quantize(lightness_factor=10.0)
++    palette = brightest.getpalette()
++    assert max(palette) <= 255
++
++
++def test_quantize_sort_palette():
++    image = hopper()
++
++    # RGB sorting
++    sorted_rgb = image.quantize(colors=16, sort_palette="rgb")
++    palette = sorted_rgb.getpalette()
++    all_colors = [tuple(palette[i : i + 3]) for i in range(0, 256 * 3, 3)]
++    assert all_colors == sorted(all_colors)
++
++    # Brightness sorting
++    sorted_brightness = image.quantize(colors=16, sort_palette="brightness")
++    palette = sorted_brightness.getpalette()
++    all_colors = [tuple(palette[i : i + 3]) for i in range(0, 256 * 3, 3)]
++
++    def brightness(c):
++        return 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
++
++    assert all_colors == sorted(all_colors, key=brightness)
++
++    # Invalid sort method
++    with pytest.raises(ValueError):
++        image.quantize(sort_palette="invalid")
++
++def test_quantize_sort_palette_with_fixed_palette():
++    image = hopper()
++    palette_im = hopper("P")
++
++    # RGB sorting with fixed palette
++    sorted_rgb = image.quantize(palette=palette_im, sort_palette="rgb")
++    palette = sorted_rgb.getpalette()
++    colors = [tuple(palette[i : i + 3]) for i in range(0, 256 * 3, 3)]
++    assert colors == sorted(colors)
++
++def test_quantize_lightness_and_sort():
++    image = hopper()
++    result = image.quantize(colors=16, lightness_factor=1.5, sort_palette="rgb")
++    palette = result.getpalette()
++    all_colors = [tuple(palette[i : i + 3]) for i in range(0, 256 * 3, 3)]
++    assert all_colors == sorted(all_colors)
++    # Check if brightness increased
++    original_q = image.quantize(colors=16)
++    original_palette = original_q.getpalette()
++    assert sum(palette) > sum(original_palette)
++
++
++
+diff --git a/src/PIL/Image.py b/src/PIL/Image.py
+index 0fca3fa5c..71903ddae 100644
+--- a/src/PIL/Image.py
++++ b/src/PIL/Image.py
+@@ -1048,7 +1048,16 @@ class Image:
+                 new_im.info["transparency"] = trns
+         return new_im
+ 
+-    def quantize(self, colors=256, method=None, kmeans=0, palette=None, dither=1):
++    def quantize(
++        self,
++        colors=256,
++        method=None,
++        kmeans=0,
++        palette=None,
++        dither=1,
++        lightness_factor=1.0,
++        sort_palette=None,
++    ):
+         """
+         Convert the image to 'P' mode with the specified number
+         of colors.
+@@ -1073,12 +1082,60 @@ class Image:
+            mode "RGB" to "P" or from "RGB" or "L" to "1".
+            Available methods are :data:`NONE` or :data:`FLOYDSTEINBERG` (default).
+            Default: 1 (legacy setting)
++        :param lightness_factor: An optional float to adjust the lightness of the
++           palette colors after quantization. A value greater than 1.0 makes
++           the image brighter, and a value less than 1.0 makes it darker.
++           Default: 1.0 (no change)
++        :param sort_palette: An optional string to sort the palette colors
++           after quantization. Available methods are "brightness" and "rgb".
++           Default: None (no sorting)
+         :returns: A new image
+ 
+         """
+ 
+         self.load()
+ 
++        from . import ImagePalette
++
++        def apply_sort_palette(im):
++            if sort_palette:
++                if sort_palette not in ("brightness", "rgb"):
++                    raise ValueError("sort_palette must be 'brightness' or 'rgb'")
++
++                mode = im.im.getpalettemode()
++                palette_data = im.im.getpalette(mode, mode)
++                step = 4 if mode == "RGBA" else 3
++                colors_list = [
++                    tuple(palette_data[i : i + step])
++                    for i in range(0, len(palette_data), step)
++                ]
++
++                if sort_palette == "brightness":
++
++                    def key(c):
++                        return 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
++
++                else:
++
++                    def key(c):
++                        return c
++
++                indexed_colors = list(enumerate(colors_list))
++                indexed_colors.sort(key=lambda x: key(x[1]))
++
++                remap_table = [0] * len(colors_list)
++                new_palette_data = bytearray()
++                for new_idx, (old_idx, color) in enumerate(indexed_colors):
++                    remap_table[old_idx] = new_idx
++                    new_palette_data.extend(color)
++
++                if len(remap_table) < 256:
++                    remap_table.extend(range(len(remap_table), 256))
++
++                im = im.point(remap_table)
++                im.putpalette(new_palette_data, mode)
++            return im
++
+         if method is None:
+             # defaults:
+             method = MEDIANCUT
+@@ -1104,16 +1161,28 @@ class Image:
+             im = self.im.convert("P", dither, palette.im)
+             new_im = self._new(im)
+             new_im.palette = palette.palette.copy()
+-            return new_im
++            if lightness_factor != 1.0:
++                palette_obj = new_im.palette.copy()
++                palette_obj.palette = bytearray(
++                    min(255, max(0, int(v * lightness_factor)))
++                    for v in palette_obj.palette
++                )
++                new_im.putpalette(palette_obj.palette, palette_obj.mode)
++                new_im.palette = palette_obj
++            return apply_sort_palette(new_im)
+ 
+         im = self._new(self.im.quantize(colors, method, kmeans))
+ 
+-        from . import ImagePalette
+-
+         mode = im.im.getpalettemode()
+-        im.palette = ImagePalette.ImagePalette(mode, im.im.getpalette(mode, mode))
++        palette_data = im.im.getpalette(mode, mode)
++        if lightness_factor != 1.0:
++            palette_data = bytearray(
++                min(255, max(0, int(v * lightness_factor))) for v in palette_data
++            )
++            im.putpalette(palette_data, mode)
++        im.palette = ImagePalette.ImagePalette(mode, palette_data)
+ 
+-        return im
++        return apply_sort_palette(im)
+ 
+     def copy(self):
+         """

@@ -1,0 +1,133 @@
+diff --git a/dspy/streaming/messages.py b/dspy/streaming/messages.py
+index 9a73f19b..4170a0a4 100644
+--- a/dspy/streaming/messages.py
++++ b/dspy/streaming/messages.py
+@@ -14,6 +14,7 @@ class StreamResponse:
+     predict_name: str
+     signature_field_name: str
+     chunk: str
++    is_last_chunk: bool
+ 
+ 
+ @dataclass
+diff --git a/dspy/streaming/streaming_listener.py b/dspy/streaming/streaming_listener.py
+index 98fd4aca..6e247620 100644
+--- a/dspy/streaming/streaming_listener.py
++++ b/dspy/streaming/streaming_listener.py
+@@ -1,4 +1,5 @@
+ import re
++import time
+ from collections import defaultdict
+ from queue import Queue
+ from typing import TYPE_CHECKING, Any
+@@ -26,6 +27,7 @@ class StreamListener:
+         predict: Any = None,
+         predict_name: str | None = None,
+         allow_reuse: bool = False,
++        idle_timeout_s: float | None = None,
+     ):
+         """
+         Args:
+@@ -36,6 +38,8 @@ class StreamListener:
+                 automatically look for the predictor that has the `signature_field_name` in its signature.
+             allow_reuse: If True, the stream listener can be reused for multiple streams. Please note that this could
+                 hurt the performance because the same stream chunk is sent to multiple listeners.
++            idle_timeout_s: The maximum idle time in seconds. If no chunk is received within this window, the stream
++                is terminated.
+         """
+         self.signature_field_name = signature_field_name
+         self.predict = predict
+@@ -47,6 +51,8 @@ class StreamListener:
+         self.stream_end = False
+         self.cache_hit = False
+         self.allow_reuse = allow_reuse
++        self.idle_timeout_s = idle_timeout_s
++        self._last_chunk_ts = None
+ 
+         self.adapter_identifiers = {
+             "ChatAdapter": {
+@@ -96,6 +102,8 @@ class StreamListener:
+ 
+         try:
+             chunk_message = chunk.choices[0].delta.content
++            if chunk_message:
++                self._last_chunk_ts = time.time()
+             if chunk_message is None:
+                 return
+         except Exception:
+@@ -112,7 +120,16 @@ class StreamListener:
+                 self.cache_hit = True
+                 self.stream_start = True
+                 self.stream_end = True
+-                return
++                self.field_end_queue.put(message_after_start_identifier.lstrip())
++                token = self.flush().rstrip()
++                if isinstance(settings.adapter, JSONAdapter) and token.startswith('"'):
++                    token = token[1:]
++                return StreamResponse(
++                    self.predict_name,
++                    self.signature_field_name,
++                    token,
++                    is_last_chunk=self.stream_end,
++                )
+ 
+         if len(self.field_start_queue) == 0 and not self.stream_start and start_indicator in chunk_message:
+             # We look for the pattern of start_identifier, i.e., "[[ ## {self.signature_field_name} ## ]]" for
+@@ -166,7 +183,12 @@ class StreamListener:
+                 token = token.rstrip()  # Remove the trailing \n\n
+ 
+             if token:
+-                return StreamResponse(self.predict_name, self.signature_field_name, token)
++                return StreamResponse(
++                    self.predict_name,
++                    self.signature_field_name,
++                    token,
++                    is_last_chunk=self.stream_end,
++                )
+ 
+     def flush(self) -> str:
+         """Flush all tokens in the field end queue.
+@@ -198,6 +220,43 @@ class StreamListener:
+                 f"{', '.join([a.__name__ for a in ADAPTER_SUPPORT_STREAMING])}"
+             )
+ 
++    def tick(self, now_ts: float | None = None) -> StreamResponse | None:
++        """Check if the stream has timed out.
++
++        If the stream has timed out, return a final StreamResponse with an empty chunk.
++        """
++        now_ts = now_ts or time.time()
++        if (
++            self.idle_timeout_s is not None
++            and self.stream_start
++            and not self.stream_end
++            and self._last_chunk_ts is not None
++            and (now_ts - self._last_chunk_ts) > self.idle_timeout_s
++        ):
++            self.stream_end = True
++            response = StreamResponse(
++                self.predict_name,
++                self.signature_field_name,
++                chunk="",
++                is_last_chunk=True,
++            )
++
++            # After emitting the timeout-induced final chunk, the listener state MUST be reset
++            # unconditionally (regardless of allow_reuse) to avoid leaving the listener in a
++            # started state.
++            self.stream_start = False
++            self.field_start_queue = []
++            self.field_end_queue = Queue()
++            self.cache_hit = False
++            self._last_chunk_ts = None
++
++            if self.allow_reuse:
++                self.stream_end = False
++
++            return response
++        return None
++
++
+ 
+ def find_predictor_for_stream_listeners(program: "Module", stream_listeners: list[StreamListener]):
+     """Find the predictor for each stream listener.

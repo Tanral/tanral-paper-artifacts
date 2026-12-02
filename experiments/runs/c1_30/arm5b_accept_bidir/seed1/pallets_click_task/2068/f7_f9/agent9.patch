@@ -1,0 +1,217 @@
+diff --git a/src/click/_termui_impl.py b/src/click/_termui_impl.py
+index 7b97bfb..4745d96 100644
+--- a/src/click/_termui_impl.py
++++ b/src/click/_termui_impl.py
+@@ -485,11 +485,15 @@ class Editor:
+         env: cabc.Mapping[str, str] | None = None,
+         require_save: bool = True,
+         extension: str = ".txt",
++        escape_shell: bool = False,
++        isolate_env: bool = False,
+     ) -> None:
+         self.editor = editor
+         self.env = env
+         self.require_save = require_save
+         self.extension = extension
++        self.escape_shell = escape_shell
++        self.isolate_env = isolate_env
+ 
+     def get_editor(self) -> str:
+         if self.editor is not None:
+@@ -511,12 +515,49 @@ class Editor:
+         editor = self.get_editor()
+         environ: dict[str, str] | None = None
+ 
++        if self.isolate_env:
++            import re
++
++            # Essential variables to always preserve if they exist
++            essential = {"PATH", "HOME", "TERM", "DISPLAY", "LANG", "LC_ALL", "LC_CTYPE"}
++            # Patterns that indicate sensitive information (heuristic detection)
++            sensitive_patterns = [
++                r"TOKEN",
++                r"KEY",
++                r"SECRET",
++                r"PASS",
++                r"AUTH",
++                r"CREDENTIAL",
++                r"API",
++                r"PRIVATE",
++                r"CERT",
++                r"SIG",
++            ]
++            regex = re.compile(f".*({'|'.join(sensitive_patterns)}).*", re.IGNORECASE)
++
++            environ = {}
++
++            for key, value in os.environ.items():
++                if key in essential or not regex.match(key):
++                    environ[key] = value
++
+         if self.env:
+-            environ = os.environ.copy()
++            if environ is None:
++                environ = os.environ.copy()
++
+             environ.update(self.env)
+ 
++        if self.escape_shell:
++            import shlex
++
++            quoted_editor = " ".join(shlex.quote(arg) for arg in shlex.split(editor))
++            quoted_filename = shlex.quote(filename)
++            cmd = f"{quoted_editor} {quoted_filename}"
++        else:
++            cmd = f'{editor} "{filename}"'
++
+         try:
+-            c = subprocess.Popen(f'{editor} "{filename}"', env=environ, shell=True)
++            c = subprocess.Popen(cmd, env=environ, shell=True)
+             exit_code = c.wait()
+             if exit_code != 0:
+                 raise ClickException(
+diff --git a/src/click/termui.py b/src/click/termui.py
+index e14e670..5d14f77 100644
+--- a/src/click/termui.py
++++ b/src/click/termui.py
+@@ -650,6 +650,8 @@ def edit(
+     require_save: bool = True,
+     extension: str = ".txt",
+     filename: str | None = None,
++    escape_shell: bool = False,
++    isolate_env: bool = False,
+ ) -> t.AnyStr | None:
+     r"""Edits the given text in the defined editor.  If an editor is given
+     (should be the full path to the executable but the regular operating
+@@ -677,10 +679,21 @@ def edit(
+     :param filename: if provided it will edit this file instead of the
+                      provided text contents.  It will not use a temporary
+                      file as an indirection in that case.
++    :param escape_shell: if this is set to `True`, then the editor and
++                         filename will be escaped for the shell.
++    :param isolate_env: if this is set to `True`, the editor will be
++                        launched in an isolated environment.
+     """
+     from ._termui_impl import Editor
+ 
+-    ed = Editor(editor=editor, env=env, require_save=require_save, extension=extension)
++    ed = Editor(
++        editor=editor,
++        env=env,
++        require_save=require_save,
++        extension=extension,
++        escape_shell=escape_shell,
++        isolate_env=isolate_env,
++    )
+ 
+     if filename is None:
+         return ed.edit(text)
+diff --git a/tests/test_edit_isolation.py b/tests/test_edit_isolation.py
+new file mode 100644
+index 0000000..48b2fc9
+--- /dev/null
++++ b/tests/test_edit_isolation.py
+@@ -0,0 +1,67 @@
++import click
++import os
++import pytest
++from unittest import mock
++
++def test_edit_isolate_env(monkeypatch):
++    # Setup environment with some sensitive and non-sensitive variables
++    monkeypatch.setenv("MY_API_KEY", "secret_value")
++    monkeypatch.setenv("GITHUB_TOKEN", "token_value")
++    monkeypatch.setenv("NORMAL_VAR", "normal_value")
++    monkeypatch.setenv("PATH", "/usr/bin")
++    
++    with mock.patch("subprocess.Popen") as mock_popen:
++        mock_popen.return_value.wait.return_value = 0
++        
++        # Test with isolate_env=True
++        click.edit(text="test", isolate_env=True)
++        
++        assert mock_popen.called
++        env = mock_popen.call_args[1].get("env")
++        assert env is not None
++        
++        # Sensitive vars should be filtered
++        assert "MY_API_KEY" not in env
++        assert "GITHUB_TOKEN" not in env
++        
++        # Normal vars should be kept (depending on heuristic)
++        # If we only keep essential + non-sensitive
++        assert "NORMAL_VAR" in env
++        assert "PATH" in env
++
++def test_edit_isolate_env_with_custom_env(monkeypatch):
++    monkeypatch.setenv("MY_API_KEY", "parent_secret")
++    
++    with mock.patch("subprocess.Popen") as mock_popen:
++        mock_popen.return_value.wait.return_value = 0
++        
++        # Test with isolate_env=True AND custom env
++        # Custom env has a "sensitive" looking key
++        custom_env = {"CUSTOM_API_KEY": "custom_value"}
++        click.edit(text="test", isolate_env=True, env=custom_env)
++        
++        env = mock_popen.call_args[1].get("env")
++        assert env is not None
++        
++        # Parent sensitive var should be filtered
++        assert "MY_API_KEY" not in env
++        # Custom sensitive var should be KEPT
++        assert env.get("CUSTOM_API_KEY") == "custom_value"
++
++def test_edit_no_isolate_env_by_default(monkeypatch):
++    monkeypatch.setenv("MY_API_KEY", "secret_value")
++    
++    with mock.patch("subprocess.Popen") as mock_popen:
++        mock_popen.return_value.wait.return_value = 0
++        
++        # By default isolate_env=False
++        click.edit(text="test")
++        
++        # In current implementation, env is None if no custom env is passed
++        env = mock_popen.call_args[1].get("env")
++        # If env is None, it inherits parent env which includes MY_API_KEY
++        if env is not None:
++            assert "MY_API_KEY" in env
++        else:
++            # Popen with env=None inherits
++            pass
+diff --git a/tests/test_termui.py b/tests/test_termui.py
+index 8fdfe8d..8440de4 100644
+--- a/tests/test_termui.py
++++ b/tests/test_termui.py
+@@ -380,6 +380,31 @@ def test_fast_edit(runner):
+     assert result == "aTest\nbTest\n"
+ 
+ 
++def test_edit_escape_shell(monkeypatch):
++    import subprocess
++
++    cmd_executed = []
++
++    class MockPopen:
++        def __init__(self, cmd, **kwargs):
++            cmd_executed.append(cmd)
++
++        def wait(self):
++            return 0
++
++    monkeypatch.setattr(subprocess, "Popen", MockPopen)
++
++    click.edit(
++        filename='file"; touch injected.txt; echo "', editor="true", escape_shell=True
++    )
++
++    import shlex
++
++    filename = 'file"; touch injected.txt; echo "'
++    expected = f"true {shlex.quote(filename)}"
++    assert cmd_executed[-1] == expected
++
++
+ @pytest.mark.parametrize(
+     ("prompt_required", "required", "args", "expect"),
+     [

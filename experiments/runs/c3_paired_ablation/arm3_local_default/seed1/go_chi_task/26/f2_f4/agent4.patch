@@ -1,0 +1,858 @@
+diff --git a/chi.go b/chi.go
+index a1691bb..85d6b89 100644
+--- a/chi.go
++++ b/chi.go
+@@ -74,6 +74,10 @@ type Router interface {
+ 	// With adds inline middlewares for an endpoint handler.
+ 	With(middlewares ...func(http.Handler) http.Handler) Router
+ 
++	// WithPriority sets the priority for the routes registered on the router.
++	// Higher priority routes are matched first.
++	WithPriority(priority int) Router
++
+ 	// Group adds a new inline-Router along the current routing
+ 	// path, with a fresh middleware stack for the inline-Router.
+ 	Group(fn func(r Router)) Router
+diff --git a/mux.go b/mux.go
+index 56fa4d2..ba62aac 100644
+--- a/mux.go
++++ b/mux.go
+@@ -45,6 +45,9 @@ type Mux struct {
+ 	// Controls the behaviour of middleware chain generation when a mux
+ 	// is registered as an inline group inside another mux.
+ 	inline bool
++
++	// The priority of the routes registered on the mux
++	priority int
+ }
+ 
+ // NewMux returns a newly initialized Mux object that implements the Router
+@@ -264,6 +267,23 @@ func (mx *Mux) With(middlewares ...func(http.Handler) http.Handler) Router {
+ 	return im
+ }
+ 
++// WithPriority adds the priority for the routes registered on the Mux.
++func (mx *Mux) WithPriority(priority int) Router {
++	var mws []func(http.Handler) http.Handler
++	if len(mx.middlewares) > 0 {
++		mws = make([]func(http.Handler) http.Handler, len(mx.middlewares))
++		copy(mws, mx.middlewares)
++	}
++
++	im := &Mux{
++		pool: mx.pool, inline: true, parent: mx, tree: mx.tree, middlewares: mws,
++		notFoundHandler: mx.notFoundHandler, methodNotAllowedHandler: mx.methodNotAllowedHandler,
++		priority: priority,
++	}
++
++	return im
++}
++
+ // Group creates a new inline-Mux with a copy of middleware stack. It's useful
+ // for a group of handlers along the same routing path that use an additional
+ // set of middlewares. See _examples/.
+@@ -420,7 +440,7 @@ func (mx *Mux) handle(method methodTyp, pattern string, handler http.Handler) *n
+ 	}
+ 
+ 	// Add the endpoint to the tree and return the node
+-	return mx.tree.InsertRoute(method, pattern, h)
++	return mx.tree.InsertRoute(method, pattern, h, mx.priority)
+ }
+ 
+ // routeHTTP routes a http.Request through the Mux routing tree to serve
+diff --git a/priority.go b/priority.go
+new file mode 100644
+index 0000000..5b99fbd
+--- /dev/null
++++ b/priority.go
+@@ -0,0 +1,41 @@
++package chi
++
++import "sort"
++
++type nodes []*node
++
++// Sort the list of nodes by priority, then type, then label.
++func (ns nodes) Sort() {
++	sort.Sort(ns)
++	ns.tailSort()
++}
++
++func (ns nodes) Len() int      { return len(ns) }
++func (ns nodes) Swap(i, j int) { ns[i], ns[j] = ns[j], ns[i] }
++
++func (ns nodes) Less(i, j int) bool {
++	if ns[i].priority != ns[j].priority {
++		return ns[i].priority > ns[j].priority
++	}
++	if ns[i].typ != ns[j].typ {
++		return ns[i].typ < ns[j].typ
++	}
++	return ns[i].label < ns[j].label
++}
++
++// tailSort pushes nodes with '/' as the tail to the end of their group for param nodes.
++// The list order determines the traversal order.
++func (ns nodes) tailSort() {
++	for i := len(ns) - 1; i >= 0; i-- {
++		if ns[i].typ > ntStatic && ns[i].tail == '/' {
++			// move this node to the end of its group (same priority and type)
++			for j := i; j < len(ns)-1; j++ {
++				if ns[j].priority == ns[j+1].priority && ns[j].typ == ns[j+1].typ {
++					ns.Swap(j, j+1)
++				} else {
++					break
++				}
++			}
++		}
++	}
++}
+diff --git a/priority_test.go b/priority_test.go
+new file mode 100644
+index 0000000..f9bc08c
+--- /dev/null
++++ b/priority_test.go
+@@ -0,0 +1,92 @@
++package chi
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++)
++
++func TestRoutePriority(t *testing.T) {
++	r := NewRouter()
++
++	// Register a catch-all route with high priority
++	r.WithPriority(10).Get("/*", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("catch-all"))
++	})
++
++	// Register a specific route with default priority (0)
++	r.Get("/specific", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("specific"))
++	})
++
++	// Register another specific route with even higher priority
++	r.WithPriority(20).Get("/very-specific", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("very-specific"))
++	})
++
++	tests := []struct {
++		path           string
++		expectedResult string
++	}{
++		{"/specific", "catch-all"},      // catch-all has priority 10 over specific (0)
++		{"/very-specific", "very-specific"}, // very-specific has priority 20 over catch-all (10)
++		{"/other", "catch-all"},
++	}
++
++	for _, tt := range tests {
++		req, _ := http.NewRequest("GET", tt.path, nil)
++		w := httptest.NewRecorder()
++		r.ServeHTTP(w, req)
++
++		if w.Body.String() != tt.expectedResult {
++			t.Errorf("Expected %s but got %s for path %s", tt.expectedResult, w.Body.String(), tt.path)
++		}
++	}
++}
++
++func TestMixedPriority(t *testing.T) {
++	r := NewRouter()
++
++	r.WithPriority(5).Get("/a/{id}", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("priority 5"))
++	})
++	r.WithPriority(10).Get("/a/b", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("priority 10"))
++	})
++
++	req, _ := http.NewRequest("GET", "/a/b", nil)
++	w := httptest.NewRecorder()
++	r.ServeHTTP(w, req)
++
++	if w.Body.String() != "priority 10" {
++		t.Errorf("Expected priority 10 but got %s", w.Body.String())
++	}
++}
++
++func TestParamPriority(t *testing.T) {
++	r := NewRouter()
++
++	// Two overlapping param routes
++	r.WithPriority(10).Get("/users/{name:[a-z]+}", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("name"))
++	})
++	r.WithPriority(20).Get("/users/{id:[0-9]+}", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("id"))
++	})
++
++	// Match "123" -> should be "id" because P20 > P10
++	req, _ := http.NewRequest("GET", "/users/123", nil)
++	w := httptest.NewRecorder()
++	r.ServeHTTP(w, req)
++	if w.Body.String() != "id" {
++		t.Errorf("Expected id but got %s", w.Body.String())
++	}
++
++	// Match "abc" -> should be "name" because "id" regexp doesn't match
++	req, _ = http.NewRequest("GET", "/users/abc", nil)
++	w = httptest.NewRecorder()
++	r.ServeHTTP(w, req)
++	if w.Body.String() != "name" {
++		t.Errorf("Expected name but got %s", w.Body.String())
++	}
++}
+diff --git a/tree.go b/tree.go
+index c7d3bc5..2e2f742 100644
+--- a/tree.go
++++ b/tree.go
+@@ -8,7 +8,6 @@ import (
+ 	"fmt"
+ 	"net/http"
+ 	"regexp"
+-	"sort"
+ 	"strconv"
+ 	"strings"
+ )
+@@ -98,7 +97,7 @@ type node struct {
+ 
+ 	// child nodes should be stored in-order for iteration,
+ 	// in groups of the node type.
+-	children [ntCatchAll + 1]nodes
++	children nodes
+ 
+ 	// first byte of the child prefix
+ 	tail byte
+@@ -108,6 +107,9 @@ type node struct {
+ 
+ 	// first byte of the prefix
+ 	label byte
++
++	// priority of the node
++	priority int
+ }
+ 
+ // endpoints is a mapping of http method constants to handlers
+@@ -134,7 +136,7 @@ func (s endpoints) Value(method methodTyp) *endpoint {
+ 	return mh
+ }
+ 
+-func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handler) *node {
++func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handler, priority int) *node {
+ 	var parent *node
+ 	search := pattern
+ 
+@@ -143,6 +145,7 @@ func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handle
+ 		if len(search) == 0 {
+ 			// Insert or update the node's leaf handler
+ 			n.setEndpoint(method, handler, pattern)
++			n.priority = priority
+ 			return n
+ 		}
+ 
+@@ -168,9 +171,10 @@ func (n *node) InsertRoute(method methodTyp, pattern string, handler http.Handle
+ 
+ 		// No edge, create one
+ 		if n == nil {
+-			child := &node{label: label, tail: segTail, prefix: search}
++			child := &node{label: label, tail: segTail, prefix: search, priority: priority}
+ 			hn := parent.addChild(child, search)
+ 			hn.setEndpoint(method, handler, pattern)
++				hn.priority = priority
+ 
+ 			return hn
+ 		}
+@@ -309,17 +313,17 @@ func (n *node) addChild(child *node, prefix string) *node {
+ 		}
+ 	}
+ 
+-	n.children[child.typ] = append(n.children[child.typ], child)
+-	n.children[child.typ].Sort()
++	n.children = append(n.children, child)
++	n.children.Sort()
+ 	return hn
+ }
+ 
+ func (n *node) replaceChild(label, tail byte, child *node) {
+-	for i := 0; i < len(n.children[child.typ]); i++ {
+-		if n.children[child.typ][i].label == label && n.children[child.typ][i].tail == tail {
+-			n.children[child.typ][i] = child
+-			n.children[child.typ][i].label = label
+-			n.children[child.typ][i].tail = tail
++	for i := 0; i < len(n.children); i++ {
++		if n.children[i].label == label && n.children[i].tail == tail {
++			n.children[i] = child
++			n.children[i].label = label
++			n.children[i].tail = tail
+ 			return
+ 		}
+ 	}
+@@ -327,13 +331,12 @@ func (n *node) replaceChild(label, tail byte, child *node) {
+ }
+ 
+ func (n *node) getEdge(ntyp nodeTyp, label, tail byte, prefix string) *node {
+-	nds := n.children[ntyp]
+-	for i := 0; i < len(nds); i++ {
+-		if nds[i].label == label && nds[i].tail == tail {
+-			if ntyp == ntRegexp && nds[i].prefix != prefix {
++	for i := 0; i < len(n.children); i++ {
++		if n.children[i].typ == ntyp && n.children[i].label == label && n.children[i].tail == tail {
++			if ntyp == ntRegexp && n.children[i].prefix != prefix {
+ 				continue
+ 			}
+-			return nds[i]
++			return n.children[i]
+ 		}
+ 	}
+ 	return nil
+@@ -400,24 +403,15 @@ func (n *node) findRoute(rctx *Context, method methodTyp, path string) *node {
+ 	nn := n
+ 	search := path
+ 
+-	for t, nds := range nn.children {
+-		ntyp := nodeTyp(t)
+-		if len(nds) == 0 {
+-			continue
+-		}
++	for _, xn := range nn.children {
++		ntyp := xn.typ
++		fmt.Printf("findRoute: node prefix=%s path=%s child.label=%c child.typ=%d child.priority=%d\n", n.prefix, path, xn.label, xn.typ, xn.priority)
+ 
+-		var xn *node
+ 		xsearch := search
+ 
+-		var label byte
+-		if search != "" {
+-			label = search[0]
+-		}
+-
+ 		switch ntyp {
+ 		case ntStatic:
+-			xn = nds.findEdge(label)
+-			if xn == nil || !strings.HasPrefix(xsearch, xn.prefix) {
++			if !strings.HasPrefix(xsearch, xn.prefix) {
+ 				continue
+ 			}
+ 			xsearch = xsearch[len(xn.prefix):]
+@@ -428,81 +422,69 @@ func (n *node) findRoute(rctx *Context, method methodTyp, path string) *node {
+ 				continue
+ 			}
+ 
+-			// serially loop through each node grouped by the tail delimiter
+-			for idx := 0; idx < len(nds); idx++ {
+-				xn = nds[idx]
+-
+-				// label for param nodes is the delimiter byte
+-				p := strings.IndexByte(xsearch, xn.tail)
++			// label for param nodes is the delimiter byte
++			p := strings.IndexByte(xsearch, xn.tail)
+ 
+-				if p < 0 {
+-					if xn.tail == '/' {
+-						p = len(xsearch)
+-					} else {
+-						continue
+-					}
+-				} else if ntyp == ntRegexp && p == 0 {
++			if p < 0 {
++				if xn.tail == '/' {
++					p = len(xsearch)
++				} else {
+ 					continue
+ 				}
++			} else if ntyp == ntRegexp && p == 0 {
++				continue
++			}
+ 
+-				if ntyp == ntRegexp && xn.rex != nil {
+-					if !xn.rex.MatchString(xsearch[:p]) {
+-						continue
+-					}
+-				} else if strings.IndexByte(xsearch[:p], '/') != -1 {
+-					// avoid a match across path segments
++			if ntyp == ntRegexp && xn.rex != nil {
++				if !xn.rex.MatchString(xsearch[:p]) {
+ 					continue
+ 				}
++			} else if strings.IndexByte(xsearch[:p], '/') != -1 {
++				// avoid a match across path segments
++				continue
++			}
+ 
+-				prevlen := len(rctx.routeParams.Values)
+-				rctx.routeParams.Values = append(rctx.routeParams.Values, xsearch[:p])
+-				xsearch = xsearch[p:]
++			prevlen := len(rctx.routeParams.Values)
++			rctx.routeParams.Values = append(rctx.routeParams.Values, xsearch[:p])
++			xsearch = xsearch[p:]
+ 
+-				if len(xsearch) == 0 {
+-					if xn.isLeaf() {
+-						h := xn.endpoints[method]
+-						if h != nil && h.handler != nil {
+-							rctx.routeParams.Keys = append(rctx.routeParams.Keys, h.paramKeys...)
+-							return xn
+-						}
++			if len(xsearch) == 0 {
++				if xn.isLeaf() {
++					h := xn.endpoints[method]
++					if h != nil && h.handler != nil {
++						rctx.routeParams.Keys = append(rctx.routeParams.Keys, h.paramKeys...)
++						return xn
++					}
+ 
+-						for endpoints := range xn.endpoints {
+-							if endpoints == mALL || endpoints == mSTUB {
+-								continue
+-							}
+-							rctx.methodsAllowed = append(rctx.methodsAllowed, endpoints)
++					for endpoints := range xn.endpoints {
++						if endpoints == mALL || endpoints == mSTUB {
++							continue
+ 						}
+-
+-						// flag that the routing context found a route, but not a corresponding
+-						// supported method
+-						rctx.methodNotAllowed = true
++						rctx.methodsAllowed = append(rctx.methodsAllowed, endpoints)
+ 					}
+-				}
+ 
+-				// recursively find the next node on this branch
+-				fin := xn.findRoute(rctx, method, xsearch)
+-				if fin != nil {
+-					return fin
++					// flag that the routing context found a route, but not a corresponding
++					// supported method
++					rctx.methodNotAllowed = true
+ 				}
++			}
+ 
+-				// not found on this branch, reset vars
+-				rctx.routeParams.Values = rctx.routeParams.Values[:prevlen]
+-				xsearch = search
++			// recursively find the next node on this branch
++			fin := xn.findRoute(rctx, method, xsearch)
++			if fin != nil {
++				return fin
+ 			}
+ 
+-			rctx.routeParams.Values = append(rctx.routeParams.Values, "")
++			// not found on this branch, reset vars
++			rctx.routeParams.Values = rctx.routeParams.Values[:prevlen]
++			continue
+ 
+ 		default:
+ 			// catch-all nodes
+ 			rctx.routeParams.Values = append(rctx.routeParams.Values, search)
+-			xn = nds[0]
+ 			xsearch = ""
+ 		}
+ 
+-		if xn == nil {
+-			continue
+-		}
+-
+ 		// did we find it yet?
+ 		if len(xsearch) == 0 {
+ 			if xn.isLeaf() {
+@@ -543,57 +525,21 @@ func (n *node) findRoute(rctx *Context, method methodTyp, path string) *node {
+ 	return nil
+ }
+ 
+-func (n *node) findEdge(ntyp nodeTyp, label byte) *node {
+-	nds := n.children[ntyp]
+-	num := len(nds)
+-	idx := 0
+-
+-	switch ntyp {
+-	case ntStatic, ntParam, ntRegexp:
+-		i, j := 0, num-1
+-		for i <= j {
+-			idx = i + (j-i)/2
+-			if label > nds[idx].label {
+-				i = idx + 1
+-			} else if label < nds[idx].label {
+-				j = idx - 1
+-			} else {
+-				i = num // breaks cond
+-			}
+-		}
+-		if nds[idx].label != label {
+-			return nil
+-		}
+-		return nds[idx]
+-
+-	default: // catch all
+-		return nds[idx]
+-	}
+-}
+-
+ func (n *node) isLeaf() bool {
+ 	return n.endpoints != nil
+ }
+ 
+ func (n *node) findPattern(pattern string) bool {
+-	nn := n
+-	for _, nds := range nn.children {
+-		if len(nds) == 0 {
+-			continue
+-		}
+-
+-		n = nn.findEdge(nds[0].typ, pattern[0])
+-		if n == nil {
++	for _, xn := range n.children {
++		if xn.label != pattern[0] {
+ 			continue
+ 		}
+ 
+ 		var idx int
+-		var xpattern string
+-
+-		switch n.typ {
++		switch xn.typ {
+ 		case ntStatic:
+-			idx = longestPrefix(pattern, n.prefix)
+-			if idx < len(n.prefix) {
++			idx = longestPrefix(pattern, xn.prefix)
++			if idx < len(xn.prefix) {
+ 				continue
+ 			}
+ 
+@@ -601,18 +547,20 @@ func (n *node) findPattern(pattern string) bool {
+ 			idx = strings.IndexByte(pattern, '}') + 1
+ 
+ 		case ntCatchAll:
+-			idx = longestPrefix(pattern, "*")
++			idx = 1
+ 
+ 		default:
+ 			panic("chi: unknown node type")
+ 		}
+ 
+-		xpattern = pattern[idx:]
++		xpattern := pattern[idx:]
+ 		if len(xpattern) == 0 {
+ 			return true
+ 		}
+ 
+-		return n.findPattern(xpattern)
++		if xn.findPattern(xpattern) {
++			return true
++		}
+ 	}
+ 	return false
+ }
+@@ -674,11 +622,9 @@ func (n *node) walk(fn func(eps endpoints, subroutes Routes) bool) bool {
+ 	}
+ 
+ 	// Recurse on the children
+-	for _, ns := range n.children {
+-		for _, cn := range ns {
+-			if cn.walk(fn) {
+-				return true
+-			}
++	for _, cn := range n.children {
++		if cn.walk(fn) {
++			return true
+ 		}
+ 	}
+ 	return false
+@@ -799,45 +745,6 @@ func methodTypString(method methodTyp) string {
+ 	return ""
+ }
+ 
+-type nodes []*node
+-
+-// Sort the list of nodes by label
+-func (ns nodes) Sort()              { sort.Sort(ns); ns.tailSort() }
+-func (ns nodes) Len() int           { return len(ns) }
+-func (ns nodes) Swap(i, j int)      { ns[i], ns[j] = ns[j], ns[i] }
+-func (ns nodes) Less(i, j int) bool { return ns[i].label < ns[j].label }
+-
+-// tailSort pushes nodes with '/' as the tail to the end of the list for param nodes.
+-// The list order determines the traversal order.
+-func (ns nodes) tailSort() {
+-	for i := len(ns) - 1; i >= 0; i-- {
+-		if ns[i].typ > ntStatic && ns[i].tail == '/' {
+-			ns.Swap(i, len(ns)-1)
+-			return
+-		}
+-	}
+-}
+-
+-func (ns nodes) findEdge(label byte) *node {
+-	num := len(ns)
+-	idx := 0
+-	i, j := 0, num-1
+-	for i <= j {
+-		idx = i + (j-i)/2
+-		if label > ns[idx].label {
+-			i = idx + 1
+-		} else if label < ns[idx].label {
+-			j = idx - 1
+-		} else {
+-			i = num // breaks cond
+-		}
+-	}
+-	if ns[idx].label != label {
+-		return nil
+-	}
+-	return ns[idx]
+-}
+-
+ // Route describes the details of a routing handler.
+ // Handlers map key is an HTTP method
+ type Route struct {
+diff --git a/tree_test.go b/tree_test.go
+index d8b2e62..d5c710d 100644
+--- a/tree_test.go
++++ b/tree_test.go
+@@ -32,50 +32,50 @@ func TestTree(t *testing.T) {
+ 
+ 	tr := &node{}
+ 
+-	tr.InsertRoute(mGET, "/", hIndex)
+-	tr.InsertRoute(mGET, "/favicon.ico", hFavicon)
++	tr.InsertRoute(mGET, "/", hIndex, 0)
++	tr.InsertRoute(mGET, "/favicon.ico", hFavicon, 0)
+ 
+-	tr.InsertRoute(mGET, "/pages/*", hStub)
++	tr.InsertRoute(mGET, "/pages/*", hStub, 0)
+ 
+-	tr.InsertRoute(mGET, "/article", hArticleList)
+-	tr.InsertRoute(mGET, "/article/", hArticleList)
++	tr.InsertRoute(mGET, "/article", hArticleList, 0)
++	tr.InsertRoute(mGET, "/article/", hArticleList, 0)
+ 
+-	tr.InsertRoute(mGET, "/article/near", hArticleNear)
+-	tr.InsertRoute(mGET, "/article/{id}", hStub)
+-	tr.InsertRoute(mGET, "/article/{id}", hArticleShow)
+-	tr.InsertRoute(mGET, "/article/{id}", hArticleShow) // duplicate will have no effect
+-	tr.InsertRoute(mGET, "/article/@{user}", hArticleByUser)
++	tr.InsertRoute(mGET, "/article/near", hArticleNear, 0)
++	tr.InsertRoute(mGET, "/article/{id}", hStub, 0)
++	tr.InsertRoute(mGET, "/article/{id}", hArticleShow, 0)
++	tr.InsertRoute(mGET, "/article/{id}", hArticleShow, 0) // duplicate will have no effect
++	tr.InsertRoute(mGET, "/article/@{user}", hArticleByUser, 0)
+ 
+-	tr.InsertRoute(mGET, "/article/{sup}/{opts}", hArticleShowOpts)
+-	tr.InsertRoute(mGET, "/article/{id}/{opts}", hArticleShowOpts) // overwrite above route, latest wins
++	tr.InsertRoute(mGET, "/article/{sup}/{opts}", hArticleShowOpts, 0)
++	tr.InsertRoute(mGET, "/article/{id}/{opts}", hArticleShowOpts, 0) // overwrite above route, latest wins
+ 
+-	tr.InsertRoute(mGET, "/article/{iffd}/edit", hStub)
+-	tr.InsertRoute(mGET, "/article/{id}//related", hArticleShowRelated)
+-	tr.InsertRoute(mGET, "/article/slug/{month}/-/{day}/{year}", hArticleSlug)
++	tr.InsertRoute(mGET, "/article/{iffd}/edit", hStub, 0)
++	tr.InsertRoute(mGET, "/article/{id}//related", hArticleShowRelated, 0)
++	tr.InsertRoute(mGET, "/article/slug/{month}/-/{day}/{year}", hArticleSlug, 0)
+ 
+-	tr.InsertRoute(mGET, "/admin/user", hUserList)
+-	tr.InsertRoute(mGET, "/admin/user/", hStub) // will get replaced by next route
+-	tr.InsertRoute(mGET, "/admin/user/", hUserList)
++	tr.InsertRoute(mGET, "/admin/user", hUserList, 0)
++	tr.InsertRoute(mGET, "/admin/user/", hStub, 0) // will get replaced by next route
++	tr.InsertRoute(mGET, "/admin/user/", hUserList, 0)
+ 
+-	tr.InsertRoute(mGET, "/admin/user//{id}", hUserShow)
+-	tr.InsertRoute(mGET, "/admin/user/{id}", hUserShow)
++	tr.InsertRoute(mGET, "/admin/user//{id}", hUserShow, 0)
++	tr.InsertRoute(mGET, "/admin/user/{id}", hUserShow, 0)
+ 
+-	tr.InsertRoute(mGET, "/admin/apps/{id}", hAdminAppShow)
+-	tr.InsertRoute(mGET, "/admin/apps/{id}/*", hAdminAppShowCatchall)
++	tr.InsertRoute(mGET, "/admin/apps/{id}", hAdminAppShow, 0)
++	tr.InsertRoute(mGET, "/admin/apps/{id}/*", hAdminAppShowCatchall, 0)
+ 
+-	tr.InsertRoute(mGET, "/admin/*", hStub) // catchall segment will get replaced by next route
+-	tr.InsertRoute(mGET, "/admin/*", hAdminCatchall)
++	tr.InsertRoute(mGET, "/admin/*", hStub, 0) // catchall segment will get replaced by next route
++	tr.InsertRoute(mGET, "/admin/*", hAdminCatchall, 0)
+ 
+-	tr.InsertRoute(mGET, "/users/{userID}/profile", hUserProfile)
+-	tr.InsertRoute(mGET, "/users/super/*", hUserSuper)
+-	tr.InsertRoute(mGET, "/users/*", hUserAll)
++	tr.InsertRoute(mGET, "/users/{userID}/profile", hUserProfile, 0)
++	tr.InsertRoute(mGET, "/users/super/*", hUserSuper, 0)
++	tr.InsertRoute(mGET, "/users/*", hUserAll, 0)
+ 
+-	tr.InsertRoute(mGET, "/hubs/{hubID}/view", hHubView1)
+-	tr.InsertRoute(mGET, "/hubs/{hubID}/view/*", hHubView2)
++	tr.InsertRoute(mGET, "/hubs/{hubID}/view", hHubView1, 0)
++	tr.InsertRoute(mGET, "/hubs/{hubID}/view/*", hHubView2, 0)
+ 	sr := NewRouter()
+ 	sr.Get("/users", hHubView3)
+-	tr.InsertRoute(mGET, "/hubs/{hubID}/*", sr)
+-	tr.InsertRoute(mGET, "/hubs/{hubID}/users", hHubView3)
++	tr.InsertRoute(mGET, "/hubs/{hubID}/*", sr, 0)
++	tr.InsertRoute(mGET, "/hubs/{hubID}/users", hHubView3, 0)
+ 
+ 	tests := []struct {
+ 		r string       // input request path
+@@ -175,31 +175,31 @@ func TestTreeMoar(t *testing.T) {
+ 
+ 	tr := &node{}
+ 
+-	tr.InsertRoute(mGET, "/articlefun", hStub5)
+-	tr.InsertRoute(mGET, "/articles/{id}", hStub)
+-	tr.InsertRoute(mDELETE, "/articles/{slug}", hStub8)
+-	tr.InsertRoute(mGET, "/articles/search", hStub1)
+-	tr.InsertRoute(mGET, "/articles/{id}:delete", hStub8)
+-	tr.InsertRoute(mGET, "/articles/{iidd}!sup", hStub4)
+-	tr.InsertRoute(mGET, "/articles/{id}:{op}", hStub3)
+-	tr.InsertRoute(mGET, "/articles/{id}:{op}", hStub2)                              // this route sets a new handler for the above route
+-	tr.InsertRoute(mGET, "/articles/{slug:^[a-z]+}/posts", hStub)                    // up to tail '/' will only match if contents match the rex
+-	tr.InsertRoute(mGET, "/articles/{id}/posts/{pid}", hStub6)                       // /articles/123/posts/1
+-	tr.InsertRoute(mGET, "/articles/{id}/posts/{month}/{day}/{year}/{slug}", hStub7) // /articles/123/posts/09/04/1984/juice
+-	tr.InsertRoute(mGET, "/articles/{id}.json", hStub10)
+-	tr.InsertRoute(mGET, "/articles/{id}/data.json", hStub11)
+-	tr.InsertRoute(mGET, "/articles/files/{file}.{ext}", hStub12)
+-	tr.InsertRoute(mPUT, "/articles/me", hStub13)
++	tr.InsertRoute(mGET, "/articlefun", hStub5, 0)
++	tr.InsertRoute(mGET, "/articles/{id}", hStub, 0)
++	tr.InsertRoute(mDELETE, "/articles/{slug}", hStub8, 0)
++	tr.InsertRoute(mGET, "/articles/search", hStub1, 0)
++	tr.InsertRoute(mGET, "/articles/{id}:delete", hStub8, 0)
++	tr.InsertRoute(mGET, "/articles/{iidd}!sup", hStub4, 0)
++	tr.InsertRoute(mGET, "/articles/{id}:{op}", hStub3, 0)
++	tr.InsertRoute(mGET, "/articles/{id}:{op}", hStub2, 0)                              // this route sets a new handler for the above route
++	tr.InsertRoute(mGET, "/articles/{slug:^[a-z]+}/posts", hStub, 0)                    // up to tail '/' will only match if contents match the rex
++	tr.InsertRoute(mGET, "/articles/{id}/posts/{pid}", hStub6, 0)                       // /articles/123/posts/1
++	tr.InsertRoute(mGET, "/articles/{id}/posts/{month}/{day}/{year}/{slug}", hStub7, 0) // /articles/123/posts/09/04/1984/juice
++	tr.InsertRoute(mGET, "/articles/{id}.json", hStub10, 0)
++	tr.InsertRoute(mGET, "/articles/{id}/data.json", hStub11, 0)
++	tr.InsertRoute(mGET, "/articles/files/{file}.{ext}", hStub12, 0)
++	tr.InsertRoute(mPUT, "/articles/me", hStub13, 0)
+ 
+ 	// TODO: make a separate test case for this one..
+-	// tr.InsertRoute(mGET, "/articles/{id}/{id}", hStub1)                              // panic expected, we're duplicating param keys
++	// tr.InsertRoute(mGET, "/articles/{id}/{id}", hStub1, 0)                              // panic expected, we're duplicating param keys
+ 
+-	tr.InsertRoute(mGET, "/pages/*", hStub)
+-	tr.InsertRoute(mGET, "/pages/*", hStub9)
++	tr.InsertRoute(mGET, "/pages/*", hStub, 0)
++	tr.InsertRoute(mGET, "/pages/*", hStub9, 0)
+ 
+-	tr.InsertRoute(mGET, "/users/{id}", hStub14)
+-	tr.InsertRoute(mGET, "/users/{id}/settings/{key}", hStub15)
+-	tr.InsertRoute(mGET, "/users/{id}/settings/*", hStub16)
++	tr.InsertRoute(mGET, "/users/{id}", hStub14, 0)
++	tr.InsertRoute(mGET, "/users/{id}/settings/{key}", hStub15, 0)
++	tr.InsertRoute(mGET, "/users/{id}/settings/*", hStub16, 0)
+ 
+ 	tests := []struct {
+ 		h http.Handler
+@@ -277,13 +277,13 @@ func TestTreeRegexp(t *testing.T) {
+ 	hStub7 := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+ 
+ 	tr := &node{}
+-	tr.InsertRoute(mGET, "/articles/{rid:^[0-9]{5,6}}", hStub7)
+-	tr.InsertRoute(mGET, "/articles/{zid:^0[0-9]+}", hStub3)
+-	tr.InsertRoute(mGET, "/articles/{name:^@[a-z]+}/posts", hStub4)
+-	tr.InsertRoute(mGET, "/articles/{op:^[0-9]+}/run", hStub5)
+-	tr.InsertRoute(mGET, "/articles/{id:^[0-9]+}", hStub1)
+-	tr.InsertRoute(mGET, "/articles/{id:^[1-9]+}-{aux}", hStub6)
+-	tr.InsertRoute(mGET, "/articles/{slug}", hStub2)
++	tr.InsertRoute(mGET, "/articles/{rid:^[0-9]{5,6}}", hStub7, 0)
++	tr.InsertRoute(mGET, "/articles/{zid:^0[0-9]+}", hStub3, 0)
++	tr.InsertRoute(mGET, "/articles/{name:^@[a-z]+}/posts", hStub4, 0)
++	tr.InsertRoute(mGET, "/articles/{op:^[0-9]+}/run", hStub5, 0)
++	tr.InsertRoute(mGET, "/articles/{id:^[0-9]+}", hStub1, 0)
++	tr.InsertRoute(mGET, "/articles/{id:^[1-9]+}-{aux}", hStub6, 0)
++	tr.InsertRoute(mGET, "/articles/{slug}", hStub2, 0)
+ 
+ 	// log.Println("~~~~~~~~~")
+ 	// log.Println("~~~~~~~~~")
+@@ -338,8 +338,8 @@ func TestTreeRegexpRecursive(t *testing.T) {
+ 	hStub2 := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+ 
+ 	tr := &node{}
+-	tr.InsertRoute(mGET, "/one/{firstId:[a-z0-9-]+}/{secondId:[a-z0-9-]+}/first", hStub1)
+-	tr.InsertRoute(mGET, "/one/{firstId:[a-z0-9-_]+}/{secondId:[a-z0-9-_]+}/second", hStub2)
++	tr.InsertRoute(mGET, "/one/{firstId:[a-z0-9-]+}/{secondId:[a-z0-9-]+}/first", hStub1, 0)
++	tr.InsertRoute(mGET, "/one/{firstId:[a-z0-9-_]+}/{secondId:[a-z0-9-_]+}/second", hStub2, 0)
+ 
+ 	// log.Println("~~~~~~~~~")
+ 	// log.Println("~~~~~~~~~")
+@@ -389,9 +389,9 @@ func TestTreeRegexMatchWholeParam(t *testing.T) {
+ 
+ 	rctx := NewRouteContext()
+ 	tr := &node{}
+-	tr.InsertRoute(mGET, "/{id:[0-9]+}", hStub1)
+-	tr.InsertRoute(mGET, "/{x:.+}/foo", hStub1)
+-	tr.InsertRoute(mGET, "/{param:[0-9]*}/test", hStub1)
++	tr.InsertRoute(mGET, "/{id:[0-9]+}", hStub1, 0)
++	tr.InsertRoute(mGET, "/{x:.+}/foo", hStub1, 0)
++	tr.InsertRoute(mGET, "/{param:[0-9]*}/test", hStub1, 0)
+ 
+ 	tests := []struct {
+ 		expectedHandler http.Handler
+@@ -420,9 +420,9 @@ func TestTreeFindPattern(t *testing.T) {
+ 	hStub3 := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+ 
+ 	tr := &node{}
+-	tr.InsertRoute(mGET, "/pages/*", hStub1)
+-	tr.InsertRoute(mGET, "/articles/{id}/*", hStub2)
+-	tr.InsertRoute(mGET, "/articles/{slug}/{uid}/*", hStub3)
++	tr.InsertRoute(mGET, "/pages/*", hStub1, 0)
++	tr.InsertRoute(mGET, "/articles/{id}/*", hStub2, 0)
++	tr.InsertRoute(mGET, "/articles/{slug}/{uid}/*", hStub3, 0)
+ 
+ 	if tr.findPattern("/pages") != false {
+ 		t.Errorf("find /pages failed")
+@@ -445,10 +445,7 @@ func TestTreeFindPattern(t *testing.T) {
+ }
+ 
+ func debugPrintTree(parent int, i int, n *node, label byte) bool {
+-	numEdges := 0
+-	for _, nds := range n.children {
+-		numEdges += len(nds)
+-	}
++	numEdges := len(n.children)
+ 
+ 	// if n.handlers != nil {
+ 	// 	log.Printf("[node %d parent:%d] typ:%d prefix:%s label:%s tail:%s numEdges:%d isLeaf:%v handler:%v pat:%s keys:%v\n", i, parent, n.typ, n.prefix, string(label), string(n.tail), numEdges, n.isLeaf(), n.handlers, n.pattern, n.paramKeys)
+@@ -461,12 +458,10 @@ func debugPrintTree(parent int, i int, n *node, label byte) bool {
+ 		log.Printf("[node %d parent:%d] typ:%d prefix:%s label:%s tail:%s numEdges:%d isLeaf:%v\n", i, parent, n.typ, n.prefix, string(label), string(n.tail), numEdges, n.isLeaf())
+ 	}
+ 	parent = i
+-	for _, nds := range n.children {
+-		for _, e := range nds {
+-			i++
+-			if debugPrintTree(parent, i, e, e.label) {
+-				return true
+-			}
++	for _, e := range n.children {
++		i++
++		if debugPrintTree(parent, i, e, e.label) {
++			return true
+ 		}
+ 	}
+ 	return false
+@@ -489,14 +484,14 @@ func BenchmarkTreeGet(b *testing.B) {
+ 	h2 := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+ 
+ 	tr := &node{}
+-	tr.InsertRoute(mGET, "/", h1)
+-	tr.InsertRoute(mGET, "/ping", h2)
+-	tr.InsertRoute(mGET, "/pingall", h2)
+-	tr.InsertRoute(mGET, "/ping/{id}", h2)
+-	tr.InsertRoute(mGET, "/ping/{id}/woop", h2)
+-	tr.InsertRoute(mGET, "/ping/{id}/{opt}", h2)
+-	tr.InsertRoute(mGET, "/pinggggg", h2)
+-	tr.InsertRoute(mGET, "/hello", h1)
++	tr.InsertRoute(mGET, "/", h1, 0)
++	tr.InsertRoute(mGET, "/ping", h2, 0)
++	tr.InsertRoute(mGET, "/pingall", h2, 0)
++	tr.InsertRoute(mGET, "/ping/{id}", h2, 0)
++	tr.InsertRoute(mGET, "/ping/{id}/woop", h2, 0)
++	tr.InsertRoute(mGET, "/ping/{id}/{opt}", h2, 0)
++	tr.InsertRoute(mGET, "/pinggggg", h2, 0)
++	tr.InsertRoute(mGET, "/hello", h1, 0)
+ 
+ 	mctx := NewRouteContext()
+ 

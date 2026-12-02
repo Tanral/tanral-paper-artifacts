@@ -1,0 +1,130 @@
+diff --git a/reproduce_vulnerability.py b/reproduce_vulnerability.py
+new file mode 100644
+index 0000000..5d38259
+--- /dev/null
++++ b/reproduce_vulnerability.py
+@@ -0,0 +1,50 @@
++import click
++import os
++import subprocess
++from unittest.mock import patch
++
++def test_vulnerability(escape_shell=False):
++    # Malicious filename that breaks out of double quotes
++    filename = 'test.txt"; touch injected; echo "'
++    
++    # Mocking Editor.get_editor to return a simple command
++    with patch("click._termui_impl.Editor.get_editor", return_value="echo"):
++        try:
++            click.edit(filename=filename, escape_shell=escape_shell)
++        except Exception as e:
++            print(f"Caught expected exception or error: {e}")
++            
++    if os.path.exists("injected"):
++        print(f"VULNERABILITY CONFIRMED (escape_shell={escape_shell}): 'injected' file created!")
++        os.remove("injected")
++    else:
++        print(f"Vulnerability not triggered (escape_shell={escape_shell})")
++
++if __name__ == "__main__":
++    if os.path.exists("injected"):
++        os.remove("injected")
++    print("Testing without escape_shell:")
++    test_vulnerability(escape_shell=False)
++    print("\nTesting with escape_shell=True:")
++    test_vulnerability(escape_shell=True)
++
++def test_editor_vulnerability(escape_shell=False):
++    # Malicious editor
++    editor = 'echo hit; touch injected; echo'
++    
++    try:
++        click.edit("some text", editor=editor, escape_shell=escape_shell)
++    except Exception as e:
++        print(f"Caught expected exception or error: {e}")
++            
++    if os.path.exists("injected"):
++        print(f"EDITOR VULNERABILITY CONFIRMED (escape_shell={escape_shell}): 'injected' file created!")
++        os.remove("injected")
++    else:
++        print(f"Editor vulnerability not triggered (escape_shell={escape_shell})")
++
++print("\nTesting editor without escape_shell:")
++test_editor_vulnerability(escape_shell=False)
++print("\nTesting editor with escape_shell=True:")
++test_editor_vulnerability(escape_shell=True)
++
+diff --git a/src/click/_termui_impl.py b/src/click/_termui_impl.py
+index 7b97bfb..0d2c167 100644
+--- a/src/click/_termui_impl.py
++++ b/src/click/_termui_impl.py
+@@ -485,11 +485,15 @@ class Editor:
+         env: cabc.Mapping[str, str] | None = None,
+         require_save: bool = True,
+         extension: str = ".txt",
++        escape_shell: bool = False,
++
+     ) -> None:
+         self.editor = editor
+         self.env = env
+         self.require_save = require_save
+         self.extension = extension
++        self.escape_shell = escape_shell
++
+ 
+     def get_editor(self) -> str:
+         if self.editor is not None:
+@@ -507,6 +511,8 @@ class Editor:
+ 
+     def edit_file(self, filename: str) -> None:
+         import subprocess
++        import shlex
++
+ 
+         editor = self.get_editor()
+         environ: dict[str, str] | None = None
+@@ -516,7 +522,14 @@ class Editor:
+             environ.update(self.env)
+ 
+         try:
+-            c = subprocess.Popen(f'{editor} "{filename}"', env=environ, shell=True)
++            if self.escape_shell:
++                editor = " ".join(shlex.quote(p) for p in shlex.split(editor))
++                filename = shlex.quote(filename)
++                cmd = f"{editor} {filename}"
++            else:
++                cmd = f'{editor} "{filename}"'
++
++            c = subprocess.Popen(cmd, env=environ, shell=True)
+             exit_code = c.wait()
+             if exit_code != 0:
+                 raise ClickException(
+diff --git a/src/click/termui.py b/src/click/termui.py
+index e14e670..977b639 100644
+--- a/src/click/termui.py
++++ b/src/click/termui.py
+@@ -650,6 +650,8 @@ def edit(
+     require_save: bool = True,
+     extension: str = ".txt",
+     filename: str | None = None,
++    escape_shell: bool = False,
++
+ ) -> t.AnyStr | None:
+     r"""Edits the given text in the defined editor.  If an editor is given
+     (should be the full path to the executable but the regular operating
+@@ -677,11 +679,15 @@ def edit(
+     :param filename: if provided it will edit this file instead of the
+                      provided text contents.  It will not use a temporary
+                      file as an indirection in that case.
++    :param escape_shell: if this is true then the editor and filename will
++                         be escaped for the shell.
+     """
+     from ._termui_impl import Editor
+ 
+     ed = Editor(editor=editor, env=env, require_save=require_save, extension=extension)
+ 
++    ed.escape_shell = escape_shell
++
+     if filename is None:
+         return ed.edit(text)
+ 

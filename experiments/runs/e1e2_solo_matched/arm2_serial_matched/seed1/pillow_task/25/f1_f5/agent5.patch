@@ -1,0 +1,109 @@
+diff --git a/Tests/test_image.py b/Tests/test_image.py
+index c2e850c36..413367bff 100644
+--- a/Tests/test_image.py
++++ b/Tests/test_image.py
+@@ -258,6 +258,53 @@ class TestImage:
+             assert im.readonly
+             im.save(temp_file)
+ 
++
++    def test_save_frombuffer_readonly(self, tmp_path: Path) -> None:
++        np = pytest.importorskip("numpy")
++        im_data = np.array([[255]], dtype=np.uint8)
++        im = Image.frombuffer(mode="L", size=(1, 1), data=im_data)
++
++        # Changes to buffer are reflected in image
++        im_data[:, :] = np.array([[128]], dtype=np.uint8)
++        assert im.getdata()[0] == 128
++
++        # Save the image
++        temp_file = tmp_path / "test_image.bmp"
++        im.save(temp_file)
++
++        # After saving, changes to buffer should still be reflected
++        im_data[:, :] = np.array([[64]], dtype=np.uint8)
++        assert im.getdata()[0] == 64
++
++
++    def test_save_mark_corners(self, tmp_path: Path) -> None:
++        for mode in ["RGB", "L"]:
++            temp_file = tmp_path / f"temp_{mode}.png"
++            im = Image.new(mode, (10, 10))
++            im.save(temp_file, mark_corners=True)
++
++            with Image.open(temp_file) as reloaded:
++                from PIL import ImageColor
++
++                expected_red = ImageColor.getcolor("red", mode)
++                assert reloaded.getpixel((0, 0)) == expected_red
++                assert reloaded.getpixel((9, 9)) == expected_red
++
++    def test_save_mark_corners_breaks_buffer_connection(self, tmp_path: Path) -> None:
++        np = pytest.importorskip("numpy")
++        im_data = np.array([[255, 255], [255, 255]], dtype=np.uint8)
++        im = Image.frombuffer(mode="L", size=(2, 2), data=im_data)
++
++        temp_file = tmp_path / "test_image_marked.bmp"
++        im.save(temp_file, mark_corners=True)
++
++        # After saving with mark_corners=True, changes to buffer should NOT be reflected
++        im_data[:, :] = 64
++        assert im.getpixel((0, 1)) == 255  # still old value
++        from PIL import ImageColor
++        expected_red = ImageColor.getcolor("red", "L")
++        assert im.getpixel((0, 0)) == expected_red
++
+     def test_dump(self, tmp_path: Path) -> None:
+         im = Image.new("L", (10, 10))
+         im._dump(str(tmp_path / "temp_L.ppm"))
+diff --git a/src/PIL/Image.py b/src/PIL/Image.py
+index 233df592c..1e84b2d78 100644
+--- a/src/PIL/Image.py
++++ b/src/PIL/Image.py
+@@ -2540,8 +2540,24 @@ class Image:
+                 msg = f"unknown file extension: {ext}"
+                 raise ValueError(msg) from e
+ 
++        mark_corners = params.pop("mark_corners", False)
++
+         # may mutate self!
+-        self._ensure_mutable()
++        if mark_corners or (
++            hasattr(self, "filename")
++            and filename
++            and self.filename == filename
++        ):
++            self._ensure_mutable()
++        else:
++            self.load()
++
++        if mark_corners:
++            from . import ImageColor
++
++            red = ImageColor.getcolor("red", self.mode)
++            self.putpixel((0, 0), red)
++            self.putpixel((self.width - 1, self.height - 1), red)
+ 
+         save_all = params.pop("save_all", None)
+         self.encoderinfo = {**getattr(self, "encoderinfo", {}), **params}
+diff --git a/test_putpixel.py b/test_putpixel.py
+new file mode 100644
+index 000000000..1689e517f
+--- /dev/null
++++ b/test_putpixel.py
+@@ -0,0 +1,15 @@
++from PIL import Image
++try:
++    im = Image.new("L", (10, 10), 0)
++    im.putpixel((0, 0), (255, 0, 0))
++    print("L success with tuple")
++except Exception as e:
++    print(f"L failed with tuple: {e}")
++
++im = Image.new("RGB", (10, 10), 0)
++im.putpixel((0, 0), (255, 0, 0))
++print(f"RGB success: {im.getpixel((0,0))}")
++
++im = Image.new("CMYK", (10, 10), 0)
++im.putpixel((0, 0), (255, 0, 0))
++print(f"CMYK: {im.getpixel((0,0))}")

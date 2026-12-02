@@ -1,0 +1,182 @@
+diff --git a/src/click/_termui_impl.py b/src/click/_termui_impl.py
+index 7b97bfb..35dae26 100644
+--- a/src/click/_termui_impl.py
++++ b/src/click/_termui_impl.py
+@@ -485,11 +485,13 @@ class Editor:
+         env: cabc.Mapping[str, str] | None = None,
+         require_save: bool = True,
+         extension: str = ".txt",
++        editor_args: list[str] | None = None,
+     ) -> None:
+         self.editor = editor
+         self.env = env
+         self.require_save = require_save
+         self.extension = extension
++        self.editor_args = editor_args
+ 
+     def get_editor(self) -> str:
+         if self.editor is not None:
+@@ -505,7 +507,7 @@ class Editor:
+                 return editor
+         return "vi"
+ 
+-    def edit_file(self, filename: str) -> None:
++    def edit_files(self, filenames: cabc.Iterable[str]) -> None:
+         import subprocess
+ 
+         editor = self.get_editor()
+@@ -515,8 +517,18 @@ class Editor:
+             environ = os.environ.copy()
+             environ.update(self.env)
+ 
++        def quote(s: str) -> str:
++            return f'"{s}"'
++
++        args = []
++
++        if self.editor_args:
++            args.extend(quote(a) for a in self.editor_args)
++
++        args.extend(quote(f) for f in filenames)
++
+         try:
+-            c = subprocess.Popen(f'{editor} "{filename}"', env=environ, shell=True)
++            c = subprocess.Popen(f"{editor} {' '.join(args)}", env=environ, shell=True)
+             exit_code = c.wait()
+             if exit_code != 0:
+                 raise ClickException(
+@@ -527,6 +539,9 @@ class Editor:
+                 _("{editor}: Editing failed: {e}").format(editor=editor, e=e)
+             ) from e
+ 
++    def edit_file(self, filename: str) -> None:
++        self.edit_files((filename,))
++
+     def edit(self, text: t.AnyStr | None) -> t.AnyStr | None:
+         import tempfile
+ 
+@@ -559,7 +574,7 @@ class Editor:
+             # recorded, so get the new recorded value.
+             timestamp = os.path.getmtime(name)
+ 
+-            self.edit_file(name)
++            self.edit_files((name,))
+ 
+             if self.require_save and os.path.getmtime(name) == timestamp:
+                 return None
+diff --git a/src/click/termui.py b/src/click/termui.py
+index e14e670..36a8d2a 100644
+--- a/src/click/termui.py
++++ b/src/click/termui.py
+@@ -643,13 +643,38 @@ def secho(
+     return echo(message, file=file, nl=nl, err=err, color=color)
+ 
+ 
++@t.overload
++def edit(
++    text: t.AnyStr,
++    editor: str | None = ...,
++    env: cabc.Mapping[str, str] | None = ...,
++    require_save: bool = ...,
++    extension: str = ...,
++    filename: None = ...,
++    editor_args: list[str] | None = ...,
++) -> t.AnyStr | None: ...
++
++
++@t.overload
++def edit(
++    text: None = ...,
++    editor: str | None = ...,
++    env: cabc.Mapping[str, str] | None = ...,
++    require_save: bool = ...,
++    extension: str = ...,
++    filename: str | cabc.Iterable[str] = ...,
++    editor_args: list[str] | None = ...,
++) -> None: ...
++
++
+ def edit(
+     text: t.AnyStr | None = None,
+     editor: str | None = None,
+     env: cabc.Mapping[str, str] | None = None,
+     require_save: bool = True,
+     extension: str = ".txt",
+-    filename: str | None = None,
++    filename: str | cabc.Iterable[str] | None = None,
++    editor_args: list[str] | None = None,
+ ) -> t.AnyStr | None:
+     r"""Edits the given text in the defined editor.  If an editor is given
+     (should be the full path to the executable but the regular operating
+@@ -675,17 +700,33 @@ def edit(
+                       to `.txt` but changing this might change syntax
+                       highlighting.
+     :param filename: if provided it will edit this file instead of the
+-                     provided text contents.  It will not use a temporary
+-                     file as an indirection in that case.
++                     provided text contents. It may be a single filename
++                     or an iterable of filenames. It will not use a
++                     temporary file as an indirection in that case.
++    :param editor_args: a list of arguments to pass to the editor.
++
++    .. versionchanged:: 8.2.0
++        The ``filename`` parameter can be an iterable of filenames to
++        edit multiple files at once.
+     """
+     from ._termui_impl import Editor
+ 
+-    ed = Editor(editor=editor, env=env, require_save=require_save, extension=extension)
++    ed = Editor(
++        editor=editor,
++        env=env,
++        require_save=require_save,
++        extension=extension,
++        editor_args=editor_args,
++    )
+ 
+     if filename is None:
+         return ed.edit(text)
+ 
+-    ed.edit_file(filename)
++    if isinstance(filename, (str, bytes)):
++        ed.edit_file(filename)
++    else:
++        ed.edit_files(filename)
++
+     return None
+ 
+ 
+diff --git a/tests/test_termui.py b/tests/test_termui.py
+index 8fdfe8d..aaad946 100644
+--- a/tests/test_termui.py
++++ b/tests/test_termui.py
+@@ -380,6 +380,29 @@ def test_fast_edit(runner):
+     assert result == "aTest\nbTest\n"
+ 
+ 
++def test_edit_multiple_files(runner, monkeypatch):
++    filenames = ["test1.txt", "test2.txt"]
++    commands = []
++
++    def mock_popen(command, **kwargs):
++        commands.append(command)
++
++        class MockProcess:
++            def wait(self):
++                return 0
++
++        return MockProcess()
++
++    monkeypatch.setattr("subprocess.Popen", mock_popen)
++    # Mocking Editor.get_editor to return 'vim'
++    monkeypatch.setattr("click._termui_impl.Editor.get_editor", lambda self: "vim")
++
++    click.edit(filename=filenames)
++
++    assert len(commands) == 1
++    assert 'vim "test1.txt" "test2.txt"' in commands[0]
++
++
+ @pytest.mark.parametrize(
+     ("prompt_required", "required", "args", "expect"),
+     [

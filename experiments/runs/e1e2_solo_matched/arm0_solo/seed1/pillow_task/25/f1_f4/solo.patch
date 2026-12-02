@@ -1,0 +1,117 @@
+diff --git a/Tests/test_image.py b/Tests/test_image.py
+index c2e850c36..7e6e8c396 100644
+--- a/Tests/test_image.py
++++ b/Tests/test_image.py
+@@ -1130,6 +1130,57 @@ class TestImage:
+             assert not Image.isImageType(None)
+ 
+ 
++    def test_save_frombuffer_readonly(self, tmp_path: Path) -> None:
++        # Create image from buffer
++        im_data = bytearray([255])
++        im = Image.frombuffer(mode="L", size=(1, 1), data=im_data)
++
++        # Changes to buffer are reflected in image
++        im_data[0] = 128
++        assert im.getdata()[0] == 128
++
++        # Save the image to a new file
++        test_file = tmp_path / "test.bmp"
++        im.save(test_file)
++
++        # After saving, changes to buffer should still be reflected
++        im_data[0] = 64
++        assert im.getdata()[0] == 64
++
++    def test_save_backup(self, tmp_path: Path) -> None:
++        test_file = tmp_path / "test.png"
++        img = Image.new("RGB", (10, 10), color="red")
++        img.save(test_file)
++
++        # Save with backup
++        img_blue = Image.new("RGB", (10, 10), color="blue")
++        img_blue.save(test_file, backup=True)
++
++        backup_file = tmp_path / "test.png.bak"
++        assert backup_file.exists()
++        with Image.open(backup_file) as im_bak:
++            assert im_bak.getpixel((0, 0)) == (255, 0, 0)  # red
++
++        # Save with custom backup suffix
++        img_green = Image.new("RGB", (10, 10), color="green")
++        img_green.save(test_file, backup=True, backup_suffix=".backup")
++
++        custom_backup_file = tmp_path / "test.png.backup"
++        assert custom_backup_file.exists()
++        with Image.open(custom_backup_file) as im_bak:
++            assert im_bak.getpixel((0, 0)) == (0, 0, 255)  # blue
++
++    def test_save_same_filename_ensure_mutable(self, tmp_path: Path) -> None:
++        test_file = tmp_path / "test.png"
++        img = Image.new("RGB", (10, 10), color="red")
++        img.save(test_file)
++
++        with Image.open(test_file) as im:
++            assert im.readonly == 1
++            im.save(test_file)
++            assert im.readonly == 0
++
++
+ class TestImageBytes:
+     @pytest.mark.parametrize("mode", Image.MODES + ["BGR;15", "BGR;16", "BGR;24"])
+     def test_roundtrip_bytes_constructor(self, mode: str) -> None:
+diff --git a/src/PIL/Image.py b/src/PIL/Image.py
+index 233df592c..5a5c1f53a 100644
+--- a/src/PIL/Image.py
++++ b/src/PIL/Image.py
+@@ -34,6 +34,7 @@ import logging
+ import math
+ import os
+ import re
++import shutil
+ import struct
+ import sys
+ import tempfile
+@@ -2490,6 +2491,10 @@ class Image:
+            format to use is determined from the filename extension.
+            If a file object was used instead of a filename, this
+            parameter should always be used.
++        :param backup: Optional backup flag. If True, any existing file will be
++           copied to a backup file before saving.
++        :param backup_suffix: Optional backup suffix. If omitted, the default
++           is ".bak".
+         :param params: Extra parameters to the image writer. These can also be
+            set on the image itself through ``encoderinfo``. This is useful when
+            saving multiple images::
+@@ -2541,9 +2546,18 @@ class Image:
+                 raise ValueError(msg) from e
+ 
+         # may mutate self!
+-        self._ensure_mutable()
++        if (
++            getattr(self, "filename", None)
++            and filename
++            and os.path.realpath(self.filename) == os.path.realpath(filename)
++        ):
++            self._ensure_mutable()
++        else:
++            self.load()
+ 
+         save_all = params.pop("save_all", None)
++        backup = params.pop("backup", False)
++        backup_suffix = params.pop("backup_suffix", ".bak")
+         self.encoderinfo = {**getattr(self, "encoderinfo", {}), **params}
+         self.encoderconfig: tuple[Any, ...] = ()
+ 
+@@ -2561,6 +2575,11 @@ class Image:
+         created = False
+         if open_fp:
+             created = not os.path.exists(filename)
++            if backup and not created:
++                suffix = (
++                    backup_suffix.encode() if isinstance(filename, bytes) else backup_suffix
++                )
++                shutil.copy2(filename, filename + suffix)
+             if params.get("append", False):
+                 # Open also for reading ("+"), because TIFF save_all
+                 # writer needs to go back and edit the written data.

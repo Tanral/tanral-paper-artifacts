@@ -1,0 +1,125 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 000000000..9a865ff65
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,14 @@
++# Repository Insights: Typst
++
++## String Handling
++- Typst strings (`Str`) are based on `EcoString`.
++- Methods should operate on grapheme clusters for Unicode correctness, using the `unicode_segmentation` crate.
++- Many `Str` methods return `StrResult<T>`, where `StrResult<T> = Result<T, EcoString>`.
++- Use `#[func]` macro to expose methods to the Typst language.
++- When a method can return different Typst types (e.g., a single string or an array), use `Value` as the return type.
++
++## Foundations
++- `Value` is the central type for all Typst values.
++- `Array` is a wrapper around `EcoVec<Value>`.
++- `IntoValue` trait is used to convert Rust types to Typst `Value`s.
++- `cast!` macro is used to define conversions between Rust types and Typst types.
+diff --git a/crates/typst/src/foundations/str.rs b/crates/typst/src/foundations/str.rs
+index d90b6f206..bf16587fa 100644
+--- a/crates/typst/src/foundations/str.rs
++++ b/crates/typst/src/foundations/str.rs
+@@ -176,26 +176,84 @@ impl Str {
+         self.0.len()
+     }
+ 
+-    /// Extracts the first grapheme cluster of the string.
+-    /// Fails with an error if the string is empty.
++    /// Extracts the first grapheme cluster(s) of the string.
++    ///
++    /// If `count` is specified, returns an array of the first `count` grapheme
++    /// clusters. Otherwise, returns a single string.
++    ///
++    /// Fails with an error if the string is empty or if `count` exceeds the
++    /// number of grapheme clusters in the string.
++    ///
++    /// ```example
++    /// #"hello".first() \
++    /// #"hello".first(count: 3) \
++    /// #"🌍👋🎉".first(count: 2)
++    /// ```
+     #[func]
+-    pub fn first(&self) -> StrResult<Str> {
+-        self.0
+-            .graphemes(true)
+-            .next()
+-            .map(Into::into)
+-            .ok_or_else(string_is_empty)
++    pub fn first(
++        &self,
++        /// Number of characters to return as an array. If omitted, returns a single string.
++        #[named]
++        count: Option<usize>,
++    ) -> StrResult<Value> {
++        let mut graphemes = self.0.graphemes(true);
++        if let Some(count) = count {
++            let mut array = Array::with_capacity(count);
++            for _ in 0..count {
++                array.push(
++                    graphemes
++                        .next()
++                        .ok_or_else(|| "count exceeds string length")?
++                        .into_value(),
++                );
++            }
++            Ok(Value::Array(array))
++        } else {
++            graphemes
++                .next()
++                .map(IntoValue::into_value)
++                .ok_or_else(string_is_empty)
++        }
+     }
+ 
+-    /// Extracts the last grapheme cluster of the string.
+-    /// Fails with an error if the string is empty.
++    /// Extracts the last grapheme cluster(s) of the string.
++    ///
++    /// If `count` is specified, returns an array of the last `count` grapheme
++    /// clusters. Otherwise, returns a single string.
++    ///
++    /// Fails with an error if the string is empty or if `count` exceeds the
++    /// number of grapheme clusters in the string.
++    ///
++    /// ```example
++    /// #"hello".last() \
++    /// #"hello".last(count: 2)
++    /// ```
+     #[func]
+-    pub fn last(&self) -> StrResult<Str> {
+-        self.0
+-            .graphemes(true)
+-            .next_back()
+-            .map(Into::into)
+-            .ok_or_else(string_is_empty)
++    pub fn last(
++        &self,
++        /// Number of characters to return as an array. If omitted, returns a single string.
++        #[named]
++        count: Option<usize>,
++    ) -> StrResult<Value> {
++        let mut graphemes = self.0.graphemes(true);
++        if let Some(count) = count {
++            let mut items = Vec::with_capacity(count);
++            for _ in 0..count {
++                items.push(
++                    graphemes
++                        .next_back()
++                        .ok_or_else(|| "count exceeds string length")?
++                        .into_value(),
++                );
++            }
++            items.reverse();
++            Ok(Value::Array(items.into_iter().collect()))
++        } else {
++            graphemes
++                .next_back()
++                .map(IntoValue::into_value)
++                .ok_or_else(string_is_empty)
++        }
+     }
+ 
+     /// Extracts the first grapheme cluster after the specified index. Returns

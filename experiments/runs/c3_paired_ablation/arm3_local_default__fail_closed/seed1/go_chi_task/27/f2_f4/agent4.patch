@@ -1,0 +1,196 @@
+diff --git a/mux.go b/mux.go
+index 56fa4d2..444c079 100644
+--- a/mux.go
++++ b/mux.go
+@@ -8,6 +8,11 @@ import (
+ 	"sync"
+ )
+ 
++func init() {
++	methodMap["DEL"] = mDELETE
++}
++
++
+ var _ Router = &Mux{}
+ 
+ // Mux is a simple HTTP route multiplexer that parses a request path,
+@@ -127,6 +132,20 @@ func (mx *Mux) Handle(pattern string, handler http.Handler) {
+ // HandleFunc adds the route `pattern` that matches any http method to
+ // execute the `handlerFn` http.HandlerFunc.
+ func (mx *Mux) HandleFunc(pattern string, handlerFn http.HandlerFunc) {
++	parts := strings.SplitN(pattern, " ", 2)
++	if len(parts) == 2 {
++		methodStr := strings.ToUpper(parts[0])
++		path := parts[1]
++
++		method, ok := methodMap[methodStr]
++		if !ok {
++			panic("chi: invalid HTTP method specified in pattern: " + methodStr)
++		}
++
++		mx.handle(method, path, handlerFn)
++		return
++	}
++
+ 	mx.handle(mALL, pattern, handlerFn)
+ }
+ 
+@@ -365,7 +384,7 @@ func (mx *Mux) Middlewares() Middlewares {
+ // Note: the *Context state is updated during execution, so manage
+ // the state carefully or make a NewRouteContext().
+ func (mx *Mux) Match(rctx *Context, method, path string) bool {
+-	m, ok := methodMap[method]
++	m, ok := methodMap[strings.ToUpper(method)]
+ 	if !ok {
+ 		return false
+ 	}
+@@ -446,7 +465,7 @@ func (mx *Mux) routeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	if rctx.RouteMethod == "" {
+ 		rctx.RouteMethod = r.Method
+ 	}
+-	method, ok := methodMap[rctx.RouteMethod]
++	method, ok := methodMap[strings.ToUpper(rctx.RouteMethod)]
+ 	if !ok {
+ 		mx.MethodNotAllowedHandler().ServeHTTP(w, r)
+ 		return
+diff --git a/mux_test.go b/mux_test.go
+index 9190cb5..b3cfc28 100644
+--- a/mux_test.go
++++ b/mux_test.go
+@@ -1923,3 +1923,54 @@ func BenchmarkMux(b *testing.B) {
+ 		})
+ 	}
+ }
++
++func TestMethodAliases(t *testing.T) {
++r := NewRouter()
++
++// Test case-insensitive method in Handle
++r.Handle("get /path1", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++w.Write([]byte("get path1"))
++}))
++
++// Test method alias in Handle
++r.Handle("DEL /path2", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++w.Write([]byte("delete path2"))
++}))
++
++// Test case-insensitive method in HandleFunc
++r.HandleFunc("post /path3", func(w http.ResponseWriter, r *http.Request) {
++w.Write([]byte("post path3"))
++})
++
++// Test method alias in HandleFunc
++r.HandleFunc("del /path4", func(w http.ResponseWriter, r *http.Request) {
++w.Write([]byte("delete path4"))
++})
++
++ts := httptest.NewServer(r)
++defer ts.Close()
++
++tc := []struct {
++method string
++path   string
++expect string
++}{
++{"GET", "/path1", "get path1"},
++{"DELETE", "/path2", "delete path2"},
++{"POST", "/path3", "post path3"},
++{"DELETE", "/path4", "delete path4"},
++}
++
++for _, c := range tc {
++req, _ := http.NewRequest(c.method, ts.URL+c.path, nil)
++resp, _ := http.DefaultClient.Do(req)
++if resp.StatusCode != http.StatusOK {
++t.Errorf("expected status 200 for %s %s, got %d", c.method, c.path, resp.StatusCode)
++}
++body, _ := ioutil.ReadAll(resp.Body)
++resp.Body.Close()
++if string(body) != c.expect {
++t.Errorf("expected body %s for %s %s, got %s", c.expect, c.method, c.path, string(body))
++}
++}
++}
+diff --git a/prefix_test.go b/prefix_test.go
+new file mode 100644
+index 0000000..d31bb95
+--- /dev/null
++++ b/prefix_test.go
+@@ -0,0 +1,54 @@
++package chi
++
++import (
++	"io/ioutil"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++)
++
++func TestMethodPathPrefix(t *testing.T) {
++	r := NewRouter()
++
++	r.Handle("GET /admin*", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("admin prefix"))
++	}))
++
++	r.HandleFunc("POST /api/*", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("api prefix"))
++	})
++
++	r.Get("/administrator", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("not admin"))
++	})
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	tc := []struct {
++		method string
++		path   string
++		expect string
++	}{
++		{"GET", "/admin/users", "admin prefix"},
++		{"GET", "/admin/settings", "admin prefix"},
++		{"GET", "/admin", "admin prefix"},
++		{"GET", "/administrator", "not admin"}, // Should NOT match
++		{"POST", "/api/v1/login", "api prefix"},
++		{"POST", "/api/v2/upload", "api prefix"},
++		{"POST", "/api", "api prefix"}, // Testing if /api matches /api/*
++	}
++
++	for _, c := range tc {
++		req, _ := http.NewRequest(c.method, ts.URL+c.path, nil)
++		resp, _ := http.DefaultClient.Do(req)
++		if resp.StatusCode != http.StatusOK {
++			t.Errorf("expected status 200 for %s %s, got %d", c.method, c.path, resp.StatusCode)
++		}
++		body, _ := ioutil.ReadAll(resp.Body)
++		resp.Body.Close()
++		if string(body) != c.expect {
++			t.Errorf("expected body %s for %s %s, got %s", c.expect, c.method, c.path, string(body))
++		}
++	}
++}
+diff --git a/space_test.go b/space_test.go
+new file mode 100644
+index 0000000..748e09c
+--- /dev/null
++++ b/space_test.go
+@@ -0,0 +1,16 @@
++package chi
++
++import (
++	"net/http"
++	"testing"
++)
++
++func TestHandleWithSpace(t *testing.T) {
++	defer func() {
++		if r := recover(); r != nil {
++			t.Errorf("Recovered from panic: %v", r)
++		}
++	}()
++	r := NewRouter()
++	r.Handle("/path with space", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
++}

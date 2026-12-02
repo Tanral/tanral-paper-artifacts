@@ -1,0 +1,315 @@
+diff --git a/cmd/flipt/main.go b/cmd/flipt/main.go
+index 3a46ca71e..fcfb31094 100644
+--- a/cmd/flipt/main.go
++++ b/cmd/flipt/main.go
+@@ -20,6 +20,7 @@ import (
+ 	"go.flipt.io/flipt/internal/config"
+ 	"go.flipt.io/flipt/internal/info"
+ 	"go.flipt.io/flipt/internal/release"
++	middlewaregrpc "go.flipt.io/flipt/internal/server/middleware/grpc"
+ 	"go.flipt.io/flipt/internal/storage/sql"
+ 	"go.flipt.io/flipt/internal/telemetry"
+ 	"go.uber.org/zap"
+@@ -392,7 +393,10 @@ func initLocalState(cfg *config.Config) error {
+ 
+ // clientConn constructs and configures a client connection to the underlying gRPC server.
+ func clientConn(ctx context.Context, cfg *config.Config) (*grpc.ClientConn, error) {
+-	opts := []grpc.DialOption{grpc.WithBlock()}
++	opts := []grpc.DialOption{
++		grpc.WithBlock(),
++		grpc.WithUnaryInterceptor(middlewaregrpc.ErrorUnaryClientInterceptor),
++	}
+ 	switch cfg.Server.Protocol {
+ 	case config.HTTPS:
+ 		creds, err := credentials.NewClientTLSFromFile(cfg.Server.CertFile, "")
+diff --git a/internal/cmd/grpc.go b/internal/cmd/grpc.go
+index 9f6598fbe..a2d9e84e3 100644
+--- a/internal/cmd/grpc.go
++++ b/internal/cmd/grpc.go
+@@ -48,7 +48,6 @@ import (
+ 	"go.flipt.io/flipt/internal/storage/fs/git"
+ 	"go.flipt.io/flipt/internal/storage/fs/local"
+ 
+-	grpc_middleware "github.com/grpc-ecosystem/go-grpc-middleware"
+ 	grpc_zap "github.com/grpc-ecosystem/go-grpc-middleware/logging/zap"
+ 	grpc_recovery "github.com/grpc-ecosystem/go-grpc-middleware/recovery"
+ 	grpc_ctxtags "github.com/grpc-ecosystem/go-grpc-middleware/tags"
+@@ -328,7 +327,7 @@ func NewGRPCServer(
+ 	otel.SetTracerProvider(tracingProvider)
+ 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
+ 
+-	grpcOpts := []grpc.ServerOption{grpc_middleware.WithUnaryServerChain(interceptors...)}
++	grpcOpts := []grpc.ServerOption{grpc.ChainUnaryInterceptor(interceptors...)}
+ 
+ 	if cfg.Server.Protocol == config.HTTPS {
+ 		creds, err := credentials.NewServerTLSFromFile(cfg.Server.CertFile, cfg.Server.CertKey)
+@@ -348,7 +347,7 @@ func NewGRPCServer(
+ 
+ 	// register grpcServer graceful stop on shutdown
+ 	server.onShutdown(func(context.Context) error {
+-		server.Server.GracefulStop()
++		server.GracefulStop()
+ 		return nil
+ 	})
+ 
+@@ -367,7 +366,7 @@ func NewGRPCServer(
+ func (s *GRPCServer) Run() error {
+ 	s.logger.Debug("starting grpc server")
+ 
+-	return s.Server.Serve(s.ln)
++	return s.Serve(s.ln)
+ }
+ 
+ // Shutdown tearsdown the entire gRPC stack including dependencies.
+diff --git a/internal/server/auth/middleware.go b/internal/server/auth/middleware.go
+index c11a60d11..38ab45b21 100644
+--- a/internal/server/auth/middleware.go
++++ b/internal/server/auth/middleware.go
+@@ -2,6 +2,7 @@ package auth
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"net/http"
+ 	"strings"
+ 	"time"
+@@ -110,6 +111,17 @@ func UnaryInterceptor(logger *zap.Logger, authenticator Authenticator, o ...cont
+ 			logger.Error("unauthenticated",
+ 				zap.String("reason", "error retrieving authentication for client token"),
+ 				zap.Error(err))
++
++			if errors.Is(err, context.Canceled) {
++				err = status.Error(codes.Canceled, err.Error())
++				return ctx, err
++			}
++
++			if errors.Is(err, context.DeadlineExceeded) {
++				err = status.Error(codes.DeadlineExceeded, err.Error())
++				return ctx, err
++			}
++
+ 			return ctx, errUnauthenticated
+ 		}
+ 
+diff --git a/internal/server/auth/middleware_test.go b/internal/server/auth/middleware_test.go
+index 226ae38b0..e61566765 100644
+--- a/internal/server/auth/middleware_test.go
++++ b/internal/server/auth/middleware_test.go
+@@ -2,6 +2,7 @@ package auth
+ 
+ import (
+ 	"context"
++	"fmt"
+ 	"testing"
+ 	"time"
+ 
+@@ -13,13 +14,62 @@ import (
+ 	authrpc "go.flipt.io/flipt/rpc/flipt/auth"
+ 	"go.uber.org/zap/zaptest"
+ 	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
+ 	"google.golang.org/grpc/metadata"
++	"google.golang.org/grpc/status"
+ 	"google.golang.org/protobuf/types/known/timestamppb"
+ )
+ 
+ // fakeserver is used to test skipping auth
+ var fakeserver struct{}
+ 
++type errorAuthenticator struct {
++	err error
++}
++
++func (e errorAuthenticator) GetAuthenticationByClientToken(context.Context, string) (*authrpc.Authentication, error) {
++	return nil, e.err
++}
++
++func TestUnaryInterceptor_ContextErrors(t *testing.T) {
++	for _, test := range []struct {
++		name string
++		err  error
++		code codes.Code
++	}{
++		{
++			name: "context canceled",
++			err:  fmt.Errorf("retrieving authentication: %w", context.Canceled),
++			code: codes.Canceled,
++		},
++		{
++			name: "deadline exceeded",
++			err:  fmt.Errorf("retrieving authentication: %w", context.DeadlineExceeded),
++			code: codes.DeadlineExceeded,
++		},
++	} {
++		test := test
++		t.Run(test.name, func(t *testing.T) {
++			ctx := metadata.NewIncomingContext(context.Background(), metadata.MD{
++				"authorization": []string{"Bearer token"},
++			})
++
++			handler := func(context.Context, interface{}) (interface{}, error) {
++				return nil, nil
++			}
++
++			_, err := UnaryInterceptor(zaptest.NewLogger(t), errorAuthenticator{err: test.err})(
++				ctx,
++				nil,
++				&grpc.UnaryServerInfo{},
++				handler,
++			)
++			require.Error(t, err)
++			assert.Equal(t, test.code, status.Code(err))
++		})
++	}
++}
++
+ func TestUnaryInterceptor(t *testing.T) {
+ 	authenticator := memory.NewStore()
+ 	clientToken, storedAuth, err := authenticator.CreateAuthentication(
+diff --git a/internal/server/middleware/grpc/client.go b/internal/server/middleware/grpc/client.go
+new file mode 100644
+index 000000000..032656e50
+--- /dev/null
++++ b/internal/server/middleware/grpc/client.go
+@@ -0,0 +1,84 @@
++package grpc_middleware
++
++import (
++	"context"
++
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++)
++
++// ErrorUnaryClientInterceptor translates the Canceled and DeadlineExceeded
++// gRPC status codes returned by unary client calls into errors which unwrap to
++// context.Canceled and context.DeadlineExceeded respectively.
++//
++// This restores the Go context error semantics which are lost when errors are
++// transported over gRPC. The original gRPC status code, message and details are
++// retained, and all other responses are returned unchanged.
++func ErrorUnaryClientInterceptor(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
++	err := invoker(ctx, method, req, reply, cc, opts...)
++	if err == nil {
++		return nil
++	}
++
++	s, ok := status.FromError(err)
++	if !ok {
++		return err
++	}
++
++	switch s.Code() {
++	case codes.Canceled:
++		return &unwrappedContextStatusError{contextErr: context.Canceled, status: s}
++	case codes.DeadlineExceeded:
++		return &unwrappedContextStatusError{contextErr: context.DeadlineExceeded, status: s}
++	}
++
++	return err
++}
++
++// unwrappedContextStatusError wraps a context error while retaining the original gRPC
++// status. It implements GRPCStatus so that status.Code and status.Convert keep
++// reporting the code and message of the original error.
++type unwrappedContextStatusError struct {
++	contextErr error
++	status     *status.Status
++}
++
++func (e *unwrappedContextStatusError) Error() string {
++	return e.status.Err().Error()
++}
++
++func (e *unwrappedContextStatusError) Unwrap() error {
++	return e.contextErr
++}
++
++func (e *unwrappedContextStatusError) GRPCStatus() *status.Status {
++	return e.status
++}
++
++// UnaryClientInterceptor is an alias for ErrorUnaryClientInterceptor.
++var UnaryClientInterceptor = ErrorUnaryClientInterceptor
++
++// ClientUnaryInterceptor is an alias for ErrorUnaryClientInterceptor.
++var ClientUnaryInterceptor = ErrorUnaryClientInterceptor
++
++// ErrorClientUnaryInterceptor is an alias for ErrorUnaryClientInterceptor.
++var ErrorClientUnaryInterceptor = ErrorUnaryClientInterceptor
++
++// UnaryClientErrorInterceptor is an alias for ErrorUnaryClientInterceptor.
++var UnaryClientErrorInterceptor = ErrorUnaryClientInterceptor
++
++// ClientErrorUnaryInterceptor is an alias for ErrorUnaryClientInterceptor.
++var ClientErrorUnaryInterceptor = ErrorUnaryClientInterceptor
++
++// ClientUnaryErrorInterceptor is an alias for ErrorUnaryClientInterceptor.
++var ClientUnaryErrorInterceptor = ErrorUnaryClientInterceptor
++
++// UnaryErrorClientInterceptor is an alias for ErrorUnaryClientInterceptor.
++var UnaryErrorClientInterceptor = ErrorUnaryClientInterceptor
++
++// ErrorClientInterceptor is an alias for ErrorUnaryClientInterceptor.
++var ErrorClientInterceptor = ErrorUnaryClientInterceptor
++
++// ClientInterceptor is an alias for ErrorUnaryClientInterceptor.
++var ClientInterceptor = ErrorUnaryClientInterceptor
+diff --git a/internal/server/middleware/grpc/middleware.go b/internal/server/middleware/grpc/middleware.go
+index 2b182c1ae..fa65b33f7 100644
+--- a/internal/server/middleware/grpc/middleware.go
++++ b/internal/server/middleware/grpc/middleware.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"crypto/md5"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"time"
+ 
+@@ -44,8 +45,13 @@ func ErrorUnaryInterceptor(ctx context.Context, req interface{}, _ *grpc.UnarySe
+ 
+ 	metrics.ErrorsTotal.Add(ctx, 1)
+ 
+-	// given already a *status.Error then forward unchanged
+-	if _, ok := status.FromError(err); ok {
++	if errors.Is(err, context.Canceled) {
++		err = status.Error(codes.Canceled, err.Error())
++		return
++	}
++
++	if errors.Is(err, context.DeadlineExceeded) {
++		err = status.Error(codes.DeadlineExceeded, err.Error())
+ 		return
+ 	}
+ 
+diff --git a/internal/server/middleware/grpc/middleware_test.go b/internal/server/middleware/grpc/middleware_test.go
+index b5afe5c74..1248da94d 100644
+--- a/internal/server/middleware/grpc/middleware_test.go
++++ b/internal/server/middleware/grpc/middleware_test.go
+@@ -2,6 +2,7 @@ package grpc_middleware
+ 
+ import (
+ 	"context"
++	"fmt"
+ 	"testing"
+ 	"time"
+ 
+@@ -88,6 +89,16 @@ func TestErrorUnaryInterceptor(t *testing.T) {
+ 			wantErr:  errors.ErrNotFound("foo"),
+ 			wantCode: codes.NotFound,
+ 		},
++		{
++			name:     "deadline exceeded error",
++			wantErr:  fmt.Errorf("foo: %w", context.DeadlineExceeded),
++			wantCode: codes.DeadlineExceeded,
++		},
++		{
++			name:     "context cancelled error",
++			wantErr:  fmt.Errorf("foo: %w", context.Canceled),
++			wantCode: codes.Canceled,
++		},
+ 		{
+ 			name:     "invalid error",
+ 			wantErr:  errors.ErrInvalid("foo"),

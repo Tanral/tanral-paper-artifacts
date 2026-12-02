@@ -1,0 +1,117 @@
+diff --git a/src/logic/createFormControl.ts b/src/logic/createFormControl.ts
+index f7079332..d7cd3ffb 100644
+--- a/src/logic/createFormControl.ts
++++ b/src/logic/createFormControl.ts
+@@ -1097,7 +1097,7 @@ export function createFormControl<
+   };
+ 
+   const handleSubmit: UseFormHandleSubmit<TFieldValues> =
+-    (onValid, onInvalid) => async (e) => {
++    (onValid, onInvalid, hooks) => async (e) => {
+       if (e) {
+         e.preventDefault && e.preventDefault();
+         e.persist && e.persist();
+@@ -1108,36 +1108,51 @@ export function createFormControl<
+         isSubmitting: true,
+       });
+ 
+-      if (_options.resolver) {
+-        const { errors, values } = await _executeSchema();
+-        _formState.errors = errors;
+-        fieldValues = values;
+-      } else {
+-        await executeBuiltInValidation(_fields);
+-      }
++      let isSuccess = false;
++      try {
++        if (hooks && hooks.onBeforeValidate) {
++          await hooks.onBeforeValidate(fieldValues as TFieldValues);
++        }
++
++        if (_options.resolver) {
++          const { errors, values } = await _executeSchema();
++          _formState.errors = errors;
++          fieldValues = values;
++        } else {
++          await executeBuiltInValidation(_fields);
++        }
++
++        unset(_formState.errors, 'root');
+ 
+-      unset(_formState.errors, 'root');
++        if (hooks && hooks.onAfterValidate) {
++          await hooks.onAfterValidate(
++            { ..._formState.errors } as FieldErrors<TFieldValues>,
++            fieldValues as TFieldValues,
++          );
++        }
+ 
+-      if (isEmptyObject(_formState.errors)) {
++        if (isEmptyObject(_formState.errors)) {
++          _subjects.state.next({
++            errors: {},
++          });
++          await onValid(fieldValues as TFieldValues, e);
++        } else {
++          if (onInvalid) {
++            await onInvalid({ ..._formState.errors }, e);
++          }
++          _focusError();
++          setTimeout(_focusError);
++        }
++        isSuccess = true;
++      } finally {
+         _subjects.state.next({
+-          errors: {},
++          isSubmitted: true,
++          isSubmitting: false,
++          isSubmitSuccessful: isSuccess && isEmptyObject(_formState.errors),
++          submitCount: _formState.submitCount + 1,
++          errors: _formState.errors,
+         });
+-        await onValid(fieldValues as TFieldValues, e);
+-      } else {
+-        if (onInvalid) {
+-          await onInvalid({ ..._formState.errors }, e);
+-        }
+-        _focusError();
+-        setTimeout(_focusError);
+       }
+-
+-      _subjects.state.next({
+-        isSubmitted: true,
+-        isSubmitting: false,
+-        isSubmitSuccessful: isEmptyObject(_formState.errors),
+-        submitCount: _formState.submitCount + 1,
+-        errors: _formState.errors,
+-      });
+     };
+ 
+   const resetField: UseFormResetField<TFieldValues> = (name, options = {}) => {
+diff --git a/src/types/form.ts b/src/types/form.ts
+index 2f20133e..ac8e2880 100644
+--- a/src/types/form.ts
++++ b/src/types/form.ts
+@@ -89,6 +89,14 @@ export type SubmitErrorHandler<TFieldValues extends FieldValues> = (
+   event?: React.BaseSyntheticEvent,
+ ) => unknown | Promise<unknown>;
+ 
++export type SubmitHooks<TFieldValues extends FieldValues> = Partial<{
++  onBeforeValidate: (data: TFieldValues) => Promise<void> | void;
++  onAfterValidate: (
++    errors: FieldErrors<TFieldValues>,
++    data: TFieldValues,
++  ) => Promise<void> | void;
++}>;
++
+ export type SetValueConfig = Partial<{
+   shouldValidate: boolean;
+   shouldDirty: boolean;
+@@ -635,6 +643,7 @@ export type UseFormHandleSubmit<
+     ? SubmitHandler<TTransformedValues>
+     : never,
+   onInvalid?: SubmitErrorHandler<TFieldValues>,
++  hooks?: SubmitHooks<TFieldValues>,
+ ) => (e?: React.BaseSyntheticEvent) => Promise<void>;
+ 
+ /**

@@ -1,0 +1,83 @@
+diff --git a/src/MatrixClientPeg.ts b/src/MatrixClientPeg.ts
+index e6eb94924d..433aec28a7 100644
+--- a/src/MatrixClientPeg.ts
++++ b/src/MatrixClientPeg.ts
+@@ -135,6 +135,19 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+     private matrixClient: MatrixClient = null;
+     private justRegisteredUserId: string | null = null;
+ 
++    // Whether we are already recovering from the current store being closed. This ensures
++    // that a single closure only causes a single restart, even if the event is emitted more
++    // than once.
++    private isRecoveringFromStoreClose = false;
++
++    // The options produced by the most recent call to `assign`, used to restart the client
++    // if its store is closed unexpectedly.
++    private assignedOpts: IStartClientOpts;
++
++    // The store we have registered our recovery listener on, so that we register exactly one
++    // listener per assigned store.
++    private storeWithCloseListener: MatrixClient["store"] | null = null;
++
+     // the credentials used to init the current client object.
+     // used if we tear it down & recreate it with a different store
+     private currentClientCreds: IMatrixClientCreds;
+@@ -189,6 +202,38 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+         this.createClient(creds);
+     }
+ 
++    /**
++     * Called when the active store reports that it has been closed, for example because the
++     * browser evicted our IndexedDB database.
++     *
++     * Persistent storage is gone, so the best we can do for an authenticated session is to
++     * replace the failed store with an in-memory one and restart the client. This trades
++     * persistence for availability: the user can keep using the session until they choose to
++     * reload the application.
++     */
++    private onUnexpectedStoreClose = async (): Promise<void> => {
++        if (!this.matrixClient || this.matrixClient.isGuest()) return;
++        const opts = this.assignedOpts;
++        if (!opts) return;
++        // A single closure should only result in a single restart.
++        if (this.isRecoveringFromStoreClose) return;
++        this.isRecoveringFromStoreClose = true;
++
++        logger.warn("MatrixClientPeg: store unexpectedly closed - restarting with a memory store");
++
++        // Stop the client as the store backing it can no longer serve it.
++        this.matrixClient.stopClient();
++
++        // Replace the failed store with one that lives for the lifetime of the client.
++        this.matrixClient.store = new MemoryStore({
++            localStorage: localStorage,
++        });
++        await this.matrixClient.store.startup();
++
++        // Restart the client with the same options that were used at assignment time.
++        await this.matrixClient.startClient(opts);
++    };
++
+     public async assign(): Promise<any> {
+         for (const dbType of ["indexeddb", "memory"]) {
+             try {
+@@ -242,6 +287,19 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+         MatrixClientBackedSettingsHandler.matrixClient = this.matrixClient;
+         MatrixClientBackedController.matrixClient = this.matrixClient;
+ 
++        // Remember the options which were produced for this assignment so that we can restart
++        // the client with them if its store is closed unexpectedly.
++        this.assignedOpts = opts;
++        this.isRecoveringFromStoreClose = false;
++
++        // Register exactly one recovery listener for this store. If the store is closed
++        // unexpectedly we replace it with an in-memory store and restart the client, so that
++        // an authenticated session can survive the loss of persistent storage.
++        if (this.matrixClient.store !== this.storeWithCloseListener) {
++            this.storeWithCloseListener = this.matrixClient.store;
++            this.matrixClient.store.on?.("closed", this.onUnexpectedStoreClose);
++        }
++
+         return opts;
+     }
+ 

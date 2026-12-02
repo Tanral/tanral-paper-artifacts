@@ -1,0 +1,132 @@
+diff --git a/crates/typst/src/foundations/str.rs b/crates/typst/src/foundations/str.rs
+index d90b6f206..6d92aa9a8 100644
+--- a/crates/typst/src/foundations/str.rs
++++ b/crates/typst/src/foundations/str.rs
+@@ -179,23 +179,78 @@ impl Str {
+     /// Extracts the first grapheme cluster of the string.
+     /// Fails with an error if the string is empty.
+     #[func]
+-    pub fn first(&self) -> StrResult<Str> {
+-        self.0
+-            .graphemes(true)
+-            .next()
+-            .map(Into::into)
+-            .ok_or_else(string_is_empty)
++    pub fn first(
++        &self,
++        /// Number of characters to return as an array. If omitted, returns a
++        /// single string.
++        #[named]
++        count: Option<usize>,
++        /// Characters to strip from the start before extraction.
++        #[named]
++        strip: Option<Str>,
++    ) -> StrResult<Value> {
++        let mut trimmed = self.0.as_str();
++        if let Some(strip) = &strip {
++            trimmed = trimmed.trim_start_matches(|c| strip.as_str().contains(c));
++        }
++
++        if trimmed.is_empty() {
++            return Err(string_is_empty());
++        }
++
++        let mut it = trimmed.graphemes(true);
++        if let Some(n) = count {
++            let mut res = Array::with_capacity(n);
++            for _ in 0..n {
++                res.push(
++                    it.next()
++                        .ok_or_else(|| eco_format!("string has fewer than {n} characters"))?
++                        .into_value(),
++                );
++            }
++            Ok(res.into_value())
++        } else {
++            it.next().map(|s| s.into_value()).ok_or_else(string_is_empty)
++        }
+     }
+ 
+     /// Extracts the last grapheme cluster of the string.
+     /// Fails with an error if the string is empty.
+     #[func]
+-    pub fn last(&self) -> StrResult<Str> {
+-        self.0
+-            .graphemes(true)
+-            .next_back()
+-            .map(Into::into)
+-            .ok_or_else(string_is_empty)
++    pub fn last(
++        &self,
++        /// Number of characters to return as an array. If omitted, returns a
++        /// single string.
++        #[named]
++        count: Option<usize>,
++        /// Characters to strip from the end before extraction.
++        #[named]
++        strip: Option<Str>,
++    ) -> StrResult<Value> {
++        let mut trimmed = self.0.as_str();
++        if let Some(strip) = &strip {
++            trimmed = trimmed.trim_end_matches(|c| strip.as_str().contains(c));
++        }
++
++        if trimmed.is_empty() {
++            return Err(string_is_empty());
++        }
++
++        let mut it = trimmed.graphemes(true);
++        if let Some(n) = count {
++            let mut res = Vec::with_capacity(n);
++            for _ in 0..n {
++                res.push(
++                    it.next_back()
++                        .ok_or_else(|| eco_format!("string has fewer than {n} characters"))?
++                        .into_value(),
++                );
++            }
++            res.reverse();
++            Ok(Array::from_iter(res).into_value())
++        } else {
++            it.next_back().map(|s| s.into_value()).ok_or_else(string_is_empty)
++        }
+     }
+ 
+     /// Extracts the first grapheme cluster after the specified index. Returns
+diff --git a/tests/suite/foundations/str_extra.typ b/tests/suite/foundations/str_extra.typ
+new file mode 100644
+index 000000000..10fd8bf84
+--- /dev/null
++++ b/tests/suite/foundations/str_extra.typ
+@@ -0,0 +1,31 @@
++--- string-first-count ---
++#test("hello".first(), "h")
++#test("hello".first(count: 3), ("h", "e", "l"))
++#test("hello".first(count: 1), ("h",))
++#test("🌍👋🎉".first(count: 2), ("🌍", "👋"))
++
++--- string-last-count ---
++#test("hello".last(), "o")
++#test("hello".last(count: 2), ("l", "o"))
++
++--- string-first-strip ---
++#test("--foo".first(strip: "- "), "f")
++#test("[item]".first(strip: "["), "i")
++
++--- string-last-strip ---
++#test("bar!!".last(strip: "!?"), "r")
++
++--- string-first-strip-count ---
++#test("--foo".first(strip: "- ", count: 2), ("f", "o"))
++
++--- string-first-empty-error ---
++// Error: 2-12 string is empty
++#"".first()
++
++--- string-first-strip-empty-error ---
++// Error: 2-25 string is empty
++#"--".first(strip: "-")
++
++--- string-first-count-too-large ---
++// Error: 2-25 string has fewer than 10 characters
++#"hello".first(count: 10)

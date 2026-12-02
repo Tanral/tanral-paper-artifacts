@@ -1,0 +1,102 @@
+diff --git a/reproduce_chunking.py b/reproduce_chunking.py
+new file mode 100644
+index 0000000..14db48a
+--- /dev/null
++++ b/reproduce_chunking.py
+@@ -0,0 +1,41 @@
++import tiktoken
++from tiktoken.core import Encoding
++
++def test_chunking():
++    # A dummy encoding that doesn't need to download anything
++    enc = Encoding(
++        name="test",
++        pat_str=r"""'s|'t|'re|'ve|'m|'ll|'d| ?[\p{L}]+| ?[\p{N}]+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+""",
++        mergeable_ranks={bytes([i]): i for i in range(256)},
++        special_tokens={"<|endoftext|>": 256}
++    )
++    text = "hello world" * 10 # 11 * 10 = 110 chars
++    
++    # Test encode_ordinary with chunk_size
++    chunks = enc.encode_ordinary(text, chunk_size=11)
++    assert len(chunks) == 10
++    for chunk in chunks:
++        assert chunk == enc.encode_ordinary("hello world")
++    
++    # Test encode_ordinary_batch with chunk_size
++    batch_chunks = enc.encode_ordinary_batch([text, text], chunk_size=11)
++    assert len(batch_chunks) == 2
++    assert len(batch_chunks[0]) == 10
++    assert batch_chunks[0] == chunks
++    
++    # Test encode with chunk_size
++    chunks = enc.encode(text, chunk_size=11, disallowed_special=())
++    assert len(chunks) == 10
++    for chunk in chunks:
++        assert chunk == enc.encode("hello world", disallowed_special=())
++
++    # Test encode_batch with chunk_size
++    batch_chunks = enc.encode_batch([text, text], chunk_size=11, disallowed_special=())
++    assert len(batch_chunks) == 2
++    assert len(batch_chunks[0]) == 10
++    assert batch_chunks[0] == chunks
++
++    print("Tests passed!")
++
++if __name__ == "__main__":
++    test_chunking()
+diff --git a/tiktoken/core.py b/tiktoken/core.py
+index 6bc9736..d7c22a9 100644
+--- a/tiktoken/core.py
++++ b/tiktoken/core.py
+@@ -2,7 +2,7 @@ from __future__ import annotations
+ 
+ import functools
+ from concurrent.futures import ThreadPoolExecutor
+-from typing import TYPE_CHECKING, AbstractSet, Collection, Literal, NoReturn, Sequence
++from typing import TYPE_CHECKING, AbstractSet, Any, Collection, Literal, NoReturn, Sequence
+ 
+ import regex
+ 
+@@ -60,15 +60,23 @@ class Encoding:
+     # Encoding
+     # ====================
+ 
+-    def encode_ordinary(self, text: str) -> list[int]:
++    def encode_ordinary(self, text: str, *, chunk_size: int | None = None) -> list[int] | list[list[int]]:
+         """Encodes a string into tokens, ignoring special tokens.
+ 
+         This is equivalent to `encode(text, disallowed_special=())` (but slightly faster).
+ 
++        If `chunk_size` is specified, the text is split into chunks of that many characters,
++        and each chunk is encoded separately.
++
+         ```
+         >>> enc.encode_ordinary("hello world")
+         [31373, 995]
+         """
++        if chunk_size is not None:
++            return [
++                self.encode_ordinary(text[i : i + chunk_size])
++                for i in range(0, len(text), chunk_size)
++            ]
+         try:
+             return self._core_bpe.encode_ordinary(text)
+         except UnicodeEncodeError:
+@@ -80,11 +88,16 @@ class Encoding:
+         self,
+         text: str,
+         *,
++        chunk_size: int | None = None,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+     ) -> list[int]:
+         """Encodes a string into tokens.
+ 
++        If `chunk_size` is specified, the text is split into chunks of that many characters,
++        and each chunk is encoded separately.
++
++
+         Special tokens are artificial tokens used to unlock capabilities from a model,
+         such as fill-in-the-middle. So we want to be careful about accidentally encoding special
+         tokens, since they can be used to trick a model into doing something we don't want it to do.

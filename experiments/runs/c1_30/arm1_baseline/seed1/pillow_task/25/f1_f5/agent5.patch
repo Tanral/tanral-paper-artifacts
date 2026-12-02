@@ -1,0 +1,72 @@
+diff --git a/Tests/test_image.py b/Tests/test_image.py
+index c2e850c36..06f224e85 100644
+--- a/Tests/test_image.py
++++ b/Tests/test_image.py
+@@ -1180,3 +1180,45 @@ class TestRegistry:
+     def test_encode_registry_fail(self) -> None:
+         with pytest.raises(OSError):
+             Image._getencoder("RGB", "DoesNotExist", ("args",), extra=("extra",))
++
++    def test_save_mark_corners(self) -> None:
++        im = Image.new("RGB", (100, 100), (0, 0, 0))
++        out = io.BytesIO()
++        im.save(out, format="PNG", mark_corners=True)
++        out.seek(0)
++        im_marked = Image.open(out)
++        assert im_marked.getpixel((0, 0)) == (255, 0, 0)
++        assert im_marked.getpixel((99, 99)) == (255, 0, 0)
++        assert im_marked.getpixel((1, 1)) == (0, 0, 0)
++        # Verify original image is not mutated
++        assert im.getpixel((0, 0)) == (0, 0, 0)
++
++    def test_save_mark_corners_l(self) -> None:
++        im = Image.new("L", (100, 100), 0)
++        out = io.BytesIO()
++        im.save(out, format="PNG", mark_corners=True)
++        out.seek(0)
++        im_marked = Image.open(out)
++        # For "L" mode, red is converted to a gray value
++        from PIL import ImageColor
++        red_l = ImageColor.getcolor("red", "L")
++        assert im_marked.getpixel((0, 0)) == red_l
++        assert im_marked.getpixel((99, 99)) == red_l
++        assert im_marked.getpixel((1, 1)) == 0
++
++    def test_save_mark_corners_p(self) -> None:
++        im = Image.new("P", (100, 100), 0)
++        im.putpalette([0, 0, 0, 255, 0, 0] + [0] * 762)
++        out = io.BytesIO()
++        im.save(out, format="PNG", mark_corners=True)
++        out.seek(0)
++        im_marked = Image.open(out)
++        # For "P" mode, the pixel value is an index.
++        # Index 1 should be red as we set it in the palette.
++        assert im_marked.getpixel((0, 0)) == 1
++        assert im_marked.getpixel((99, 99)) == 1
++        assert im_marked.getpixel((1, 1)) == 0
++        # Verify it's actually red
++        assert im_marked.convert("RGB").getpixel((0, 0)) == (255, 0, 0)
++
++
+diff --git a/src/PIL/Image.py b/src/PIL/Image.py
+index 233df592c..e1fad36a7 100644
+--- a/src/PIL/Image.py
++++ b/src/PIL/Image.py
+@@ -2570,6 +2570,17 @@ class Image:
+         else:
+             fp = cast(IO[bytes], fp)
+ 
++        if params.pop("mark_corners", None):
++            im = self.copy()
++            im.encoderinfo = self.encoderinfo
++            im.encoderconfig = self.encoderconfig
++            self = im
++            from . import ImageColor
++
++            color = ImageColor.getcolor("red", self.mode)
++            self.putpixel((0, 0), color)
++            self.putpixel((self.size[0] - 1, self.size[1] - 1), color)
++
+         try:
+             save_handler(self, fp, filename)
+         except Exception:

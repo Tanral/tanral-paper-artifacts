@@ -1,0 +1,272 @@
+diff --git a/tiktoken/core.py b/tiktoken/core.py
+index 6bc9736..610e893 100644
+--- a/tiktoken/core.py
++++ b/tiktoken/core.py
+@@ -60,21 +60,48 @@ class Encoding:
+     # Encoding
+     # ====================
+ 
+-    def encode_ordinary(self, text: str) -> list[int]:
++    def encode_ordinary(
++        self, text: str, *, chunk_size: int | None = None, return_positions: bool = False
++    ) -> list[int] | list[list[int]] | tuple[list[int], list[int]] | list[tuple[list[int], list[int]]]:
+         """Encodes a string into tokens, ignoring special tokens.
+ 
+         This is equivalent to `encode(text, disallowed_special=())` (but slightly faster).
+ 
++        If chunk_size is provided, the text is split into chunks of this size before encoding.
++        The return value will be a list of token lists, one for each chunk.
++
++        If return_positions is True, it returns a tuple of (tokens, positions) or a list of such tuples.
++
+         ```
+         >>> enc.encode_ordinary("hello world")
+         [31373, 995]
++        >>> enc.encode_ordinary("hello world", return_positions=True)
++        ([31373, 995], [0, 5])
++        ```
+         """
++        if chunk_size is not None:
++            chunks = [
++                self.encode_ordinary(text[i : i + chunk_size], return_positions=return_positions)
++                for i in range(0, len(text), chunk_size)
++            ]
++            if return_positions:
++                return [
++                    (tokens, [p + offset for p in positions])
++                    for offset, (tokens, positions) in zip(range(0, len(text), chunk_size), chunks)
++                ]
++            return chunks
++
+         try:
+-            return self._core_bpe.encode_ordinary(text)
++            tokens = self._core_bpe.encode_ordinary(text)
+         except UnicodeEncodeError:
+             # See comment in encode
+             text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+-            return self._core_bpe.encode_ordinary(text)
++            tokens = self._core_bpe.encode_ordinary(text)
++
++        if not return_positions:
++            return tokens
++        _, positions = self.decode_with_offsets(tokens)
++        return tokens, positions
+ 
+     def encode(
+         self,
+@@ -82,7 +109,9 @@ class Encoding:
+         *,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+-    ) -> list[int]:
++        chunk_size: int | None = None,
++        return_positions: bool = False,
++    ) -> list[int] | list[list[int]] | tuple[list[int], list[int]] | list[tuple[list[int], list[int]]]:
+         """Encodes a string into tokens.
+ 
+         Special tokens are artificial tokens used to unlock capabilities from a model,
+@@ -97,9 +126,16 @@ class Encoding:
+         - Setting `allowed_special` to "all" will cause this function to treat all text
+           corresponding to special tokens to be encoded as special tokens.
+ 
++        If chunk_size is provided, the text is split into chunks of this size before encoding.
++        The return value will be a list of token lists, one for each chunk.
++
++        If return_positions is True, it returns a tuple of (tokens, positions) or a list of such tuples.
++
+         ```
+         >>> enc.encode("hello world")
+         [31373, 995]
++        >>> enc.encode("hello world", return_positions=True)
++        ([31373, 995], [0, 5])
+         >>> enc.encode("<|endoftext|>", allowed_special={"<|endoftext|>"})
+         [50256]
+         >>> enc.encode("<|endoftext|>", allowed_special="all")
+@@ -110,6 +146,23 @@ class Encoding:
+         [27, 91, 437, 1659, 5239, 91, 29]
+         ```
+         """
++        if chunk_size is not None:
++            chunks = [
++                self.encode(
++                    text[i : i + chunk_size],
++                    allowed_special=allowed_special,
++                    disallowed_special=disallowed_special,
++                    return_positions=return_positions,
++                )
++                for i in range(0, len(text), chunk_size)
++            ]
++            if return_positions:
++                return [
++                    (tokens, [p + offset for p in positions])
++                    for offset, (tokens, positions) in zip(range(0, len(text), chunk_size), chunks)
++                ]
++            return chunks
++
+         if allowed_special == "all":
+             allowed_special = self.special_tokens_set
+         if disallowed_special == "all":
+@@ -121,7 +174,7 @@ class Encoding:
+                 raise_disallowed_special_token(match.group())
+ 
+         try:
+-            return self._core_bpe.encode(text, allowed_special)
++            tokens = self._core_bpe.encode(text, allowed_special)
+         except UnicodeEncodeError:
+             # BPE operates on bytes, but the regex operates on unicode. If we pass a str that is
+             # invalid UTF-8 to Rust, it will rightfully complain. Here we do a quick and dirty
+@@ -130,7 +183,12 @@ class Encoding:
+             # string, but given that this is input we want to support, maybe that's okay.
+             # Also we use errors="replace" to handle weird things like lone surrogates.
+             text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+-            return self._core_bpe.encode(text, allowed_special)
++            tokens = self._core_bpe.encode(text, allowed_special)
++
++        if not return_positions:
++            return tokens
++        _, positions = self.decode_with_offsets(tokens)
++        return tokens, positions
+ 
+     def encode_to_numpy(
+         self,
+@@ -138,11 +196,25 @@ class Encoding:
+         *,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+-    ) -> npt.NDArray[np.uint32]:
++        chunk_size: int | None = None,
++    ) -> npt.NDArray[np.uint32] | list[npt.NDArray[np.uint32]]:
+         """Encodes a string into tokens, returning a numpy array.
+ 
+         Avoids the overhead of copying the token buffer into a Python list.
++
++        If chunk_size is provided, the text is split into chunks of this size before encoding.
++        The return value will be a list of numpy arrays, one for each chunk.
+         """
++        if chunk_size is not None:
++            return [
++                self.encode_to_numpy(
++                    text[i : i + chunk_size],
++                    allowed_special=allowed_special,
++                    disallowed_special=disallowed_special,
++                )
++                for i in range(0, len(text), chunk_size)
++            ]
++
+         if allowed_special == "all":
+             allowed_special = self.special_tokens_set
+         if disallowed_special == "all":
+@@ -158,17 +230,36 @@ class Encoding:
+         buffer = self._core_bpe.encode_to_tiktoken_buffer(text, self.special_tokens_set)
+         return np.frombuffer(buffer, dtype=np.uint32)
+ 
+-    def encode_ordinary_batch(self, text: list[str], *, num_threads: int = 8) -> list[list[int]]:
++    def encode_ordinary_batch(
++        self,
++        text: list[str],
++        *,
++        num_threads: int = 8,
++        chunk_size: int | None = None,
++        return_positions: bool = False,
++    ) -> (
++        list[list[int]]
++        | list[list[list[int]]]
++        | list[tuple[list[int], list[int]]]
++        | list[list[tuple[list[int], list[int]]]]
++    ):
+         """Encodes a list of strings into tokens, in parallel, ignoring special tokens.
+ 
+         This is equivalent to `encode_batch(text, disallowed_special=())` (but slightly faster).
+ 
++        If chunk_size is provided, each text is split into chunks of this size before encoding.
++        The return value will be a list of lists of token lists.
++
++        If return_positions is True, it returns a list of (tokens, positions) tuples or a list of such lists.
++
+         ```
+         >>> enc.encode_ordinary_batch(["hello world", "goodbye world"])
+         [[31373, 995], [11274, 16390, 995]]
+         ```
+         """
+-        encoder = functools.partial(self.encode_ordinary)
++        encoder = functools.partial(
++            self.encode_ordinary, chunk_size=chunk_size, return_positions=return_positions
++        )
+         with ThreadPoolExecutor(num_threads) as e:
+             return list(e.map(encoder, text))
+ 
+@@ -179,11 +270,23 @@ class Encoding:
+         num_threads: int = 8,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+-    ) -> list[list[int]]:
++        chunk_size: int | None = None,
++        return_positions: bool = False,
++    ) -> (
++        list[list[int]]
++        | list[list[list[int]]]
++        | list[tuple[list[int], list[int]]]
++        | list[list[tuple[list[int], list[int]]]]
++    ):
+         """Encodes a list of strings into tokens, in parallel.
+ 
+         See `encode` for more details on `allowed_special` and `disallowed_special`.
+ 
++        If chunk_size is provided, each text is split into chunks of this size before encoding.
++        The return value will be a list of lists of token lists.
++
++        If return_positions is True, it returns a list of (tokens, positions) tuples or a list of such lists.
++
+         ```
+         >>> enc.encode_batch(["hello world", "goodbye world"])
+         [[31373, 995], [11274, 16390, 995]]
+@@ -197,7 +300,11 @@ class Encoding:
+             disallowed_special = frozenset(disallowed_special)
+ 
+         encoder = functools.partial(
+-            self.encode, allowed_special=allowed_special, disallowed_special=disallowed_special
++            self.encode,
++            allowed_special=allowed_special,
++            disallowed_special=disallowed_special,
++            chunk_size=chunk_size,
++            return_positions=return_positions,
+         )
+         with ThreadPoolExecutor(num_threads) as e:
+             return list(e.map(encoder, text))
+@@ -208,7 +315,8 @@ class Encoding:
+         *,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+-    ) -> tuple[list[int], list[list[int]]]:
++        chunk_size: int | None = None,
++    ) -> tuple[list[int], list[list[int]]] | list[tuple[list[int], list[list[int]]]]:
+         """Encodes a string into stable tokens and possible completion sequences.
+ 
+         Note that the stable tokens will only represent a substring of `text`.
+@@ -217,6 +325,9 @@ class Encoding:
+ 
+         This API should itself be considered unstable.
+ 
++        If chunk_size is provided, the text is split into chunks of this size before encoding.
++        The return value will be a list of tuples, one for each chunk.
++
+         ```
+         >>> enc.encode_with_unstable("hello fanta")
+         ([31373], [(277, 4910), (5113, 265), ..., (8842,)])
+@@ -227,6 +338,16 @@ class Encoding:
+         >>> assert all(enc.decode_bytes(stable_tokens + seq).startswith(text.encode()) for seq in completions)
+         ```
+         """
++        if chunk_size is not None:
++            return [
++                self.encode_with_unstable(
++                    text[i : i + chunk_size],
++                    allowed_special=allowed_special,
++                    disallowed_special=disallowed_special,
++                )
++                for i in range(0, len(text), chunk_size)
++            ]
++
+         if allowed_special == "all":
+             allowed_special = self.special_tokens_set
+         if disallowed_special == "all":

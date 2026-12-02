@@ -1,0 +1,478 @@
+diff --git a/internal/storage/fs/object/file.go b/internal/storage/fs/object/file.go
+index 54297cc1..b4b7c7c6 100644
+--- a/internal/storage/fs/object/file.go
++++ b/internal/storage/fs/object/file.go
+@@ -3,6 +3,7 @@ package object
+ import (
+ 	"io"
+ 	"io/fs"
++	"path"
+ 	"time"
+ )
+ 
+@@ -11,16 +12,22 @@ type File struct {
+ 	length       int64
+ 	body         io.ReadCloser
+ 	lastModified time.Time
++	version      string
+ }
+ 
+ // ensure File implements the fs.File interface
+ var _ fs.File = &File{}
+ 
+ func (f *File) Stat() (fs.FileInfo, error) {
++	// FileInfo.Name is expected by fs.File consumers to return only the
++	// base name of the file, not the full object key.
++	// Modification times are normalized to UTC so that equivalent metadata
++	// does not vary by the provider or host time zone.
+ 	return &FileInfo{
+-		name:    f.key,
++		name:    path.Base(f.key),
+ 		size:    f.length,
+-		modTime: f.lastModified,
++		modTime: f.lastModified.UTC(),
++		version: f.version,
+ 	}, nil
+ }
+ 
+@@ -32,11 +39,21 @@ func (f *File) Close() error {
+ 	return f.body.Close()
+ }
+ 
+-func NewFile(key string, length int64, body io.ReadCloser, lastModified time.Time) *File {
+-	return &File{
++func (f *File) Version() string {
++	return f.version
++}
++
++func NewFile(key string, length int64, body io.ReadCloser, lastModified time.Time, version ...string) *File {
++	file := &File{
+ 		key:          key,
+ 		length:       length,
+ 		body:         body,
+ 		lastModified: lastModified,
+ 	}
++
++	if len(version) > 0 {
++		file.version = version[0]
++	}
++
++	return file
+ }
+diff --git a/internal/storage/fs/object/file_test.go b/internal/storage/fs/object/file_test.go
+index 08cb2d24..e01557a2 100644
+--- a/internal/storage/fs/object/file_test.go
++++ b/internal/storage/fs/object/file_test.go
+@@ -12,12 +12,14 @@ import (
+ func TestNewFile(t *testing.T) {
+ 	modTime := time.Now()
+ 	r := io.NopCloser(strings.NewReader("hello"))
+-	f := NewFile("f.txt", 5, r, modTime)
++	f := NewFile("f.txt", 5, r, modTime, "version-1")
+ 	fi, err := f.Stat()
+ 	require.NoError(t, err)
+ 	require.Equal(t, "f.txt", fi.Name())
+ 	require.Equal(t, int64(5), fi.Size())
+-	require.Equal(t, modTime, fi.ModTime())
++	require.Equal(t, modTime.UTC(), fi.ModTime())
++	require.Equal(t, "version-1", f.Version())
++	require.Equal(t, "version-1", fi.(*FileInfo).Version())
+ 	buf := make([]byte, fi.Size())
+ 	n, err := f.Read(buf)
+ 	require.NoError(t, err)
+@@ -26,3 +28,28 @@ func TestNewFile(t *testing.T) {
+ 	err = f.Close()
+ 	require.NoError(t, err)
+ }
++
++func TestFile_Stat_BaseNameAndUTC(t *testing.T) {
++	// A provider may report modification times in an arbitrary location.
++	loc := time.FixedZone("provider", 9*60*60)
++	modTime := time.Date(2024, time.March, 10, 18, 30, 0, 0, loc)
++
++	r := io.NopCloser(strings.NewReader("features"))
++	f := NewFile("environments/production/features.yaml", 8, r, modTime, "version-2")
++
++	fi, err := f.Stat()
++	require.NoError(t, err)
++
++	// Name must be the final path element, not the full object key.
++	require.Equal(t, "features.yaml", fi.Name())
++	// The same instant must be reported in UTC.
++	require.Equal(t, modTime.UTC(), fi.ModTime())
++	require.Equal(t, time.UTC, fi.ModTime().Location())
++	require.Equal(t, "version-2", fi.(*FileInfo).Version())
++	// Size and contents remain unchanged.
++	require.Equal(t, int64(8), fi.Size())
++	buf, err := io.ReadAll(f)
++	require.NoError(t, err)
++	require.Equal(t, []byte("features"), buf)
++	require.NoError(t, f.Close())
++}
+diff --git a/internal/storage/fs/object/fileinfo.go b/internal/storage/fs/object/fileinfo.go
+index d9c931ab..fde94162 100644
+--- a/internal/storage/fs/object/fileinfo.go
++++ b/internal/storage/fs/object/fileinfo.go
+@@ -15,6 +15,7 @@ type FileInfo struct {
+ 	name    string
+ 	size    int64
+ 	modTime time.Time
++	version string
+ 	isDir   bool
+ }
+ 
+@@ -38,6 +39,10 @@ func (fi *FileInfo) ModTime() time.Time {
+ 	return fi.modTime
+ }
+ 
++func (fi *FileInfo) Version() string {
++	return fi.version
++}
++
+ func (fi *FileInfo) IsDir() bool {
+ 	return fi.isDir
+ }
+@@ -52,10 +57,16 @@ func (fi *FileInfo) Info() (fs.FileInfo, error) {
+ 	return fi, nil
+ }
+ 
+-func NewFileInfo(name string, size int64, modTime time.Time) *FileInfo {
+-	return &FileInfo{
++func NewFileInfo(name string, size int64, modTime time.Time, version ...string) *FileInfo {
++	fi := &FileInfo{
+ 		name:    name,
+ 		size:    size,
+ 		modTime: modTime,
+ 	}
++
++	if len(version) > 0 {
++		fi.version = version[0]
++	}
++
++	return fi
+ }
+diff --git a/internal/storage/fs/object/fileinfo_test.go b/internal/storage/fs/object/fileinfo_test.go
+index 74434055..0300d984 100644
+--- a/internal/storage/fs/object/fileinfo_test.go
++++ b/internal/storage/fs/object/fileinfo_test.go
+@@ -10,11 +10,12 @@ import (
+ 
+ func TestFileInfo(t *testing.T) {
+ 	modTime := time.Now()
+-	fi := NewFileInfo("f.txt", 100, modTime)
++	fi := NewFileInfo("f.txt", 100, modTime, "version-1")
+ 	require.Equal(t, fs.FileMode(0), fi.Type())
+ 	require.Equal(t, "f.txt", fi.Name())
+ 	require.Equal(t, int64(100), fi.Size())
+ 	require.Equal(t, modTime, fi.ModTime())
++	require.Equal(t, "version-1", fi.Version())
+ 	require.Equal(t, false, fi.isDir)
+ 	info, err := fi.Info()
+ 	require.NoError(t, err)
+diff --git a/internal/storage/fs/object/store.go b/internal/storage/fs/object/store.go
+index 85df5b01..78a12a8a 100644
+--- a/internal/storage/fs/object/store.go
++++ b/internal/storage/fs/object/store.go
+@@ -2,6 +2,7 @@ package object
+ 
+ import (
+ 	"context"
++	"encoding/hex"
+ 	"errors"
+ 	"io"
+ 	"io/fs"
+@@ -128,11 +129,17 @@ func (s *SnapshotStore) build(ctx context.Context) (*storagefs.Snapshot, error)
+ 			return nil, err
+ 		}
+ 
++		version := item.ETag
++		if version == "" && len(item.MD5) > 0 {
++			version = hex.EncodeToString(item.MD5)
++		}
++
+ 		files = append(files, NewFile(
+ 			key,
+ 			item.Size,
+ 			rd,
+ 			item.ModTime,
++			version,
+ 		))
+ 	}
+ 
+diff --git a/internal/storage/fs/object/store_test.go b/internal/storage/fs/object/store_test.go
+index 6c890bc3..47168dce 100644
+--- a/internal/storage/fs/object/store_test.go
++++ b/internal/storage/fs/object/store_test.go
+@@ -184,6 +184,8 @@ func testStore(t *testing.T, fn func(t *testing.T) string) {
+ 			_ = store.Close()
+ 		})
+ 
++		var versionBefore string
++
+ 		// both the production and prefix namespaces should be present
+ 		// however, both should be empty
+ 		require.NoError(t, store.View(ctx, func(s storage.ReadOnlyStore) error {
+@@ -196,6 +198,10 @@ func testStore(t *testing.T, fn func(t *testing.T) string) {
+ 			_, err = s.GetFlag(ctx, storage.NewResource("production", "foo"))
+ 			require.Error(t, err, "flag should not be defined yet")
+ 
++			versionBefore, err = s.GetVersion(ctx, storage.NewNamespace("production"))
++			require.NoError(t, err)
++			require.NotEmpty(t, versionBefore)
++
+ 			return nil
+ 		}))
+ 
+@@ -217,6 +223,8 @@ flags:
+ 
+ 		t.Log("received new snapshot")
+ 
++		var versionAfter string
++
+ 		require.NoError(t, store.View(ctx, func(s storage.ReadOnlyStore) error {
+ 			_, err = s.GetNamespace(context.TODO(), storage.NewNamespace("production"))
+ 			if err != nil {
+@@ -228,9 +236,16 @@ flags:
+ 				return err
+ 			}
+ 
++			versionAfter, err = s.GetVersion(context.TODO(), storage.NewNamespace("production"))
++			if err != nil {
++				return err
++			}
++
+ 			_, err = s.GetNamespace(context.TODO(), storage.NewNamespace("prefix"))
+ 			return err
+ 		}))
++		require.NotEmpty(t, versionAfter)
++		require.NotEqual(t, versionBefore, versionAfter)
+ 	})
+ 
+ 	t.Run("WithPrefix", func(t *testing.T) {
+diff --git a/internal/storage/fs/snapshot.go b/internal/storage/fs/snapshot.go
+index bbfe0ed9..3b6767c8 100644
+--- a/internal/storage/fs/snapshot.go
++++ b/internal/storage/fs/snapshot.go
+@@ -3,9 +3,11 @@ package fs
+ import (
+ 	"bytes"
+ 	"context"
++	"crypto/sha256"
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"hash"
+ 	"io"
+ 	"io/fs"
+ 	"path/filepath"
+@@ -40,6 +42,7 @@ type Snapshot struct {
+ 
+ type namespace struct {
+ 	resource     *flipt.Namespace
++	version      string
+ 	flags        map[string]*flipt.Flag
+ 	segments     map[string]*flipt.Segment
+ 	rules        map[string]*flipt.Rule
+@@ -129,13 +132,28 @@ func SnapshotFromFiles(logger *zap.Logger, files []fs.File, opts ...containers.O
+ 
+ 		logger.Debug("opening state file", zap.String("path", info.Name()))
+ 
+-		docs, err := documentsFromFile(fi, so)
++		version, versioned := fileVersion(fi, info)
++
++		var (
++			reader fs.File = fi
++			digest hash.Hash
++		)
++		if !versioned {
++			digest = sha256.New()
++			reader = &hashingFile{File: fi, digest: digest}
++		}
++
++		docs, err := documentsFromFile(reader, so)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+ 
++		if !versioned {
++			version = fmt.Sprintf("%x", digest.Sum(nil))
++		}
++
+ 		for _, doc := range docs {
+-			if err := s.addDoc(doc); err != nil {
++			if err := s.addDoc(doc, version); err != nil {
+ 				return nil, err
+ 			}
+ 		}
+@@ -144,6 +162,46 @@ func SnapshotFromFiles(logger *zap.Logger, files []fs.File, opts ...containers.O
+ 	return &s, nil
+ }
+ 
++type versionedFile interface {
++	Version() string
++}
++
++type hashingFile struct {
++	fs.File
++	digest hash.Hash
++}
++
++func (f *hashingFile) Read(p []byte) (int, error) {
++	n, err := f.File.Read(p)
++	if n > 0 {
++		_, _ = f.digest.Write(p[:n])
++	}
++
++	return n, err
++}
++
++func fileVersion(fi fs.File, info fs.FileInfo) (string, bool) {
++	if versioned, ok := fi.(versionedFile); ok && versioned.Version() != "" {
++		return versioned.Version(), true
++	}
++
++	if versioned, ok := info.(versionedFile); ok && versioned.Version() != "" {
++		return versioned.Version(), true
++	}
++
++	return "", false
++}
++
++func combineVersions(versions ...string) string {
++	digest := sha256.New()
++	for _, version := range versions {
++		_, _ = digest.Write([]byte(version))
++		_, _ = digest.Write([]byte{0})
++	}
++
++	return fmt.Sprintf("%x", digest.Sum(nil))
++}
++
+ // WalkDocuments walks all the Flipt feature documents found in the target fs.FS
+ // based on either the default index file or an index file located in the root
+ func WalkDocuments(logger *zap.Logger, src fs.FS, fn func(*ext.Document) error) error {
+@@ -261,7 +319,7 @@ func listStateFiles(logger *zap.Logger, src fs.FS) ([]string, error) {
+ 	return paths, nil
+ }
+ 
+-func (ss *Snapshot) addDoc(doc *ext.Document) error {
++func (ss *Snapshot) addDoc(doc *ext.Document, version string) error {
+ 	ns := ss.ns[doc.Namespace]
+ 	if ns == nil {
+ 		ns = newNamespace(doc.Namespace, doc.Namespace, ss.now)
+@@ -538,6 +596,12 @@ func (ss *Snapshot) addDoc(doc *ext.Document) error {
+ 		ns.evalRollouts[f.Key] = evalRollouts
+ 	}
+ 
++	if ns.version == "" {
++		ns.version = version
++	} else if version != "" && ns.version != version {
++		ns.version = combineVersions(ns.version, version)
++	}
++
+ 	ss.ns[doc.Namespace] = ns
+ 
+ 	ss.evalDists = evalDists
+@@ -860,7 +924,15 @@ func (ss *Snapshot) getNamespace(key string) (namespace, error) {
+ 	return *ns, nil
+ }
+ 
+-func (ss *Snapshot) GetVersion(context.Context, storage.NamespaceRequest) (string, error) {
+-	// TODO: implement
+-	return "", nil
++func (ss *Snapshot) GetVersion(_ context.Context, req storage.NamespaceRequest) (string, error) {
++	ns, err := ss.getNamespace(req.Namespace())
++	if err != nil {
++		return "", err
++	}
++
++	if ns.version == "" {
++		return combineVersions("empty", req.Namespace()), nil
++	}
++
++	return ns.version, nil
+ }
+diff --git a/internal/storage/fs/snapshot_test.go b/internal/storage/fs/snapshot_test.go
+index fef8ef22..44178c45 100644
+--- a/internal/storage/fs/snapshot_test.go
++++ b/internal/storage/fs/snapshot_test.go
+@@ -7,6 +7,7 @@ import (
+ 	"fmt"
+ 	"io/fs"
+ 	"testing"
++	"testing/fstest"
+ 
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
+@@ -65,6 +66,49 @@ func TestSnapshotFromFS_Invalid(t *testing.T) {
+ 
+ }
+ 
++func TestSnapshotGetVersion(t *testing.T) {
++	ctx := context.Background()
++	src := fstest.MapFS{
++		"features.yml": &fstest.MapFile{
++			Data: []byte("namespace: production\nflags:\n  - key: foo\n    name: Foo\n"),
++		},
++	}
++
++	snapshot, err := SnapshotFromFS(zaptest.NewLogger(t), src)
++	require.NoError(t, err)
++
++	version, err := snapshot.GetVersion(ctx, storage.NewNamespace("production"))
++	require.NoError(t, err)
++	require.NotEmpty(t, version)
++
++	defaultVersion, err := snapshot.GetVersion(ctx, storage.NewNamespace(storage.DefaultNamespace))
++	require.NoError(t, err)
++	require.NotEmpty(t, defaultVersion)
++
++	_, err = snapshot.GetVersion(ctx, storage.NewNamespace("missing"))
++	require.Error(t, err)
++
++	sameSnapshot, err := SnapshotFromFS(zaptest.NewLogger(t), src)
++	require.NoError(t, err)
++
++	sameVersion, err := sameSnapshot.GetVersion(ctx, storage.NewNamespace("production"))
++	require.NoError(t, err)
++	require.Equal(t, version, sameVersion)
++
++	updated := fstest.MapFS{
++		"features.yml": &fstest.MapFile{
++			Data: []byte("namespace: production\nflags:\n  - key: bar\n    name: Bar\n"),
++		},
++	}
++
++	updatedSnapshot, err := SnapshotFromFS(zaptest.NewLogger(t), updated)
++	require.NoError(t, err)
++
++	updatedVersion, err := updatedSnapshot.GetVersion(ctx, storage.NewNamespace("production"))
++	require.NoError(t, err)
++	require.NotEqual(t, version, updatedVersion)
++}
++
+ func TestWalkDocuments(t *testing.T) {
+ 	for _, test := range []struct {
+ 		path  string
+diff --git a/internal/storage/fs/store.go b/internal/storage/fs/store.go
+index 44729484..6158dc2a 100644
+--- a/internal/storage/fs/store.go
++++ b/internal/storage/fs/store.go
+@@ -316,7 +316,14 @@ func (s *Store) OrderRollouts(ctx context.Context, r *flipt.OrderRolloutsRequest
+ 	return ErrNotImplemented
+ }
+ 
+-func (s *Store) GetVersion(context.Context, storage.NamespaceRequest) (string, error) {
+-	// TODO: implement
+-	return "", nil
++func (s *Store) GetVersion(ctx context.Context, req storage.NamespaceRequest) (string, error) {
++	var version string
++
++	err := s.viewer.View(ctx, req.Reference, func(ss storage.ReadOnlyStore) error {
++		var err error
++		version, err = ss.GetVersion(ctx, req)
++		return err
++	})
++
++	return version, err
+ }

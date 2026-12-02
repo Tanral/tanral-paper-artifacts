@@ -1,0 +1,350 @@
+diff --git a/dspy/clients/__init__.py b/dspy/clients/__init__.py
+index 52be745a..26ba3e0e 100644
+--- a/dspy/clients/__init__.py
++++ b/dspy/clients/__init__.py
+@@ -33,6 +33,9 @@ def configure_cache(
+     disk_size_limit_bytes: Optional[int] = DISK_CACHE_LIMIT,
+     memory_max_entries: Optional[int] = 1000000,
+     enable_litellm_cache: bool = False,
++    compress: Optional[str] = None,
++    cull_limit: Optional[int] = 10,
++    eviction_policy: Optional[str] = "least-recently-stored",
+ ):
+     """Configure the cache for DSPy.
+ 
+@@ -43,6 +46,9 @@ def configure_cache(
+         disk_size_limit_bytes: The size limit of the on-disk cache.
+         memory_max_entries: The maximum number of entries in the in-memory cache.
+         enable_litellm_cache: Whether to enable LiteLLM cache.
++        compress: Compression codec to use for disk cache ('gzip', 'zlib', or None).
++        cull_limit: DiskCache cull limit.
++        eviction_policy: DiskCache eviction policy.
+     """
+     if enable_disk_cache and enable_litellm_cache:
+         raise ValueError(
+@@ -72,6 +78,9 @@ def configure_cache(
+         disk_cache_dir,
+         disk_size_limit_bytes,
+         memory_max_entries,
++        compress=compress,
++        cull_limit=cull_limit,
++        eviction_policy=eviction_policy,
+     )
+ 
+ 
+diff --git a/dspy/clients/cache.py b/dspy/clients/cache.py
+index bfa7dbde..928b6871 100644
+--- a/dspy/clients/cache.py
++++ b/dspy/clients/cache.py
+@@ -1,10 +1,13 @@
++import collections
+ import copy
++import gzip
+ import inspect
+ import logging
+ import threading
++import zlib
+ from functools import wraps
+ from hashlib import sha256
+-from typing import Any, Dict, Optional
++from typing import Any, Dict, List, Optional, Union
+ 
+ import cloudpickle
+ import pydantic
+@@ -12,6 +15,8 @@ import ujson
+ from cachetools import LRUCache
+ from diskcache import FanoutCache
+ 
++from dspy.dsp.utils.settings import settings
++
+ logger = logging.getLogger(__name__)
+ 
+ 
+@@ -30,7 +35,9 @@ class Cache:
+         disk_cache_dir: str,
+         disk_size_limit_bytes: Optional[int] = 1024 * 1024 * 10,
+         memory_max_entries: Optional[int] = 1000000,
+-
++        compress: Optional[str] = None,
++        cull_limit: Optional[int] = 10,
++        eviction_policy: Optional[str] = "least-recently-stored",
+     ):
+         """
+         Args:
+@@ -39,10 +46,14 @@ class Cache:
+             disk_cache_dir: The directory where the disk cache is stored.
+             disk_size_limit_bytes: The maximum size of the disk cache (in bytes).
+             memory_max_entries: The maximum size of the in-memory cache (in number of items).
++            compress: Compression codec to use for disk cache ('gzip', 'zlib', or None).
++            cull_limit: DiskCache cull limit.
++            eviction_policy: DiskCache eviction policy.
+         """
+ 
+         self.enable_disk_cache = enable_disk_cache
+         self.enable_memory_cache = enable_memory_cache
++        self.compress = compress
+         if self.enable_memory_cache:
+             self.memory_cache = LRUCache(maxsize=memory_max_entries)
+         else:
+@@ -53,17 +64,77 @@ class Cache:
+                 timeout=10,
+                 directory=disk_cache_dir,
+                 size_limit=disk_size_limit_bytes,
++                cull_limit=cull_limit,
++                eviction_policy=eviction_policy,
+             )
+         else:
+             self.disk_cache = {}
+ 
+         self._lock = threading.RLock()
++        self._stats = collections.Counter(hits=0, mem_hits=0, disk_hits=0, misses=0)
++
++    def stats(self) -> Dict[str, int]:
++        """Return the current global cache statistics."""
++        with self._lock:
++            return dict(self._stats)
++
++    def reset_stats(self) -> None:
++        """Reset all global cache statistics to zero."""
++        with self._lock:
++            self._stats = collections.Counter(hits=0, mem_hits=0, disk_hits=0, misses=0)
++
++    def set_compression(self, codec: Optional[str]) -> None:
++        """Set the compression codec for the disk cache."""
++        if codec not in [None, "gzip", "zlib"]:
++            raise ValueError(f"Unsupported compression codec: {codec}")
++        self.compress = codec
++
++    def _serialize(self, value: Any) -> Any:
++        """Serialize a value with optional compression and magic header."""
++        if self.compress is None:
++            return value
++
++        # Use cloudpickle to get bytes, then compress
++        try:
++            payload = cloudpickle.dumps(value)
++            if self.compress == "gzip":
++                compressed_payload = gzip.compress(payload)
++                codec_byte = b"\x01"
++            elif self.compress == "zlib":
++                compressed_payload = zlib.compress(payload)
++                codec_byte = b"\x02"
++            else:
++                return value
++            return b"DSPC" + codec_byte + compressed_payload
++        except Exception as e:
++            logger.debug(f"Failed to serialize value with compression: {e}")
++            return value
++
++    def _deserialize(self, data: Any) -> Any:
++        """Deserialize a value, handling optional magic header and compression."""
++        if isinstance(data, bytes) and data.startswith(b"DSPC"):
++            try:
++                codec = data[4]
++                payload = data[5:]
++                if codec == 0x01:
++                    decompressed_payload = gzip.decompress(payload)
++                elif codec == 0x02:
++                    decompressed_payload = zlib.decompress(payload)
++                elif codec == 0x00:
++                    decompressed_payload = payload
++                else:
++                    return data
++                return cloudpickle.loads(decompressed_payload)
++            except Exception as e:
++                logger.debug(f"Failed to deserialize compressed value: {e}")
++                return data
++        return data
+ 
+     def __contains__(self, key: str) -> bool:
+         """Check if a key is in the cache."""
+         return key in self.memory_cache or key in self.disk_cache
+ 
+-    def cache_key(self, request: Dict[str, Any], ignored_args_for_cache_key: Optional[list[str]] = None) -> str:
++    def cache_key(self, request: Dict[str, Any], ignored_args_for_cache_key: Optional[List[str]] = None) -> str:
+         """
+         Obtain a unique cache key for the given request dictionary by hashing its JSON
+         representation. For request fields having types that are known to be JSON-incompatible,
+@@ -96,25 +167,49 @@ class Cache:
+         params = {k: transform_value(v) for k, v in request.items() if k not in ignored_args_for_cache_key}
+         return sha256(ujson.dumps(params, sort_keys=True).encode()).hexdigest()
+ 
+-    def get(self, request: Dict[str, Any], ignored_args_for_cache_key: Optional[list[str]] = None) -> Any:
++    def get(self, request: Dict[str, Any], ignored_args_for_cache_key: Optional[List[str]] = None) -> Any:
+         try:
+             key = self.cache_key(request, ignored_args_for_cache_key)
+         except Exception:
+             logger.debug(f"Failed to generate cache key for request: {request}")
+             return None
+ 
++        usage_tracker = getattr(settings, "usage_tracker", None)
++        hit_type = None
++
+         if self.enable_memory_cache and key in self.memory_cache:
+             with self._lock:
+                 response = self.memory_cache[key]
++                hit_type = "mem"
+         elif self.enable_disk_cache and key in self.disk_cache:
+             # Found on disk but not in memory cache, add to memory cache
+-            response = self.disk_cache[key]
++            data = self.disk_cache[key]
++            response = self._deserialize(data)
++            hit_type = "disk"
+             if self.enable_memory_cache:
+                 with self._lock:
+                     self.memory_cache[key] = response
+         else:
++            with self._lock:
++                self._stats["misses"] += 1
++            if usage_tracker:
++                usage_tracker.add_cache_usage("misses")
+             return None
+ 
++        with self._lock:
++            self._stats["hits"] += 1
++            if hit_type == "mem":
++                self._stats["mem_hits"] += 1
++            elif hit_type == "disk":
++                self._stats["disk_hits"] += 1
++
++        if usage_tracker:
++            if hit_type == "mem":
++                usage_tracker.add_cache_usage("mem_hits")
++            elif hit_type == "disk":
++                usage_tracker.add_cache_usage("disk_hits")
++            usage_tracker.add_cache_usage("hits")
++
+         response = copy.deepcopy(response)
+         if hasattr(response, "usage"):
+             # Clear the usage data when cache is hit, because no LM call is made
+@@ -125,7 +220,7 @@ class Cache:
+         self,
+         request: Dict[str, Any],
+         value: Any,
+-        ignored_args_for_cache_key: Optional[list[str]] = None,
++        ignored_args_for_cache_key: Optional[List[str]] = None,
+         enable_memory_cache: bool = True,
+     ) -> None:
+         try:
+@@ -140,7 +235,7 @@ class Cache:
+ 
+         if self.enable_disk_cache:
+             try:
+-                self.disk_cache[key] = value
++                self.disk_cache[key] = self._serialize(value)
+             except Exception as e:
+                 # Disk cache writing can fail for different reasons, e.g. disk full or the `value` is not picklable.
+                 logger.debug(f"Failed to put value in disk cache: {value}, {e}")
+@@ -171,7 +266,7 @@ class Cache:
+ 
+ def request_cache(
+     cache_arg_name: Optional[str] = None,
+-    ignored_args_for_cache_key: Optional[list[str]] = None,
++    ignored_args_for_cache_key: Optional[List[str]] = None,
+     enable_memory_cache: bool = True,
+     *,  # everything after this is keyword-only
+     maxsize: Optional[int] = None,  # legacy / no-op
+diff --git a/dspy/primitives/prediction.py b/dspy/primitives/prediction.py
+index 670b816b..f9a52e54 100644
+--- a/dspy/primitives/prediction.py
++++ b/dspy/primitives/prediction.py
+@@ -10,6 +10,7 @@ class Prediction(Example):
+ 
+         self._completions = None
+         self._lm_usage = None
++        self._cache_usage = None
+ 
+     def get_lm_usage(self):
+         return self._lm_usage
+@@ -17,6 +18,12 @@ class Prediction(Example):
+     def set_lm_usage(self, value):
+         self._lm_usage = value
+ 
++    def get_cache_usage(self):
++        return self._cache_usage
++
++    def set_cache_usage(self, value):
++        self._cache_usage = value
++
+     @classmethod
+     def from_completions(cls, list_or_dict, signature=None):
+         obj = cls()
+diff --git a/dspy/primitives/program.py b/dspy/primitives/program.py
+index 39457c36..63d3e3fe 100644
+--- a/dspy/primitives/program.py
++++ b/dspy/primitives/program.py
+@@ -59,6 +59,7 @@ class Module(BaseModule, metaclass=ProgramMeta):
+                 with track_usage() as usage_tracker:
+                     output = self.forward(*args, **kwargs)
+                 output.set_lm_usage(usage_tracker.get_total_tokens())
++                output.set_cache_usage(usage_tracker.get_cache_usage())
+                 return output
+ 
+             return self.forward(*args, **kwargs)
+@@ -74,6 +75,7 @@ class Module(BaseModule, metaclass=ProgramMeta):
+                 with track_usage() as usage_tracker:
+                     output = await self.aforward(*args, **kwargs)
+                     output.set_lm_usage(usage_tracker.get_total_tokens())
++                    output.set_cache_usage(usage_tracker.get_cache_usage())
+                     return output
+ 
+             return await self.aforward(*args, **kwargs)
+diff --git a/dspy/utils/usage_tracker.py b/dspy/utils/usage_tracker.py
+index 5199f3ad..527f5874 100644
+--- a/dspy/utils/usage_tracker.py
++++ b/dspy/utils/usage_tracker.py
+@@ -1,8 +1,8 @@
+ """Usage tracking utilities for DSPy."""
+ 
+-from collections import defaultdict
++from collections import Counter, defaultdict
+ from contextlib import contextmanager
+-from typing import Any
++from typing import Any, Dict, Optional
+ 
+ from dspy.dsp.utils.settings import settings
+ 
+@@ -19,8 +19,9 @@ class UsageTracker:
+         #     ],
+         # }
+         self.usage_data = defaultdict(list)
++        self.cache_usage = Counter(hits=0, mem_hits=0, disk_hits=0, misses=0)
+ 
+-    def _flatten_usage_entry(self, usage_entry) -> dict[str, dict[str, Any]]:
++    def _flatten_usage_entry(self, usage_entry) -> Dict:
+         result = dict(usage_entry)
+ 
+         if result.get("completion_tokens_details"):
+@@ -29,7 +30,7 @@ class UsageTracker:
+             result["prompt_tokens_details"] = dict(result["prompt_tokens_details"])
+         return result
+ 
+-    def _merge_usage_entries(self, usage_entry1, usage_entry2) -> dict[str, dict[str, Any]]:
++    def _merge_usage_entries(self, usage_entry1, usage_entry2) -> Dict:
+         if usage_entry1 is None or len(usage_entry1) == 0:
+             return dict(usage_entry2)
+         if usage_entry2 is None or len(usage_entry2) == 0:
+@@ -49,7 +50,11 @@ class UsageTracker:
+         if len(usage_entry) > 0:
+             self.usage_data[lm].append(self._flatten_usage_entry(usage_entry))
+ 
+-    def get_total_tokens(self) -> dict[str, dict[str, Any]]:
++    def add_cache_usage(self, key: str):
++        """Add a cache usage event to the tracker."""
++        self.cache_usage[key] += 1
++
++    def get_total_tokens(self) -> Dict:
+         """Calculate total tokens from all tracked usage."""
+         total_usage_by_lm = {}
+         for lm, usage_entries in self.usage_data.items():
+@@ -59,6 +64,10 @@ class UsageTracker:
+             total_usage_by_lm[lm] = total_usage
+         return total_usage_by_lm
+ 
++    def get_cache_usage(self) -> Dict:
++        """Return the current tracked cache usage."""
++        return dict(self.cache_usage)
++
+ 
+ @contextmanager
+ def track_usage():

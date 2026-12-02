@@ -1,0 +1,177 @@
+diff --git a/repro.py b/repro.py
+new file mode 100644
+index 000000000..5263e3bcc
+--- /dev/null
++++ b/repro.py
+@@ -0,0 +1,71 @@
++
++from datasets.features import Features, Audio, Image, Value, Sequence
++from datasets.features.features import require_decoding
++
++def test_require_decoding_basic():
++    f = Features({"audio": Audio(), "image": Image(), "text": Value("string")})
++    assert require_decoding(f["audio"]) == True
++    assert require_decoding(f["image"]) == True
++    assert require_decoding(f["text"]) == False
++    
++    assert require_decoding(Audio(decode=False)) == False
++    assert require_decoding(Audio(decode=False), ignore_decode_attribute=True) == True
++
++def test_require_decoding_nested():
++    f = Features({"nested": {"audio": Audio()}})
++    assert require_decoding(f["nested"]) == True
++    
++    f2 = Features({"seq": Sequence(Audio())})
++    assert require_decoding(f2["seq"]) == True
++
++def test_require_decoding_custom():
++    f = Features({"audio": Audio(), "text": Value("string")})
++    
++    # Custom criteria: always decode text
++    f.decoding_criteria = lambda feature: True if isinstance(feature, Value) and feature.dtype == "string" else None
++    assert f._column_requires_decoding["text"] == True
++    assert f._column_requires_decoding["audio"] == True # Default still works
++    
++    # Custom criteria: never decode audio
++    f.decoding_criteria = lambda feature: False if isinstance(feature, Audio) else None
++    assert f._column_requires_decoding["audio"] == False
++    assert f._column_requires_decoding["text"] == False
++
++def test_require_decoding_custom_direct():
++    a = Audio()
++    assert require_decoding(a, decoding_criteria=lambda x: False) == False
++    assert require_decoding(a, decoding_criteria=lambda x: True) == True
++
++def test_require_decoding_metadata():
++    a = Audio()
++    a.some_metadata = "yes"
++    
++    # Custom criteria based on metadata
++    criteria = lambda f: True if getattr(f, "some_metadata", None) == "yes" else None
++    
++    assert require_decoding(a, decoding_criteria=criteria) == True
++    
++    a.some_metadata = "no"
++    criteria2 = lambda f: (getattr(f, "some_metadata", None) == "yes") if hasattr(f, "some_metadata") else None
++    assert require_decoding(a, decoding_criteria=criteria2) == False
++
++def test_require_decoding_custom_feature():
++    class CustomFeature:
++        def __init__(self):
++            self.decode = True
++        def decode_example(self, x):
++            return x.upper()
++    
++    f = CustomFeature()
++    assert require_decoding(f) == True
++    from datasets.features.features import decode_nested_example
++    assert decode_nested_example(f, "hello") == "HELLO"
++
++if __name__ == "__main__":
++    test_require_decoding_basic()
++    test_require_decoding_nested()
++    test_require_decoding_custom()
++    test_require_decoding_custom_direct()
++    test_require_decoding_metadata()
++    test_require_decoding_custom_feature()
++    print("All tests passed!")
+diff --git a/src/datasets/features/features.py b/src/datasets/features/features.py
+index 6a0da6401..8b4b9460d 100644
+--- a/src/datasets/features/features.py
++++ b/src/datasets/features/features.py
+@@ -22,7 +22,7 @@ from collections.abc import Iterable
+ from dataclasses import InitVar, _asdict_inner, dataclass, field, fields
+ from functools import reduce
+ from operator import mul
+-from typing import Any, ClassVar, Dict, List, Optional
++from typing import Any, ClassVar, Callable, Dict, List, Optional
+ from typing import Sequence as Sequence_
+ from typing import Tuple, Union
+ 
+@@ -1083,7 +1083,7 @@ def decode_nested_example(schema, obj):
+         else:
+             return decode_nested_example([schema.feature], obj)
+     # Object with special decoding:
+-    elif isinstance(schema, (Audio, Image)):
++    elif hasattr(schema, "decode_example"):
+         return schema.decode_example(obj) if obj is not None else None
+     return obj
+ 
+@@ -1178,22 +1178,32 @@ def list_of_np_array_to_pyarrow_listarray(l_arr: List[np.ndarray], type: pa.Data
+         return pa.array([], type=type)
+ 
+ 
+-def require_decoding(feature: FeatureType, ignore_decode_attribute: bool = False) -> bool:
++def require_decoding(
++    feature: FeatureType,
++    ignore_decode_attribute: bool = False,
++    decoding_criteria: Optional[Callable[[FeatureType], bool]] = None,
++) -> bool:
+     """Check if a (possibly nested) feature requires decoding.
+ 
+     Args:
+         feature (FeatureType): the feature type to be checked
+         ignore_decode_attribute (:obj:`bool`, default ``False``): Whether to ignore the current value
+             of the `decode` attribute of the decodable feature types.
++        decoding_criteria (:obj:`Callable[[FeatureType], bool]`, optional): Custom decoding criteria.
++            Takes a feature as input and returns a boolean.
+     Returns:
+         :obj:`bool`
+     """
++    if decoding_criteria is not None:
++        result = decoding_criteria(feature)
++        if result is not None:
++            return result
+     if isinstance(feature, dict):
+-        return any(require_decoding(f) for f in feature.values())
++        return any(require_decoding(f, ignore_decode_attribute, decoding_criteria) for f in feature.values())
+     elif isinstance(feature, (list, tuple)):
+-        return require_decoding(feature[0])
++        return require_decoding(feature[0], ignore_decode_attribute, decoding_criteria)
+     elif isinstance(feature, Sequence):
+-        return require_decoding(feature.feature)
++        return require_decoding(feature.feature, ignore_decode_attribute, decoding_criteria)
+     else:
+         return hasattr(feature, "decode_example") and (feature.decode if not ignore_decode_attribute else True)
+ 
+@@ -1232,14 +1242,29 @@ class Features(dict):
+     """
+ 
+     def __init__(self, *args, **kwargs):
++        self._decoding_criteria = None
+         super().__init__(*args, **kwargs)
+         self._column_requires_decoding: Dict[str, bool] = {
+-            col: require_decoding(feature) for col, feature in self.items()
++            col: require_decoding(feature, decoding_criteria=self._decoding_criteria)
++            for col, feature in self.items()
++        }
++
++    @property
++    def decoding_criteria(self):
++        return self._decoding_criteria
++
++    @decoding_criteria.setter
++    def decoding_criteria(self, decoding_criteria):
++        self._decoding_criteria = decoding_criteria
++        self._column_requires_decoding = {
++            col: require_decoding(feature, decoding_criteria=decoding_criteria) for col, feature in self.items()
+         }
+ 
+     def __setitem__(self, column_name: str, feature: FeatureType):
+         super().__setitem__(column_name, feature)
+-        self._column_requires_decoding[column_name] = require_decoding(feature)
++        self._column_requires_decoding[column_name] = require_decoding(
++            feature, decoding_criteria=self._decoding_criteria
++        )
+ 
+     def __delitem__(self, column_name: str):
+         super().__delitem__(column_name)
+@@ -1256,7 +1281,7 @@ class Features(dict):
+             self[key] = kwds[key]
+ 
+     def __reduce__(self):
+-        return Features, (dict(self),)
++        return Features, (dict(self),), self.__dict__
+ 
+     @property
+     def type(self):

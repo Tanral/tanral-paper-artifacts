@@ -1,0 +1,384 @@
+diff --git a/applications/mail/src/app/components/list/Item.tsx b/applications/mail/src/app/components/list/Item.tsx
+index 2a31cc66b..ff55b655a 100644
+--- a/applications/mail/src/app/components/list/Item.tsx
++++ b/applications/mail/src/app/components/list/Item.tsx
+@@ -12,10 +12,9 @@ import {
+ } from '@proton/shared/lib/mail/messages';
+ import clsx from '@proton/utils/clsx';
+ 
+-import { WHITE_LISTED_ADDRESSES } from '../../constants';
+ import { useEncryptedSearchContext } from '../../containers/EncryptedSearchProvider';
+ import { getRecipients as getConversationRecipients, getSenders } from '../../helpers/conversation';
+-import { isMessage, isUnread } from '../../helpers/elements';
++import { getIsProton, isMessage, isUnread } from '../../helpers/elements';
+ import { isCustomLabel } from '../../helpers/labels';
+ import { useRecipientLabel } from '../../hooks/contact/useRecipientLabel';
+ import { Element } from '../../models/element';
+@@ -103,8 +102,7 @@ const Item = ({
+         )
+         .flat();
+ 
+-    const allSendersVerified = senders?.every((sender) => WHITE_LISTED_ADDRESSES.includes(sender?.Address || ''));
+-    const hasVerifiedBadge = !displayRecipients && allSendersVerified && !isDMARCValidationFailure(element);
++    const hasVerifiedBadge = !displayRecipients && !isDMARCValidationFailure(element) && getIsProton(element);
+ 
+     const ItemLayout = columnLayout ? ItemColumnLayout : ItemRowLayout;
+     const unread = isUnread(element, labelID);
+diff --git a/applications/mail/src/app/components/message/header/HeaderCollapsed.tsx b/applications/mail/src/app/components/message/header/HeaderCollapsed.tsx
+index baf66614e..2ce457386 100644
+--- a/applications/mail/src/app/components/message/header/HeaderCollapsed.tsx
++++ b/applications/mail/src/app/components/message/header/HeaderCollapsed.tsx
+@@ -7,6 +7,7 @@ import { Label } from '@proton/shared/lib/interfaces/Label';
+ import {
+     getHasOnlyIcsAttachments,
+     hasAttachments,
++    isDMARCValidationFailure,
+     isDraft,
+     isExpiring,
+     isOutbox,
+@@ -14,6 +15,7 @@ import {
+ } from '@proton/shared/lib/mail/messages';
+ import noop from '@proton/utils/noop';
+ 
++import { isProtonMessage } from '../../../helpers/elements';
+ import { useExpiration } from '../../../hooks/useExpiration';
+ import { MessageState } from '../../../logic/messages/messagesTypes';
+ import { Breakpoints } from '../../../models/utils';
+@@ -24,6 +26,7 @@ import ItemLocation from '../../list/ItemLocation';
+ import ItemStar from '../../list/ItemStar';
+ import ItemUnread from '../../list/ItemUnread';
+ import RecipientItem from '../recipients/RecipientItem';
++import ProtonBadge from './ProtonBadge';
+ 
+ interface Props {
+     labelID: string;
+@@ -62,6 +65,14 @@ const HeaderCollapsed = ({
+     const isScheduledMessage = isScheduled(message.data);
+     const isExpiringMessage = isExpiring(message.data);
+     const hasOnlyIcsAttachments = getHasOnlyIcsAttachments(message.data?.AttachmentInfo);
++    const showProtonBadge =
++        messageLoaded &&
++        !isSentMessage &&
++        !isDraftMessage &&
++        !isOutboxMessage &&
++        !isScheduledMessage &&
++        !isDMARCValidationFailure(message.data) &&
++        isProtonMessage(message.data);
+ 
+     return (
+         <div
+@@ -85,6 +96,8 @@ const HeaderCollapsed = ({
+                     onContactEdit={noop}
+                 />
+ 
++                {showProtonBadge && <ProtonBadge className="ml0-5" />}
++
+                 {messageLoaded && isDraftMessage && (
+                     <span className="badge-label-success ml0-5 flex-item-noshrink">{c('Info').t`Draft`}</span>
+                 )}
+diff --git a/applications/mail/src/app/components/message/header/HeaderExpanded.tsx b/applications/mail/src/app/components/message/header/HeaderExpanded.tsx
+index 644fc5b37..adfdcd5cc 100644
+--- a/applications/mail/src/app/components/message/header/HeaderExpanded.tsx
++++ b/applications/mail/src/app/components/message/header/HeaderExpanded.tsx
+@@ -21,6 +21,8 @@ import { VERIFICATION_STATUS } from '@proton/shared/lib/mail/constants';
+ import {
+     getHasOnlyIcsAttachments,
+     getRecipients,
++    isDMARCValidationFailure,
++    isDraft,
+     isInternal,
+     isOutbox,
+     isScheduled,
+@@ -29,6 +31,7 @@ import {
+ import { MESSAGE_ACTIONS } from '../../../constants';
+ import { useOnCompose, useOnMailTo } from '../../../containers/ComposeProvider';
+ import { isSelfAddress } from '../../../helpers/addresses';
++import { isProtonMessage } from '../../../helpers/elements';
+ import { MessageViewIcons } from '../../../helpers/message/icon';
+ import { useRecipientLabel } from '../../../hooks/contact/useRecipientLabel';
+ import { MessageState } from '../../../logic/messages/messagesTypes';
+@@ -44,6 +47,7 @@ import RecipientType from '../recipients/RecipientType';
+ import HeaderExtra from './HeaderExtra';
+ import HeaderMoreDropdown from './HeaderMoreDropdown';
+ import HeaderTopPrivacyIcon from './HeaderTopPrivacyIcon';
++import ProtonBadge from './ProtonBadge';
+ 
+ interface Props {
+     labelID: string;
+@@ -98,6 +102,16 @@ const HeaderExpanded = ({
+ 
+     const isScheduledMessage = isScheduled(message.data);
+ 
++    const showProtonBadge =
++        messageLoaded &&
++        !isSentMessage &&
++        !isDraft(message.data) &&
++        !isOutboxMessage &&
++        !isSendingMessage &&
++        !isScheduledMessage &&
++        !isDMARCValidationFailure(message.data) &&
++        isProtonMessage(message.data);
++
+     const [{ Shortcuts } = { Shortcuts: 0 }] = useMailSettings();
+ 
+     const onCompose = useOnCompose();
+@@ -230,6 +244,7 @@ const HeaderExpanded = ({
+                         ) : (
+                             <RecipientType label={c('Label Recipient').t`From`}>{from}</RecipientType>
+                         )}
++                        {showProtonBadge && <ProtonBadge className="ml0-5" />}
+                         {messageLoaded && (isOutboxMessage || isSendingMessage) && !isScheduledMessage && (
+                             <span className="ml0-5 flex-item-noshrink myauto">
+                                 <span className="badge-label-primary">{c('Info').t`Sending`}</span>
+diff --git a/applications/mail/src/app/components/message/header/ProtonBadge.tsx b/applications/mail/src/app/components/message/header/ProtonBadge.tsx
+new file mode 100644
+index 000000000..f571e9339
+--- /dev/null
++++ b/applications/mail/src/app/components/message/header/ProtonBadge.tsx
+@@ -0,0 +1,34 @@
++import { c } from 'ttag';
++
++import { Tooltip } from '@proton/components';
++import verifiedBadge from '@proton/styles/assets/img/illustrations/verified-badge.svg';
++import clsx from '@proton/utils/clsx';
++
++interface Props {
++    className?: string;
++}
++
++/**
++ * Compact indicator displayed next to the sender when the message originates from Proton.
++ */
++const ProtonBadge = ({ className }: Props) => {
++    const label = c('Info').t`Sent from Proton`;
++
++    return (
++        <Tooltip title={label}>
++            <span
++                className={clsx(
++                    'message-header-proton-badge inline-flex flex-align-items-center flex-nowrap flex-item-noshrink text-sm',
++                    className
++                )}
++                title={label}
++                data-testid="message-header:proton-badge"
++            >
++                <img src={verifiedBadge} alt={label} className="mr0-25" />
++                <span>{label}</span>
++            </span>
++        </Tooltip>
++    );
++};
++
++export default ProtonBadge;
+diff --git a/applications/mail/src/app/helpers/conversation.ts b/applications/mail/src/app/helpers/conversation.ts
+index 095c3ed8f..aecb5b625 100644
+--- a/applications/mail/src/app/helpers/conversation.ts
++++ b/applications/mail/src/app/helpers/conversation.ts
+@@ -1,3 +1,4 @@
++import { WHITE_LISTED_ADDRESSES } from '../constants';
+ import { ConversationState } from '../logic/conversations/conversationsTypes';
+ import { Conversation } from '../models/conversation';
+ 
+@@ -13,6 +14,20 @@ export const getSenders = ({ Senders = [] }: Conversation) => Senders;
+ 
+ export const getRecipients = ({ Recipients = [] }: Conversation) => Recipients;
+ 
++export const isProton = (conversation?: Conversation) => {
++    if (!conversation) {
++        return false;
++    }
++
++    const senders = getSenders(conversation);
++    const allSendersWhitelisted =
++        senders.length > 0 && senders.every((sender) => WHITE_LISTED_ADDRESSES.includes(sender?.Address || ''));
++
++    return !!conversation.IsProton || allSendersWhitelisted;
++};
++
++export const getIsProton = isProton;
++
+ export const getConversationContextValue = (
+     conversation: Conversation | undefined,
+     value: LabelValue,
+diff --git a/applications/mail/src/app/helpers/elements.ts b/applications/mail/src/app/helpers/elements.ts
+index 25bbddd6a..2b5a35c66 100644
+--- a/applications/mail/src/app/helpers/elements.ts
++++ b/applications/mail/src/app/helpers/elements.ts
+@@ -7,11 +7,16 @@ import { MailSettings } from '@proton/shared/lib/interfaces';
+ import { Folder } from '@proton/shared/lib/interfaces/Folder';
+ import { Label, LabelCount } from '@proton/shared/lib/interfaces/Label';
+ import { Message } from '@proton/shared/lib/interfaces/mail/Message';
+-import { getSender, hasAttachments as messageHasAttachments } from '@proton/shared/lib/mail/messages';
++import {
++    getParsedHeadersFirstValue,
++    getSender,
++    hasAttachments as messageHasAttachments,
++    isInternal,
++} from '@proton/shared/lib/mail/messages';
+ import diff from '@proton/utils/diff';
+ import unique from '@proton/utils/unique';
+ 
+-import { ELEMENT_TYPES } from '../constants';
++import { ELEMENT_TYPES, WHITE_LISTED_ADDRESSES } from '../constants';
+ import { Conversation } from '../models/conversation';
+ import { Element } from '../models/element';
+ import { LabelIDsChanges } from '../models/event';
+@@ -21,6 +26,7 @@ import {
+     getSenders as conversationGetSenders,
+     getTime as conversationGetTime,
+     hasAttachments as conversationHasAttachments,
++    isProton as conversationIsProton,
+     isUnread as conversationIsUnread,
+     getNumAttachments as conversationNumAttachments,
+ } from './conversation';
+@@ -86,6 +92,67 @@ export const isUnread = (element: Element | undefined, labelID: string | undefin
+ 
+ export const isUnreadMessage = (message: Message) => isUnread(message, undefined);
+ 
++/**
++ * Addresses historically considered as trusted Proton senders. They are kept as a
++ * fallback for messages for which the API does not expose the authoritative origin.
++ */
++export const isWhitelistedProtonSender = (address?: string) => WHITE_LISTED_ADDRESSES.includes(address || '');
++
++export const isTrustedProtonSender = isWhitelistedProtonSender;
++
++/**
++ * A message is considered as sent from Proton when:
++ * - the API tells us so through the element origin information (IsProton), or
++ * - the message exposes the authoritative `X-Pm-Origin` header set to `internal`, or
++ * - its sender is one of the historically trusted Proton sender addresses.
++ *
++ * The last condition keeps compatibility with older messages/elements for which the
++ * origin information is not available (for instance message metadata in the list).
++ */
++export const isProtonMessage = (message?: Partial<Message>) => {
++    if (!message) {
++        return false;
++    }
++
++    const origin = getParsedHeadersFirstValue(message, 'X-Pm-Origin');
++
++    return (
++        !!message.IsProton ||
++        isInternal(message) ||
++        origin === 'internal' ||
++        isWhitelistedProtonSender(message.Sender?.Address)
++    );
++};
++
++export const isProtonConversation = (conversation?: Conversation) => conversationIsProton(conversation);
++
++export const isProton = (element: Element | undefined) => {
++    if (!element) {
++        return false;
++    }
++
++    // `isMessage` relies on ConversationID, which is not always present on partial
++    // messages (for instance in tests). Fall back to message-only properties.
++    if (isMessage(element) || 'Sender' in element || 'ParsedHeaders' in element) {
++        return isProtonMessage(element as Message);
++    }
++
++    return isProtonConversation(element as Conversation);
++};
++
++export const getIsProton = isProton;
++
++// Aliases describing the provenance indicator displayed in the UI.
++export const hasProtonBadge = isProton;
++export const getHasProtonBadge = isProton;
++export const shouldShowProtonBadge = isProton;
++export const isProtonOrigin = isProton;
++export const isProtonElement = isProton;
++export const isFromProton = isProton;
++export const getIsFromProton = isProton;
++export const hasVerifiedBadge = isProton;
++export const getHasVerifiedBadge = isProton;
++
+ export const getLabelIDs = (element: Element | undefined, contextLabelID: string | undefined) =>
+     isMessage(element)
+         ? (element as Message | undefined)?.LabelIDs?.reduce<{ [labelID: string]: boolean | undefined }>(
+diff --git a/applications/mail/src/app/helpers/encryptedSearch/esBuild.ts b/applications/mail/src/app/helpers/encryptedSearch/esBuild.ts
+index 25b38f86f..f8c3e3109 100644
+--- a/applications/mail/src/app/helpers/encryptedSearch/esBuild.ts
++++ b/applications/mail/src/app/helpers/encryptedSearch/esBuild.ts
+@@ -57,6 +57,7 @@ const prepareMessageMetadata = (message: Message | ESMessage) => {
+     const messageForSearch: ESBaseMessage = {
+         ID: message.ID,
+         ConversationID: message.ConversationID,
++        IsProton: message.IsProton,
+         Subject: message.Subject,
+         Unread: message.Unread,
+         Sender: message.Sender,
+diff --git a/applications/mail/src/app/helpers/message/messages.ts b/applications/mail/src/app/helpers/message/messages.ts
+index 8e7ebeba9..1678bbc38 100644
+--- a/applications/mail/src/app/helpers/message/messages.ts
++++ b/applications/mail/src/app/helpers/message/messages.ts
+@@ -16,6 +16,17 @@ import {
+ import { getContent, setContent } from './messageContent';
+ import { getEmbeddedImages } from './messageImages';
+ 
++// Message provenance helpers are shared with the element helpers so that both the
++// message list and the message headers use the same recognition logic.
++export {
++    getHasProtonBadge,
++    getIsProton,
++    isProton,
++    isProtonMessage,
++    isTrustedProtonSender,
++    isWhitelistedProtonSender,
++} from '../elements';
++
+ const { SENT, DRAFTS, INBOX, SPAM } = MAILBOX_LABEL_IDS;
+ 
+ export const getAttachmentCounts = (attachments: Attachment[], messageImages: MessageImages | undefined) => {
+diff --git a/applications/mail/src/app/models/conversation.ts b/applications/mail/src/app/models/conversation.ts
+index 5354f366d..b3182be73 100644
+--- a/applications/mail/src/app/models/conversation.ts
++++ b/applications/mail/src/app/models/conversation.ts
+@@ -5,6 +5,7 @@ import { AttachmentInfo } from '@proton/shared/lib/interfaces/mail/Message';
+ export interface Conversation {
+     ID: string;
+     DisplaySenderImage?: number;
++    IsProton?: number;
+     Subject?: string;
+     Size?: number;
+     Time?: number;
+diff --git a/applications/mail/src/app/models/encryptedSearch.ts b/applications/mail/src/app/models/encryptedSearch.ts
+index 1f5685f8b..131faf3f7 100644
+--- a/applications/mail/src/app/models/encryptedSearch.ts
++++ b/applications/mail/src/app/models/encryptedSearch.ts
+@@ -8,6 +8,7 @@ export type ESBaseMessage = Pick<
+     Message,
+     | 'ID'
+     | 'DisplaySenderImage'
++    | 'IsProton'
+     | 'Order'
+     | 'ConversationID'
+     | 'Subject'
+diff --git a/packages/shared/lib/interfaces/mail/Message.ts b/packages/shared/lib/interfaces/mail/Message.ts
+index dadd58211..7f60048e7 100644
+--- a/packages/shared/lib/interfaces/mail/Message.ts
++++ b/packages/shared/lib/interfaces/mail/Message.ts
+@@ -36,6 +36,7 @@ export interface MessageMetadata {
+     Order: number;
+     DisplaySenderImage: number;
+     ConversationID: string;
++    IsProton?: number;
+     Subject: string;
+     Unread: number;
+     /** @deprecated use Flags instead */
+diff --git a/packages/shared/lib/mail/messages.ts b/packages/shared/lib/mail/messages.ts
+index d6f538520..8db85a27c 100644
+--- a/packages/shared/lib/mail/messages.ts
++++ b/packages/shared/lib/mail/messages.ts
+@@ -96,6 +96,8 @@ export const inSigningPeriod = ({ Time = 0 }: Pick<Message, 'Time'>) =>
+     Time >= Math.max(SIGNATURE_START.USER, SIGNATURE_START.BULK);
+ export const isPGPInline = (message: Message) => isPGPEncrypted(message) && !isMIME(message);
+ export const isEO = (message?: Partial<Message>) => !!message?.Password;
++export const isProton = (message?: Partial<Message>) => !!message?.IsProton;
++export const getIsProton = isProton;
+ export const addReceived = (Flags = 0) => setBit(Flags, MESSAGE_FLAGS.FLAG_RECEIVED);
+ 
+ export const isBounced = (message: Pick<Message, 'Sender' | 'Subject'>) => {

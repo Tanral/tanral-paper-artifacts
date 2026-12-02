@@ -1,0 +1,139 @@
+diff --git a/dirty_equals/__init__.py b/dirty_equals/__init__.py
+index ba8214e..57b16c5 100644
+--- a/dirty_equals/__init__.py
++++ b/dirty_equals/__init__.py
+@@ -18,7 +18,7 @@ from ._numeric import (
+     IsPositiveFloat,
+     IsPositiveInt,
+ )
+-from ._other import FunctionCheck, IsJson, IsUUID
++from ._other import FunctionCheck, IsEmail, IsHash, IsJson, IsUUID
+ from ._sequence import Contains, HasLen, IsList, IsListOrTuple, IsTuple
+ from ._strings import IsAnyStr, IsBytes, IsStr
+ 
+@@ -67,6 +67,8 @@ __all__ = (
+     'IsInstance',
+     # other
+     'FunctionCheck',
++    'IsEmail',
++    'IsHash',
+     'IsJson',
+     'IsUUID',
+     # strings
+diff --git a/dirty_equals/_other.py b/dirty_equals/_other.py
+index b2b8379..d73e671 100644
+--- a/dirty_equals/_other.py
++++ b/dirty_equals/_other.py
+@@ -1,5 +1,6 @@
+ import json
+-from typing import Any, Callable, TypeVar, overload
++import re
++from typing import Any, Callable, Optional, TypeVar, overload
+ from uuid import UUID
+ 
+ from ._base import DirtyEquals
+@@ -51,6 +52,104 @@ class IsUUID(DirtyEquals[UUID]):
+             return True
+ 
+ 
++class IsEmail(DirtyEquals[str]):
++    """
++    A class that checks if a value is a valid email address, optionally checking the domain.
++    """
++
++    def __init__(self, domain: Optional[str] = None):
++        """
++        Args:
++            domain: The domain to check, if omitted, any domain is accepted.
++
++        ```py title="IsEmail"
++        from dirty_equals import IsEmail
++
++        assert 'foo@bar.com' == IsEmail
++        assert 'foo@example.com' == IsEmail(domain='example.com')
++        assert 'foo@example.com' != IsEmail(domain='bar.com')
++        ```
++        """
++        self.domain = domain
++        super().__init__(domain or plain_repr('*'))
++
++    def equals(self, other: Any) -> bool:
++        if isinstance(other, (str, bytes)):
++            if isinstance(other, bytes):
++                try:
++                    other = other.decode('utf-8')
++                except UnicodeDecodeError:
++                    return False
++
++            match = re.fullmatch(r'^([^@]+)@([^@]+\.[^@]+)$', other)
++            if not match:
++                return False
++
++            if self.domain:
++                _, domain_part = match.groups()
++                return domain_part == self.domain
++            else:
++                return True
++        else:
++            return False
++
++
++class IsHash(DirtyEquals[str]):
++    """
++    A class that checks if a value is a valid cryptographic hash for a given algorithm.
++    """
++
++    _hash_lengths = {
++        'md5': 32,
++        'sha1': 40,
++        'sha224': 56,
++        'sha256': 64,
++        'sha384': 96,
++        'sha512': 128,
++    }
++
++    def __init__(self, algorithm: str):
++        """
++        Args:
++            algorithm: The hash algorithm to check. Supported algorithms are:
++                'md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha512'.
++
++        ```py title="IsHash"
++        from dirty_equals import IsHash
++
++        assert 'd41d8cd98f00b204e9800998ecf8427e' == IsHash('md5')
++        assert 'D41D8CD98F00B204E9800998ECF8427E' == IsHash('md5')
++        assert b'd41d8cd98f00b204e9800998ecf8427e' == IsHash('md5')
++        assert 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' == IsHash('sha256')
++        assert 'not a hash' != IsHash('md5')
++        ```
++        """
++        self.algorithm = algorithm
++        try:
++            self.expected_length = self._hash_lengths[algorithm.lower()]
++        except KeyError:
++            raise ValueError(
++                f'Unsupported algorithm: {algorithm!r}, '
++                f'must be one of: {", ".join(repr(k) for k in self._hash_lengths.keys())}'
++            )
++        super().__init__(algorithm)
++
++    def equals(self, other: Any) -> bool:
++        if isinstance(other, (str, bytes)):
++            if len(other) != self.expected_length:
++                return False
++
++            if isinstance(other, bytes):
++                try:
++                    other = other.decode('utf-8')
++                except UnicodeDecodeError:
++                    return False
++
++            return all(c in '0123456789abcdefABCDEF' for c in other)
++        else:
++            return False
++
++
+ AnyJson = object
+ JsonType = TypeVar('JsonType', AnyJson, Any)
+ 

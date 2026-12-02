@@ -1,0 +1,62 @@
+diff --git a/openlibrary/core/imports.py b/openlibrary/core/imports.py
+index 25383ef2b7..8b37cc0538 100644
+--- a/openlibrary/core/imports.py
++++ b/openlibrary/core/imports.py
+@@ -116,6 +116,20 @@ class ImportItem(web.storage):
+         if result:
+             return ImportItem(result[0])
+ 
++    @staticmethod
++    def promote_staged(batch_id=None):
++        """Promote staged import items to pending.
++
++        :param batch_id: if supplied, only promote items belonging to this batch
++        :return: the database update result
++        """
++        data: dict[str, Any] = {}
++        where = "status='staged'"
++        if batch_id is not None:
++            data['batch_id'] = batch_id
++            where += " AND batch_id=$batch_id"
++        return db.update("import_item", where=where, vars=data, status="pending")
++
+     def set_status(self, status, error=None, ol_key=None):
+         id_ = self.ia_id or f"{self.batch_id}:{self.id}"
+         logger.info("set-status %s - %s %s %s", id_, status, error, ol_key)
+diff --git a/scripts/providers/isbndb.py b/scripts/providers/isbndb.py
+new file mode 100644
+index 0000000000..b1713f8df4
+--- /dev/null
++++ b/scripts/providers/isbndb.py
+@@ -0,0 +1,31 @@
++import json
++import logging
++from typing import Final
++
++logger = logging.getLogger(__name__)
++
++NONBOOK: Final = [
++    'dvd',
++    'dvd-rom',
++    'cd',
++    'cd-rom',
++    'cassette',
++    'sheet music',
++    'audio',
++]
++
++
++def get_line(line: bytes) -> dict | None:
++    """Decode a single ISBNdb JSON line into a dictionary."""
++    try:
++        return json.loads(line)
++    except (json.JSONDecodeError, UnicodeDecodeError) as e:
++        logger.info(f"json decoding failed for: {line!r}: {e!r}")
++        return None
++
++
++def is_nonbook(binding: str, nonbooks: list[str]) -> bool:
++    """Return whether any word in a binding is a non-book format."""
++    words = binding.split(" ")
++    normalized_nonbooks = {nonbook.casefold() for nonbook in nonbooks}
++    return any(word.casefold() in normalized_nonbooks for word in words)

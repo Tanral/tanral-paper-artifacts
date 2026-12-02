@@ -1,0 +1,113 @@
+diff --git a/mux.go b/mux.go
+index 56fa4d2..b549a72 100644
+--- a/mux.go
++++ b/mux.go
+@@ -127,7 +127,7 @@ func (mx *Mux) Handle(pattern string, handler http.Handler) {
+ // HandleFunc adds the route `pattern` that matches any http method to
+ // execute the `handlerFn` http.HandlerFunc.
+ func (mx *Mux) HandleFunc(pattern string, handlerFn http.HandlerFunc) {
+-	mx.handle(mALL, pattern, handlerFn)
++	mx.Handle(pattern, handlerFn)
+ }
+ 
+ // Method adds the route `pattern` that matches `method` http method to
+@@ -365,7 +365,7 @@ func (mx *Mux) Middlewares() Middlewares {
+ // Note: the *Context state is updated during execution, so manage
+ // the state carefully or make a NewRouteContext().
+ func (mx *Mux) Match(rctx *Context, method, path string) bool {
+-	m, ok := methodMap[method]
++	m, ok := methodMap[strings.ToUpper(method)]
+ 	if !ok {
+ 		return false
+ 	}
+@@ -446,7 +446,7 @@ func (mx *Mux) routeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	if rctx.RouteMethod == "" {
+ 		rctx.RouteMethod = r.Method
+ 	}
+-	method, ok := methodMap[rctx.RouteMethod]
++	method, ok := methodMap[strings.ToUpper(rctx.RouteMethod)]
+ 	if !ok {
+ 		mx.MethodNotAllowedHandler().ServeHTTP(w, r)
+ 		return
+diff --git a/mux_test.go b/mux_test.go
+index 9190cb5..61d6b37 100644
+--- a/mux_test.go
++++ b/mux_test.go
+@@ -1923,3 +1923,65 @@ func BenchmarkMux(b *testing.B) {
+ 		})
+ 	}
+ }
++
++func TestMethodAliasesAndCaseInsensitivity(t *testing.T) {
++r := NewRouter()
++
++// Test Handle with case-insensitive method and alias
++r.Handle("get /path1", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++w.Write([]byte("get path1"))
++}))
++r.Handle("DEL /path2", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++w.Write([]byte("del path2"))
++}))
++
++// Test HandleFunc with case-insensitive method and alias
++r.HandleFunc("post /path3", func(w http.ResponseWriter, r *http.Request) {
++w.Write([]byte("post path3"))
++})
++r.HandleFunc("Del /path4", func(w http.ResponseWriter, r *http.Request) {
++w.Write([]byte("del path4"))
++})
++
++ts := httptest.NewServer(r)
++defer ts.Close()
++
++tests := []struct {
++method string
++path   string
++want   string
++status int
++}{
++{"GET", "/path1", "get path1", 200},
++{"get", "/path1", "get path1", 200},
++{"DELETE", "/path2", "del path2", 200},
++{"DEL", "/path2", "del path2", 200},
++{"del", "/path2", "del path2", 200},
++{"POST", "/path3", "post path3", 200},
++{"post", "/path3", "post path3", 200},
++{"DELETE", "/path4", "del path4", 200},
++{"DEL", "/path4", "del path4", 200},
++}
++
++for _, tt := range tests {
++req, _ := http.NewRequest(tt.method, ts.URL+tt.path, nil)
++resp, err := http.DefaultClient.Do(req)
++if err != nil {
++t.Fatal(err)
++}
++if resp.StatusCode != tt.status {
++t.Errorf("%s %s: expected status %d, got %d", tt.method, tt.path, tt.status, resp.StatusCode)
++}
++body, err := ioutil.ReadAll(resp.Body)
++if err != nil {
++t.Fatal(err)
++}
++resp.Body.Close()
++if tt.status == 200 {
++got := string(body)
++if got != tt.want {
++t.Errorf("%s %s: expected body %q, got %q", tt.method, tt.path, tt.want, got)
++}
++}
++}
++}
+diff --git a/tree.go b/tree.go
+index c7d3bc5..36ad588 100644
+--- a/tree.go
++++ b/tree.go
+@@ -34,6 +34,7 @@ var mALL = mCONNECT | mDELETE | mGET | mHEAD |
+ var methodMap = map[string]methodTyp{
+ 	http.MethodConnect: mCONNECT,
+ 	http.MethodDelete:  mDELETE,
++	"DEL":              mDELETE,
+ 	http.MethodGet:     mGET,
+ 	http.MethodHead:    mHEAD,
+ 	http.MethodOptions: mOPTIONS,

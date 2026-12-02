@@ -1,0 +1,161 @@
+diff --git a/src/jinja2/loaders.py b/src/jinja2/loaders.py
+index d7d9bd04..6421a461 100644
+--- a/src/jinja2/loaders.py
++++ b/src/jinja2/loaders.py
+@@ -165,26 +165,75 @@ class FileSystemLoader(BaseLoader):
+ 
+         loader = FileSystemLoader(["/override/templates", "/default/templates"])
+ 
++    To control the search order regardless of registration order, paths
++    can be given as ``(path, priority)`` tuples. Higher priority paths
++    are searched first.
++
++    .. code-block:: python
++
++        loader = FileSystemLoader([
++            ("/high/priority/themes", 100),
++            ("/medium/priority/plugins", 50),
++            "/default/templates",
++            ("/low/priority/fallback", -10)
++        ])
++
++    Search paths also support environment variable and user home directory
++    expansion.
++
++    .. code-block:: python
++
++        loader = FileSystemLoader("$HOME/templates")
++        loader = FileSystemLoader("~/app/templates")
++        loader = FileSystemLoader("~/${TEMPLATE_SUBDIR}")
++
+     :param searchpath: A path, or list of paths, to the directory that
+-        contains the templates.
++        contains the templates. A path can also be a ``(path, priority)``
++        tuple.
+     :param encoding: Use this encoding to read the text from template
+         files.
+     :param followlinks: Follow symbolic links in the path.
+ 
+     .. versionchanged:: 2.8
+         Added the ``followlinks`` parameter.
++
++    .. versionadded:: 3.2
++        Added support for priority-based search paths.
++
++    .. versionadded:: 3.2.1
++        Added support for environment variable and user home directory expansion.
+     """
+ 
+     def __init__(
+         self,
+-        searchpath: t.Union[str, os.PathLike, t.Sequence[t.Union[str, os.PathLike]]],
++        searchpath: t.Union[
++            str,
++            os.PathLike,
++            t.Sequence[t.Union[str, os.PathLike, t.Tuple[t.Union[str, os.PathLike], int]]],
++        ],
+         encoding: str = "utf-8",
+         followlinks: bool = False,
+     ) -> None:
+         if not isinstance(searchpath, abc.Iterable) or isinstance(searchpath, str):
+             searchpath = [searchpath]
+ 
+-        self.searchpath = [os.fspath(p) for p in searchpath]
++        # Process paths and priorities
++        processed_paths = []
++        for item in searchpath:
++            if isinstance(item, tuple) and len(item) == 2:
++                path, priority = item
++            else:
++                path, priority = item, 0
++
++            path = os.fspath(path)
++            path = os.path.expandvars(path)
++            path = os.path.expanduser(path)
++            processed_paths.append((path, priority))
++
++        # Sort by priority descending, then maintain original order
++        processed_paths.sort(key=lambda x: x[1], reverse=True)
++
++        self.searchpath = [p for p, _ in processed_paths]
+         self.encoding = encoding
+         self.followlinks = followlinks
+ 
+diff --git a/tests/test_loader_expansion.py b/tests/test_loader_expansion.py
+new file mode 100644
+index 00000000..612e8d99
+--- /dev/null
++++ b/tests/test_loader_expansion.py
+@@ -0,0 +1,72 @@
++
++import os
++import pytest
++from jinja2 import loaders
++
++class TestFileSystemLoaderExpansion:
++    def test_env_var_expansion(self, tmp_path):
++        templates_dir = tmp_path / "templates"
++        templates_dir.mkdir()
++        hello_file = templates_dir / "hello.txt"
++        hello_file.write_text("Hello, World!")
++        
++        os.environ["MY_TEMPLATES"] = str(templates_dir)
++        try:
++            loader = loaders.FileSystemLoader("$MY_TEMPLATES")
++            assert str(templates_dir) in loader.searchpath
++            
++            # Test with braces
++            loader = loaders.FileSystemLoader("${MY_TEMPLATES}")
++            assert str(templates_dir) in loader.searchpath
++        finally:
++            del os.environ["MY_TEMPLATES"]
++
++    def test_user_expansion(self, tmp_path, monkeypatch):
++        templates_dir = tmp_path / "templates"
++        templates_dir.mkdir()
++        
++        monkeypatch.setenv("HOME", str(tmp_path))
++        # expanduser uses the real home directory or HOME env var depending on OS
++        # On many systems, it uses the password database. 
++        # Using monkeypatch on HOME should work for os.path.expanduser("~/...") on many platforms.
++        
++        loader = loaders.FileSystemLoader("~/templates")
++        expanded_path = os.path.expanduser("~/templates")
++        assert expanded_path in loader.searchpath
++        if os.name != 'nt': # expanduser usually respects HOME on non-Windows
++             assert expanded_path == str(templates_dir)
++
++    def test_combined_expansion(self, tmp_path, monkeypatch):
++        templates_dir = tmp_path / "templates"
++        templates_dir.mkdir()
++        
++        monkeypatch.setenv("HOME", str(tmp_path))
++        monkeypatch.setenv("SUBDIR", "templates")
++        
++        loader = loaders.FileSystemLoader("~/${SUBDIR}")
++        expanded_path = os.path.expanduser(os.path.expandvars("~/${SUBDIR}"))
++        assert expanded_path in loader.searchpath
++        if os.name != 'nt':
++            assert expanded_path == str(templates_dir)
++
++    def test_priority_with_expansion(self, monkeypatch):
++        monkeypatch.setenv("TEMPLATES_1", "/tmp/path1")
++        monkeypatch.setenv("TEMPLATES_2", "/tmp/path2")
++        loader = loaders.FileSystemLoader([
++            ("$TEMPLATES_1", 100),
++            ("$TEMPLATES_2", 200)
++        ])
++        # Path2 should come first because of higher priority
++        assert loader.searchpath == ["/tmp/path2", "/tmp/path1"]
++
++    def test_pathlike_expansion(self, tmp_path):
++        from pathlib import Path
++        templates_dir = tmp_path / "templates"
++        templates_dir.mkdir()
++        os.environ["MY_TEMPLATES"] = str(templates_dir)
++        try:
++            loader = loaders.FileSystemLoader(Path("$MY_TEMPLATES"))
++            assert str(templates_dir) in loader.searchpath
++        finally:
++            del os.environ["MY_TEMPLATES"]
++

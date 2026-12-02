@@ -1,0 +1,37 @@
+diff --git a/lib/ansible/_internal/_yaml/_constructor.py b/lib/ansible/_internal/_yaml/_constructor.py
+index dd72d37de32..90f6e26fbd3 100644
+--- a/lib/ansible/_internal/_yaml/_constructor.py
++++ b/lib/ansible/_internal/_yaml/_constructor.py
+@@ -4,7 +4,7 @@ import abc
+ import copy
+ import typing as t
+ 
+-from yaml import Node
++from yaml import Node, ScalarNode
+ from yaml.constructor import SafeConstructor
+ from yaml.resolver import BaseResolver
+ 
+@@ -149,6 +149,15 @@ class AnsibleInstrumentedConstructor(_BaseConstructor):
+         yield data
+         data.extend(self.construct_sequence(node))
+ 
++    def construct_yaml_vault(self, node: Node) -> EncryptedString:
++        # Preserve the ciphertext exactly as written, without resolving or otherwise transforming the scalar.
++        # This keeps encrypted values usable for inspection without enabling behavior-changing tags or templating trust.
++        if not isinstance(node, ScalarNode) or t.cast(BaseResolver, self).resolve(ScalarNode, node.value, (True, False)) != 'tag:yaml.org,2002:str':
++            raise AnsibleConstructorError(problem=f"the {node.tag!r} tag requires a string value", problem_mark=node.start_mark)
++
++        # Encrypted values are never trusted for templating; `EncryptedString` also enforces this when tags are copied.
++        return AnsibleTagHelper.tag(EncryptedString(ciphertext=node.value), self._node_position_info(node))
++
+     def _resolve_and_construct_object(self, node):
+         # use a copied node to avoid mutating existing node and tripping the recursion check in construct_object
+         copied_node = copy.copy(node)
+@@ -179,6 +188,7 @@ class AnsibleInstrumentedConstructor(_BaseConstructor):
+             'tag:yaml.org,2002:set': cls.construct_yaml_set,
+             'tag:yaml.org,2002:str': cls.construct_yaml_str,
+             'tag:yaml.org,2002:timestamp': cls.construct_yaml_timestamp,
++            '!vault': cls.construct_yaml_vault,
+         }
+ 
+         for tag, constructor in constructors.items():

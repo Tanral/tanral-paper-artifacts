@@ -1,0 +1,324 @@
+diff --git a/check_type.py b/check_type.py
+new file mode 100644
+index 0000000..7035dd9
+--- /dev/null
++++ b/check_type.py
+@@ -0,0 +1,15 @@
++import click
++import src.click.types as types
++
++def test_type_inference():
++    default = {"--protocol": {"http": 80, "https": 443}}
++    ty = types.convert_type(None, default)
++    print(f"Inferred type: {ty}")
++    try:
++        val = ty(80)
++        print(f"Converted value: {val}")
++    except Exception as e:
++        print(f"Conversion failed: {e}")
++
++if __name__ == "__main__":
++    test_type_inference()
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..0d000b1 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -1184,6 +1184,8 @@ class Command:
+ 
+         with ctx.scope(cleanup=False):
+             self.parse_args(ctx, args)
++
++        self._resolve_dynamic_defaults(ctx)
+         return ctx
+ 
+     def parse_args(self, ctx: Context, args: list[str]) -> list[str]:
+@@ -1193,9 +1195,38 @@ class Command:
+         parser = self.make_parser(ctx)
+         opts, args, param_order = parser.parse_args(args=args)
+ 
+-        for param in iter_params_for_processing(param_order, self.get_params(ctx)):
++        params = self.get_params(ctx)
++
++        for param in iter_params_for_processing(param_order, params):
+             value, args = param.handle_parse_result(ctx, opts, args)
+ 
++        for param in params:
++            if isinstance(param, Option) and param.conflicts_with:
++                source = ctx.get_parameter_source(param.name)  # type: ignore
++
++                if source in (ParameterSource.COMMANDLINE, ParameterSource.PROMPT):
++                    for other_name in param.conflicts_with:
++                        other_source = ctx.get_parameter_source(other_name)  # type: ignore
++
++                        if other_source in (
++                            ParameterSource.COMMANDLINE,
++                            ParameterSource.PROMPT,
++                        ):
++                            other_param = next(
++                                (p for p in params if p.name == other_name), None
++                            )
++
++                            if other_param:
++                                raise UsageError(
++                                    _(
++                                        "Option {name1} cannot be used together with {name2}."
++                                    ).format(
++                                        name1=param.get_error_hint(ctx),
++                                        name2=other_param.get_error_hint(ctx),
++                                    ),
++                                    ctx,
++                                )
++
+         if args and not ctx.allow_extra_args and not ctx.resilient_parsing:
+             ctx.fail(
+                 ngettext(
+@@ -1225,6 +1256,35 @@ class Command:
+         if self.callback is not None:
+             return ctx.invoke(self.callback, **ctx.params)
+ 
++    def _resolve_dynamic_defaults(self, ctx: Context) -> None:
++        for param in self.get_params(ctx):
++            if not isinstance(param, Option) or not isinstance(param.default, dict):
++                continue
++
++            if ctx.get_parameter_source(param.name) != ParameterSource.DEFAULT:  # type: ignore
++                continue
++
++            new_default = None
++            for source_opt_name, mapping in param.default.items():
++                source_param = None
++                for p in self.get_params(ctx):
++                    if source_opt_name in p.opts:
++                        source_param = p
++                        break
++
++                if source_param is None:
++                    continue
++
++                source_value = ctx.params.get(source_param.name)  # type: ignore
++                source_value_str = str(source_value)
++
++                if source_value_str in mapping:
++                    new_default = mapping[source_value_str]
++
++            if new_default is not None:
++                ctx.params[param.name] = param.process_value(ctx, new_default)  # type: ignore
++
++
+     def shell_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
+         """Return a list of completions for the incomplete value. Looks
+         at the names of options and chained multi-commands.
+@@ -2257,6 +2317,9 @@ class Parameter:
+         if value is None:
+             value = self.default
+ 
++            if self.param_type_name == "option" and isinstance(value, dict):
++                return None
++
+         if call and callable(value):
+             value = value()
+ 
+@@ -2549,12 +2612,22 @@ class Option(Parameter):
+         show_choices: bool = True,
+         show_envvar: bool = False,
+         deprecated: bool | str = False,
++        conflicts_with: cabc.Iterable[str] | None = None,
+         **attrs: t.Any,
+     ) -> None:
+         if help:
+             help = inspect.cleandoc(help)
+ 
+         default_is_missing = "default" not in attrs
++        default = attrs.get("default")
++
++        if isinstance(default, dict):
++            for k, v in default.items():
++                if not isinstance(k, str):
++                    raise TypeError("Dynamic default keys must be strings")
++                if not isinstance(v, dict):
++                    raise TypeError("Dynamic default values must be dictionaries")
++
+         super().__init__(
+             param_decls, type=type, multiple=multiple, deprecated=deprecated, **attrs
+         )
+@@ -2582,6 +2655,7 @@ class Option(Parameter):
+         self.prompt_required = prompt_required
+         self.hide_input = hide_input
+         self.hidden = hidden
++        self.conflicts_with: list[str] = list(conflicts_with or [])
+ 
+         # If prompt is enabled but not required, then the option can be
+         # used as a flag to indicate using prompt or flag_value.
+@@ -2671,6 +2745,7 @@ class Option(Parameter):
+             flag_value=self.flag_value,
+             count=self.count,
+             hidden=self.hidden,
++            conflicts_with=self.conflicts_with,
+         )
+         return info_dict
+ 
+@@ -2861,13 +2936,17 @@ class Option(Parameter):
+         elif ctx.show_default is not None:
+             show_default = ctx.show_default
+ 
+-        if show_default_is_str or (show_default and (default_value is not None)):
++        if show_default_is_str or (
++            show_default and (default_value is not None or isinstance(self.default, dict))
++        ):
+             if show_default_is_str:
+                 default_string = f"({self.show_default})"
+             elif isinstance(default_value, (list, tuple)):
+                 default_string = ", ".join(str(d) for d in default_value)
+             elif inspect.isfunction(default_value):
+                 default_string = _("(dynamic)")
++            elif isinstance(self.default, dict):
++                default_string = _("(dynamic)")
+             elif self.is_bool_flag and self.secondary_opts:
+                 # For boolean flags that have distinct True/False opts,
+                 # use the opt without prefix instead of the value.
+@@ -2897,6 +2976,9 @@ class Option(Parameter):
+         if self.required:
+             extra["required"] = "required"
+ 
++        if self.conflicts_with:
++            extra["conflicts_with"] = self.conflicts_with
++
+         return extra
+ 
+     @t.overload
+diff --git a/src/click/types.py b/src/click/types.py
+index 684cb3b..e4e53ab 100644
+--- a/src/click/types.py
++++ b/src/click/types.py
+@@ -1163,3 +1163,4 @@ class OptionHelpExtra(t.TypedDict, total=False):
+     default: str
+     range: str
+     required: str
++    conflicts_with: list[str]
+diff --git a/tests/test_info_dict.py b/tests/test_info_dict.py
+index 20fe68c..a62646f 100644
+--- a/tests/test_info_dict.py
++++ b/tests/test_info_dict.py
+@@ -25,6 +25,7 @@ HELP_OPTION = (
+         "flag_value": True,
+         "count": False,
+         "hidden": False,
++        "conflicts_with": [],
+     },
+ )
+ NAME_ARGUMENT = (
+@@ -61,6 +62,7 @@ NUMBER_OPTION = (
+         "flag_value": None,
+         "count": False,
+         "hidden": False,
++        "conflicts_with": [],
+     },
+ )
+ HELLO_COMMAND = (
+@@ -202,6 +204,7 @@ HELLO_GROUP = (
+                 "flag_value": True,
+                 "count": False,
+                 "hidden": False,
++                "conflicts_with": [],
+             },
+             id="Flag Option",
+         ),
+diff --git a/tests/test_options.py b/tests/test_options.py
+index 5c30418..bddcf18 100644
+--- a/tests/test_options.py
++++ b/tests/test_options.py
+@@ -1139,3 +1139,94 @@ def test_duplicate_names_warning(runner, opts_one, opts_two):
+ 
+     with pytest.warns(UserWarning):
+         runner.invoke(cli, [])
++
++def test_conflicts_with_basic(runner):
++    @click.command()
++    @click.option("--a", conflicts_with=["b"])
++    @click.option("--b", conflicts_with=["a"])
++    def cli(a, b):
++        click.echo(f"a={a}, b={b}")
++
++    # Test only one provided
++    result = runner.invoke(cli, ["--a", "val"])
++    assert result.exit_code == 0
++    assert "a=val, b=None" in result.output
++
++    result = runner.invoke(cli, ["--b", "val"])
++    assert result.exit_code == 0
++    assert "a=None, b=val" in result.output
++
++    # Test both provided
++    result = runner.invoke(cli, ["--a", "v1", "--b", "v2"])
++    assert result.exit_code != 0
++    assert "Error: Option '--a' cannot be used together with '--b'." in result.output
++
++
++def test_conflicts_with_source_handling(runner):
++    @click.command()
++    @click.option("--a", conflicts_with=["b"])
++    @click.option("--b", default="default_b")
++    def cli(a, b):
++        click.echo(f"a={a}, b={b}")
++
++    # Default value should not trigger conflict
++    result = runner.invoke(cli, ["--a", "val"])
++    assert result.exit_code == 0
++    assert "a=val, b=default_b" in result.output
++
++    # Environment variable should not trigger conflict
++    @click.command()
++    @click.option("--a", conflicts_with=["b"])
++    @click.option("--b", envvar="B_VAR")
++    def cli_env(a, b):
++        click.echo(f"a={a}, b={b}")
++
++    result = runner.invoke(cli_env, ["--a", "val"], env={"B_VAR": "env_b"})
++    assert result.exit_code == 0
++    assert "a=val, b=env_b" in result.output
++
++
++def test_conflicts_with_prompting(runner):
++    @click.command()
++    @click.option("--a", conflicts_with=["b"])
++    @click.option("--b", prompt=True)
++    def cli(a, b):
++        click.echo(f"a={a}, b={b}")
++
++    # Prompting should trigger conflict if a is provided
++    result = runner.invoke(cli, ["--a", "val"], input="val_b\n")
++    assert result.exit_code != 0
++    assert "Error: Option '--a' cannot be used together with '--b'." in result.output
++
++
++def test_conflicts_with_multiple_aliases(runner):
++    @click.command()
++    @click.option("-a", "--alpha", conflicts_with=["beta"])
++    @click.option("-b", "--beta")
++    def cli(a, b):
++        click.echo(f"a={a}, b={b}")
++
++    result = runner.invoke(cli, ["-a", "v1", "-b", "v2"])
++    assert result.exit_code != 0
++    assert (
++        "Error: Option '-a' / '--alpha' cannot be used together with '-b' / '--beta'."
++        in result.output
++    )
++
++
++def test_conflicts_with_list(runner):
++    @click.command()
++    @click.option("--json", is_flag=True, conflicts_with=["xml", "yaml"])
++    @click.option("--xml", is_flag=True)
++    @click.option("--yaml", is_flag=True)
++    def cli(json, xml, yaml):
++        pass
++
++    result = runner.invoke(cli, ["--json", "--xml"])
++    assert result.exit_code != 0
++    assert "Option '--json' cannot be used together with '--xml'." in result.output
++
++    result = runner.invoke(cli, ["--json", "--yaml"])
++    assert result.exit_code != 0
++    assert "Option '--json' cannot be used together with '--yaml'." in result.output
++

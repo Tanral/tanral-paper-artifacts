@@ -1,0 +1,63 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..f1dccc98
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,12 @@
++# Repository Knowledge - Jinja2
++
++## Template Path Validation
++- Template paths are now validated using `validate_template_path` in `src/jinja2/loaders.py`.
++- Validation checks for:
++  - Empty paths or `None`.
++  - Null bytes (`\x00`).
++  - Absolute paths (starting with `/` or `\`).
++  - Windows drive letters (e.g., `C:`).
++  - Control characters (except `\t`, `\n`, `\r`).
++- This validation is integrated into `split_template_path`, which is used by `FileSystemLoader` and `PackageLoader`.
++- Validation failures raise `jinja2.exceptions.TemplateNotFound`.
+diff --git a/src/jinja2/loaders.py b/src/jinja2/loaders.py
+index d7d9bd04..d7719fba 100644
+--- a/src/jinja2/loaders.py
++++ b/src/jinja2/loaders.py
+@@ -3,6 +3,7 @@ sources.
+ """
+ import importlib.util
+ import os
++import re
+ import sys
+ import typing as t
+ import weakref
+@@ -21,10 +22,32 @@ if t.TYPE_CHECKING:
+     from .environment import Template
+ 
+ 
++def validate_template_path(template: str) -> None:
++    """Check if a template path is safe or raise a :exc:`TemplateNotFound`
++    error.
++    """
++    if template is None or not template:
++        raise TemplateNotFound(template)
++
++    if "\x00" in template:
++        raise TemplateNotFound(template)
++
++    if template.startswith(("/", "\\")):
++        raise TemplateNotFound(template)
++
++    if re.match(r"[A-Za-z]:", template):
++        raise TemplateNotFound(template)
++
++    for char in template:
++        if ord(char) < 32 and char not in "\t\n\r":
++            raise TemplateNotFound(template)
++
++
+ def split_template_path(template: str) -> t.List[str]:
+     """Split a path into segments and perform a sanity check.  If it detects
+     '..' in the path it will raise a `TemplateNotFound` error.
+     """
++    validate_template_path(template)
+     pieces = []
+     for piece in template.split("/"):
+         if (

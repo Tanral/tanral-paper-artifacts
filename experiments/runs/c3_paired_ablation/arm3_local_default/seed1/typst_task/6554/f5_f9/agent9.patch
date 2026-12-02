@@ -1,0 +1,132 @@
+diff --git a/crates/typst/src/foundations/str.rs b/crates/typst/src/foundations/str.rs
+index d90b6f206..dbdc1d505 100644
+--- a/crates/typst/src/foundations/str.rs
++++ b/crates/typst/src/foundations/str.rs
+@@ -176,26 +176,71 @@ impl Str {
+         self.0.len()
+     }
+ 
+-    /// Extracts the first grapheme cluster of the string.
+-    /// Fails with an error if the string is empty.
++    /// Extracts the first grapheme clusters of the string.
++    /// Fails with an error if the string is empty and no count is given, or
++    /// if the count is out of bounds.
+     #[func]
+-    pub fn first(&self) -> StrResult<Str> {
+-        self.0
+-            .graphemes(true)
+-            .next()
+-            .map(Into::into)
+-            .ok_or_else(string_is_empty)
++    pub fn first(
++        &self,
++        /// Characters that should be removed from the start before selection.
++        #[named]
++        strip: Option<Str>,
++        /// Number of characters to return as an array. If omitted, returns a single string.
++        #[named]
++        count: Option<usize>,
++    ) -> StrResult<Value> {
++        let mut s = self.0.as_str();
++        if let Some(strip) = &strip {
++            s = s.trim_start_matches(|c| strip.as_str().contains(c));
++        }
++        let mut graphemes = s.graphemes(true);
++        if let Some(count) = count {
++            let mut result = Vec::with_capacity(count);
++            for _ in 0..count {
++                result.push(
++                    graphemes
++                        .next()
++                        .ok_or_else(|| out_of_bounds(count as i64, s.len()))?
++                        .into_value(),
++                );
++            }
++            return Ok(Value::Array(result.into_iter().collect()));
++        }
++        graphemes.next().map(|s| s.into_value()).ok_or_else(string_is_empty)
+     }
+ 
+-    /// Extracts the last grapheme cluster of the string.
+-    /// Fails with an error if the string is empty.
++    /// Extracts the last grapheme clusters of the string.
++    /// Fails with an error if the string is empty and no count is given, or
++    /// if the count is out of bounds.
+     #[func]
+-    pub fn last(&self) -> StrResult<Str> {
+-        self.0
+-            .graphemes(true)
+-            .next_back()
+-            .map(Into::into)
+-            .ok_or_else(string_is_empty)
++    pub fn last(
++        &self,
++        /// Characters that should be removed from the end before selection.
++        #[named]
++        strip: Option<Str>,
++        /// Number of characters to return as an array. If omitted, returns a single string.
++        #[named]
++        count: Option<usize>,
++    ) -> StrResult<Value> {
++        let mut s = self.0.as_str();
++        if let Some(strip) = &strip {
++            s = s.trim_end_matches(|c| strip.as_str().contains(c));
++        }
++        let mut graphemes = s.graphemes(true);
++        if let Some(count) = count {
++            let mut result = Vec::with_capacity(count);
++            for _ in 0..count {
++                result.push(
++                    graphemes
++                        .next_back()
++                        .ok_or_else(|| out_of_bounds(count as i64, s.len()))?
++                        .into_value(),
++                );
++            }
++            result.reverse();
++            return Ok(Value::Array(result.into_iter().collect()));
++        }
++        graphemes.next_back().map(|s| s.into_value()).ok_or_else(string_is_empty)
+     }
+ 
+     /// Extracts the first grapheme cluster after the specified index. Returns
+diff --git a/tests/suite/foundations/str.typ b/tests/suite/foundations/str.typ
+index 56756416d..d63688d55 100644
+--- a/tests/suite/foundations/str.typ
++++ b/tests/suite/foundations/str.typ
+@@ -105,6 +105,35 @@
+ // Error: 2-11 string is empty
+ #"".last()
+ 
++--- string-first-and-last-with-count ---
++#test("hello".first(count: 3), ("h", "e", "l"))
++#test("hello".last(count: 2), ("l", "o"))
++#test("hello".first(count: 1), ("h",))
++#test("🌍👋🎉".first(count: 2), ("🌍", "👋"))
++
++
++--- string-first-and-last-with-strip ---
++#test("--foo".first(strip: "- "), "f")
++#test("bar!!".last(strip: "!?"), "r")
++#test("[item]".first(strip: "["), "i")
++#test("--foo--".first(strip: "-"), "f")
++#test("--foo--".last(strip: "-"), "o")
++#test("--foo".first(strip: "- ", count: 3), ("f", "o", "o"))
++#test("bar!!".last(strip: "!?", count: 3), ("b", "a", "r"))
++
++--- string-first-strip-empty ---
++// Error: 2-26 string is empty
++#"--".first(strip: "-")
++
++--- string-last-strip-empty ---
++// Error: 2-25 string is empty
++#"--".last(strip: "-")
++
++--- string-first-out-of-bounds ---
++// Error: 2-26 string index out of bounds (index: 10, len: 5)
++#"hello".first(count: 10)
++
++
+ --- string-at ---
+ // Test the `at` method.
+ #test("Hello".at(1), "e")
