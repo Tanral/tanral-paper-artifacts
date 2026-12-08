@@ -4,10 +4,12 @@
 
 **Manuscript**: *Tanral: A Cloud Control Plane for Coordinating Coding Agents Across Harnesses*  
 (`Tanral：面向跨工具链编码智能体的云端协同控制面`)  
+- Author: **Zidan Zhu** ([ORCID: `0009-0000-6891-574X`](https://orcid.org/0009-0000-6891-574X) · `zidan.zhu@uairi.org`)  
+- Official Affiliation: **Universal Artificial Intelligence Research Institute Inc** (`Ringgold ID: 862690` · `ISNI: 0000 0005 3244 5976` / `0000000532445976`)  
 - Full English arXiv Preprint PDF: [`manuscripts/tanral-preprint-en-v1.9.pdf`](manuscripts/tanral-preprint-en-v1.9.pdf)  
 - Full Chinese Preprint Markdown: [`manuscripts/tanral-preprint-zh-v1.9.md`](manuscripts/tanral-preprint-zh-v1.9.md)  
 - Publication-Grade Vector Figures (6 × PDF-1.4 / SVG + build scripts): [`figures/`](figures/)  
-- Public Artifact Repository: `https://github.com/zhihz/tanral-paper-artifacts`  
+- Public Artifact Repository: `https://github.com/Tanral/tanral-paper-artifacts`  
 - Permanent Zenodo Archive (Concept DOI, always latest): `https://doi.org/10.5281/zenodo.24735363`
 
 > **Immediate Public Data Availability (Zero Request Wall)**:  
