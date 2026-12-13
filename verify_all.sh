@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-command, 100% offline verification for the Tanral Research Artifact (Release v1.1.2).
+# One-command, 100% offline verification for the Tanral Research Artifact (Release v1.1.3).
 # Runs with zero network access, zero credentials, and zero third-party packages.
 set -euo pipefail
 
@@ -42,7 +42,8 @@ python3 experiments/grade_serial_uncommitted_sensitivity.py --summary-only
 python3 experiments/grade_n3_individual_patches.py --summary-only
 
 echo ""
-echo "=== [5/9] Checking Archived Microbenchmark & Local Resilience Samples ==="
+echo "=== [5/9] Checking Archived Microbenchmark, Resilience & OS SIGSTOP Fencing JSONs ==="
+# Note: validates archived JSON outputs without requiring the closed-source offline server binary.
 python3 - <<'PY'
 import json
 d = json.load(open("experiments/bench_control_plane_results.json", encoding="utf-8"))
@@ -86,5 +87,5 @@ python3 tla/audit_server_logs.py
 
 echo ""
 echo "========================================================================="
-echo "ALL 9 RELEASE v1.1.2 OFFLINE VERIFICATION CHECKS PASSED (810 RUNS)!"
+echo "ALL 9 RELEASE v1.1.3 OFFLINE VERIFICATION CHECKS PASSED (810 RUNS)!"
 echo "========================================================================="
