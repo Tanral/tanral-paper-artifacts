@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""Offline TLA+ trace validator across all archived Tanral 2.5.2 (offline) execution logs.
+"""Offline server-log invariant auditor across ALL archived Tanral 2.5.2 (offline) snapshots.
 
-Checks concrete server-side `tanral_snapshot.json` event timelines across all 7 controlled
-and ablation cohorts (178 traces, 2,419 server events) against the core invariants of
+Audits all 269 concrete `tanral_snapshot.json` event timelines across all 11 archived
+self-hosted cohorts (3,920 server events) against state-level invariants derived from
 `tla/TanralCoreProtocol.tla`:
-  1. Monotonic project revision across ordered events
-  2. SafetyAcyclicWaitFor: every `start_wait`, `wait_need`, and `gate_partner_open` edge
-     u -> v satisfies seq[v] < seq[u]
-  3. SafetyFencing: zero accepted `done` or `converged` writes for any task after
-     `lease_expired` or `abandoned`
-  4. FinishConverge commit consistency: every `converged` event pulling delivered peer(s)
+  1. Monotonic project revision across ordered server events
+  2. Acyclic wait-for order: every `start_wait`, `wait_need`, and `gate_partner_open`
+     edge u -> v satisfies seq[v] < seq[u]
+  3. FinishConverge commit consistency: every `converged` event pulling delivered peer(s)
      records the exact matching commit SHA of its pulled peer(s)
+  4. No post-expiry/post-abandonment writes recorded in archived server logs (note: the 5
+     `lease_expired` events in archived LLM runs stem from SIGKILLed containers, so active
+     stale-write fencing is exercised separately in the local SIGSTOP/SIGCONT and N=3
+     crash-fencing suites rather than by these 5 dead-process logs).
+
+Note: This script audits concrete server event logs against state-level invariants; it is
+NOT a full TLA+ state-machine Next-relation trace replay.
 """
 from __future__ import annotations
 
@@ -20,36 +25,24 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 RUNS = ROOT / "experiments" / "runs"
 
-COHORTS = (
-    "phase2_c1_deepseek30",
-    "phase2_v21_factorial",
-    "phase2_v26_confirmatory",
-    "phase2_wan_europe_8",
-    "phase2_crash_takeover",
-    "phase2_n3_pilot",
-    "c3_paired_ablation",
-)
 
-
-def validate_all() -> dict:
-    snaps: list[tuple[str, Path]] = []
-    for cohort in COHORTS:
-        cdir = RUNS / cohort
-        if cdir.exists():
-            for sp in sorted(cdir.rglob("tanral_snapshot.json")):
-                snaps.append((cohort, sp))
+def audit_all() -> dict:
+    snaps = sorted(RUNS.rglob("tanral_snapshot.json"))
 
     total_events = 0
     rev_violations = 0
     sw_edges = wn_edges = po_edges = 0
     acyclic_violations = 0
-    fencing_violations = 0
+    post_close_write_violations = 0
     lease_expired_tasks = 0
     pf_enforced = po_enforced = 0
     conv_total = conv_with_pulled = conv_sha_match = conv_no_pulled = 0
     by_cohort: dict[str, int] = {}
 
-    for cohort, sp in snaps:
+    for sp in snaps:
+        cohort = sp.relative_to(RUNS).parts[0]
+        if cohort.startswith("phase2_dryrun"):
+            continue
         by_cohort[cohort] = by_cohort.get(cohort, 0) + 1
         d = json.loads(sp.read_text(encoding="utf-8"))
         tasks = {t["id"]: t for t in d.get("tasks", [])}
@@ -82,7 +75,7 @@ def validate_all() -> dict:
                     closed.add(tid)
             elif kind in ("done", "converged"):
                 if tid in closed:
-                    fencing_violations += 1
+                    post_close_write_violations += 1
                 if kind == "converged":
                     conv_total += 1
                     pulled = det.get("pulled") or []
@@ -120,9 +113,10 @@ def validate_all() -> dict:
                         if not (tseq(b) < tseq(tid)):
                             acyclic_violations += 1
 
-    summary = {
-        "traces_validated": len(snaps),
-        "by_cohort": by_cohort,
+    return {
+        "snapshots_audited": sum(by_cohort.values()),
+        "cohorts_count": len(by_cohort),
+        "by_cohort": dict(sorted(by_cohort.items())),
         "total_events": total_events,
         "monotonic_revision_violations": rev_violations,
         "wait_for_edges_checked": sw_edges + wn_edges + po_edges,
@@ -132,8 +126,8 @@ def validate_all() -> dict:
             "gate_partner_open": po_edges,
         },
         "acyclic_wait_for_violations": acyclic_violations,
-        "fencing_violations": fencing_violations,
-        "lease_expired_tasks": lease_expired_tasks,
+        "post_close_write_violations": post_close_write_violations,
+        "lease_expired_tasks_in_logs": lease_expired_tasks,
         "gate_pull_first_enforced": pf_enforced,
         "gate_partner_open_enforced": po_enforced,
         "converged_events_total": conv_total,
@@ -141,19 +135,23 @@ def validate_all() -> dict:
         "converged_commit_sha_matches": conv_sha_match,
         "converged_after_peer_abandoned_or_expired": conv_no_pulled,
     }
-    return summary
 
 
 def main() -> None:
-    s = validate_all()
+    s = audit_all()
     print(json.dumps(s, indent=2))
-    assert s["traces_validated"] == 178, f"Expected 178 traces, got {s['traces_validated']}"
-    assert s["total_events"] == 2419, f"Expected 2,419 events, got {s['total_events']}"
+    assert s["snapshots_audited"] == 269, f"Expected 269 snapshots, got {s['snapshots_audited']}"
+    assert s["cohorts_count"] == 11, f"Expected 11 cohorts, got {s['cohorts_count']}"
+    assert s["total_events"] == 3920, f"Expected 3,920 events, got {s['total_events']}"
     assert s["monotonic_revision_violations"] == 0
-    assert s["wait_for_edges_checked"] == 330 and s["acyclic_wait_for_violations"] == 0
-    assert s["fencing_violations"] == 0
-    assert s["converged_with_delivered_peers"] == 96 and s["converged_commit_sha_matches"] == 96
-    print("PASS: All 178 real Tanral 2.5.2 (offline) traces (2,419 events, 330 wait-for edges, 96/96 delivered convergences) satisfy TanralCoreProtocol invariants with 0 violations.")
+    assert s["wait_for_edges_checked"] == 481 and s["acyclic_wait_for_violations"] == 0
+    assert s["post_close_write_violations"] == 0
+    assert s["converged_with_delivered_peers"] == 157 and s["converged_commit_sha_matches"] == 157
+    print(
+        "PASS: All 269 archived Tanral 2.5.2 (offline) server snapshots "
+        "(11 cohorts, 3,920 events, 481 wait-for edges, 157/157 delivered convergences) "
+        "satisfy all audited state-level invariants with 0 violations."
+    )
 
 
 if __name__ == "__main__":

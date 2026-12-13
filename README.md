@@ -1,33 +1,33 @@
-# Tanral Research Artifact (`v1.1.1`)
+# Tanral Research Artifact (`v1.1.2`)
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24735363.svg)](https://doi.org/10.5281/zenodo.24735363)
 
 **Manuscript**: *Tanral: A Cloud Control Plane for Coordinating Coding Agents Across Harnesses*  
 - Author: **Zidan Zhu** ([ORCID: `0009-0000-6891-574X`](https://orcid.org/0009-0000-6891-574X) · `zidan.zhu@uairi.org`)  
 - Affiliation: **Universal Artificial Intelligence Research Institute, Inc.** (`Ringgold ID: 862690` · `ISNI: 0000 0005 3244 5976`)  
-- ACM TAAS Review Manuscript PDF (43 pages, 810 runs, $N=3$ Core TLA+ + 178-trace validation): [`manuscripts/tanral-taas-review-v2.6.pdf`](manuscripts/tanral-taas-review-v2.6.pdf)  
+- ACM TAAS Review Manuscript PDF (44 pages, 810 runs, $N=3$ Core TLA+, 10/10 OS `SIGSTOP`/`SIGCONT` fencing, 269-snapshot log audit): [`manuscripts/tanral-taas-review-v2.6.pdf`](manuscripts/tanral-taas-review-v2.6.pdf)  
 - English Preprint PDF (v2.5, 32 pages): [`manuscripts/tanral-preprint-en-v2.5.pdf`](manuscripts/tanral-preprint-en-v2.5.pdf)  
 - Publication-Grade Vector Figures (8 × PDF-1.4 + SVG + build scripts): [`figures/`](figures/)  
 - Public Artifact Repository: `https://github.com/Tanral/tanral-paper-artifacts`  
 - Permanent Zenodo Archive (Concept DOI, always latest): `https://doi.org/10.5281/zenodo.24735363`
 
 > **Immediate Public Data Availability (Zero Request Wall)**:  
-> Release `v1.1.1` archives **all 810 benchmark runs** (`427` online/ablation runs from `v1.0.1` + `383` controlled symmetric, counterbalanced follow-up isolation, container-isolated ParallACT v2, transatlantic WAN, live `SIGKILL`, and $N=3$ runs), **all 126,910 client egress proxy audit logs across 12 batches**, raw microbenchmark and resilience samples, the OpenAPI 3.1 contract, **both TLA+ specifications** (`TanralCoreProtocol.tla` for $N=3$ including the direct 13-state crash-resume convergence boundary, and `TanralAcceptProtocol.tla` for 2 agents) with standalone Python BFS verifiers, **offline trace validation across all 178 real execution traces** (`tla/validate_traces.py`), and zero-dependency offline verification scripts (`./verify_all.sh`, 9/9 checks).  
+> Release `v1.1.2` archives **all 810 benchmark runs** (`427` online/ablation runs from `v1.0.1` + `383` controlled symmetric, counterbalanced follow-up isolation, container-isolated ParallACT v2, transatlantic WAN, live `SIGKILL`, and $N=3$ runs), **all 126,910 client egress proxy audit logs across 12 batches**, raw microbenchmark, local resilience, and real OS `SIGSTOP`/`SIGCONT` fencing results, the OpenAPI 3.1 contract, **both TLA+ specifications** (`TanralCoreProtocol.tla` for $N=3$ including the direct 13-state crash-resume convergence boundary, and `TanralAcceptProtocol.tla` for 2 agents) with standalone Python BFS verifiers, an **offline server-log invariant auditor across all 269 archived snapshots** (`tla/audit_server_logs.py`), and zero-dependency offline verification scripts (`./verify_all.sh`, 9/9 checks).  
 > Only the proprietary server implementation source code is withheld for commercial IP protection (non-commercial read-only access to the local offline server is available to editors and reviewers upon request).
 
 ---
 
 ## Transparency Matrix: What Is Open vs. What Is Not Open
 
-| Component | Status | Exact Scope in Release `v1.1.1` |
+| Component | Status | Exact Scope in Release `v1.1.2` |
 |---|---|---|
 | **Online & paired-ablation recomputation (427 runs)** | **Public** | [`experiments/reproduce_all_tables.py`](experiments/reproduce_all_tables.py) → [`reproduced_tables_v1.9.json`](experiments/reproduced_tables_v1.9.json) (byte-identical recomputation of online Tables, E1/E2/E3, paired `fail-closed` ablation, and 6 online egress logs = `55,583` entries) |
 | **Controlled & follow-up recomputation (383 runs)** | **Public** | [`experiments/analyze_phase2.py`](experiments/analyze_phase2.py) → [`phase2_results_summary.json`](experiments/phase2_results_summary.json) (240-run symmetric 8-arm CooperBench matrix, 60-run counterbalanced `bare_mutex_sync` vs. `Tanral Clean` follow-up isolation cohort, 60-run container-isolated ParallACT v2 rerun, 8-pair transatlantic WAN, 5-pair live `SIGKILL`, 10-run $N=3$ live pilot, and 6 controlled egress logs = `71,327` entries) |
 | **Offline sensitivity & $N=3$ replay audits** | **Public** | [`experiments/grade_serial_uncommitted_sensitivity.py`](experiments/grade_serial_uncommitted_sensitivity.py) ([`serial_uncommitted_sensitivity.json`](experiments/serial_uncommitted_sensitivity.json)) and [`experiments/grade_n3_individual_patches.py`](experiments/grade_n3_individual_patches.py) ([`n3_solo_replay_v25.json`](experiments/n3_solo_replay_v25.json)) |
 | **Raw benchmark outputs, patches & event logs (810 runs)** | **Public** | [`experiments/runs/`](experiments/runs/) (all 15 batch directories totaling `810` runs + `12` egress audit logs totaling `126,910` entries + [`experiments/manifests/`](experiments/manifests/)). Note: in `phase2_*` trajectories, agent terminal outputs inspecting proprietary `/opt/tanral` source files and GCP project IDs are redacted to `[REDACTED]` while preserving all event counts, patches, and grading artifacts intact. |
-| **Loopback microbenchmarks & resilience suites** | **Public** | [`experiments/bench_control_plane_results.json`](experiments/bench_control_plane_results.json) (400 samples) and [`experiments/bench_resilience_n3_results.json`](experiments/bench_resilience_n3_results.json) (10/10 WAL restarts, 20/20 scripted $N=3$ checks, 5/5 security checks) |
+| **Loopback microbenchmarks, resilience & fencing suites** | **Public** | [`experiments/bench_control_plane_results.json`](experiments/bench_control_plane_results.json) (400 samples), [`experiments/bench_resilience_n3_results.json`](experiments/bench_resilience_n3_results.json) (10/10 WAL restarts, 20/20 scripted $N=3$ checks, 5/5 security checks), and [`experiments/bench_sigstop_fencing_results.json`](experiments/bench_sigstop_fencing_results.json) (10/10 real OS `SIGSTOP`/`SIGCONT` process-pause stale-write fencing trials returning HTTP 409) |
 | **Protocol wire contracts & OpenAPI 3.1 schema** | **Public** | [`contracts/schema.mjs`](contracts/schema.mjs) & [`contracts/openapi.mjs`](contracts/openapi.mjs) (`21` endpoints, enums, payload validation) |
-| **TLA+ specs, BFS verifiers & 178-trace validator** | **Public** | [`tla/TanralCoreProtocol.tla`](tla/TanralCoreProtocol.tla) ($N=3$ core protocol modeling Algorithms 1–2, 7 `.cfg` files including 13-state [`CoreAblation5_CrashStrongConvergence.cfg`](tla/CoreAblation5_CrashStrongConvergence.cfg), [`tla/verify_core_bfs.py`](tla/verify_core_bfs.py)), [`tla/TanralAcceptProtocol.tla`](tla/TanralAcceptProtocol.tla) (2-agent companion `Accept` & minimal 6-state crash-resume counterexample, 7 `.cfg` files, [`tla/verify_tla_bfs.py`](tla/verify_tla_bfs.py)), and [`tla/validate_traces.py`](tla/validate_traces.py) (replays all 178 real execution traces / 2,419 server events / 330 wait-for edges / 96/96 delivered convergences with 0 violations) |
+| **TLA+ specs, BFS verifiers & 269-snapshot log auditor** | **Public** | [`tla/TanralCoreProtocol.tla`](tla/TanralCoreProtocol.tla) ($N=3$ core protocol modeling Algorithms 1–2, 7 `.cfg` files including 13-state [`CoreAblation5_CrashStrongConvergence.cfg`](tla/CoreAblation5_CrashStrongConvergence.cfg), [`tla/verify_core_bfs.py`](tla/verify_core_bfs.py)), [`tla/TanralAcceptProtocol.tla`](tla/TanralAcceptProtocol.tla) (2-agent companion `Accept` & minimal 6-state crash-resume counterexample, 7 `.cfg` files, [`tla/verify_tla_bfs.py`](tla/verify_tla_bfs.py)), and [`tla/audit_server_logs.py`](tla/audit_server_logs.py) (audits state-level invariants across all 269 archived server snapshots / 11 cohorts / 3,920 server events / 481 wait-for edges / 157/157 delivered convergences with 0 violations) |
 | **Benchmark harness & bare-mutex reference server** | **Public** | [`experiments/bare_mutex_server.py`](experiments/bare_mutex_server.py), [`experiments/run_paper_c1.py`](experiments/run_paper_c1.py), [`experiments/run_e1e2_gcp.py`](experiments/run_e1e2_gcp.py), [`experiments/paper_egress_proxy.py`](experiments/paper_egress_proxy.py) |
 | **`Tanral 2.5.6 (online)` & `Tanral 2.5.2 (offline)` server source** | **Closed** | Server implementation source code and Decision Engine vendor/model name are proprietary. Non-commercial read-only access to the local offline server is available to editors and reviewers upon request. |
 
@@ -58,10 +58,10 @@ python3 experiments/grade_n3_individual_patches.py --summary-only
 # 4. Generate and inspect the OpenAPI 3.1.0 wire-protocol contract
 node contracts/openapi.mjs > /tmp/tanral_openapi.json
 
-# 5. Verify both TLA+ specs via standalone Python BFS & validate all 178 real traces
+# 5. Verify both TLA+ specs via standalone Python BFS & audit all 269 archived server snapshots
 python3 tla/verify_core_bfs.py
 python3 tla/verify_tla_bfs.py
-python3 tla/validate_traces.py
+python3 tla/audit_server_logs.py
 
 # 6. (Optional, requires Java + tla2tools.jar from https://github.com/tlaplus/tlaplus/releases) Run official TLC
 java -cp tla2tools.jar tlc2.TLC -cleanup -workers 2 -config tla/CoreN3_NoCrash.cfg tla/TanralCoreProtocol.tla

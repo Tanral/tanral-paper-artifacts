@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-command, 100% offline verification for the Tanral Research Artifact (Release v1.1.1).
+# One-command, 100% offline verification for the Tanral Research Artifact (Release v1.1.2).
 # Runs with zero network access, zero credentials, and zero third-party packages.
 set -euo pipefail
 
@@ -55,7 +55,9 @@ r = json.load(open("experiments/bench_resilience_n3_results.json", encoding="utf
 assert r["server_sigkill_wal_recovery"]["trials_passed"] == 10
 assert r["n3_healthy_chain"]["trials_passed"] == 10
 assert r["n3_middle_agent_crash"]["trials_passed"] == 10
-print("PASS: All 7 microbenchmark arrays and 35 local resilience/security checks verified.")
+sf = json.load(open("experiments/bench_sigstop_fencing_results.json", encoding="utf-8"))["sigstop_sigcont_fencing"]
+assert sf["trials_passed"] == 10 and sf["stale_heartbeat_fenced_409"] == 10 and sf["stale_done_fenced_409"] == 10 and sf["zero_stale_state_mutations"] == 10
+print(f"PASS: All 7 microbenchmark arrays, 35 local resilience/security checks, and 10/10 OS SIGSTOP/SIGCONT fencing trials (wakeup p50={sf['post_expiry_wakeup_ms']['p50_ms']} ms) verified.")
 PY
 
 echo ""
@@ -79,10 +81,10 @@ echo "=== [8/9] Verifying Companion 2-Agent Accept TLA+ Spec & 6-State Counterex
 python3 tla/verify_tla_bfs.py
 
 echo ""
-echo "=== [9/9] Validating 178 Real Execution Traces Against TanralCoreProtocol Invariants ==="
-python3 tla/validate_traces.py
+echo "=== [9/9] Auditing State-Level Invariants Across All 269 Archived Server Snapshots ==="
+python3 tla/audit_server_logs.py
 
 echo ""
 echo "========================================================================="
-echo "ALL 9 RELEASE v1.1.1 OFFLINE VERIFICATION CHECKS PASSED (810 RUNS)!"
+echo "ALL 9 RELEASE v1.1.2 OFFLINE VERIFICATION CHECKS PASSED (810 RUNS)!"
 echo "========================================================================="
