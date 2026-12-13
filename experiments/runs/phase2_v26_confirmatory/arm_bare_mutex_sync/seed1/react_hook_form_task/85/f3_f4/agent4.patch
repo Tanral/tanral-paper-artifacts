@@ -1,0 +1,346 @@
+diff --git a/reports/api-extractor.md b/reports/api-extractor.md
+index c32a3198..6b2a7306 100644
+--- a/reports/api-extractor.md
++++ b/reports/api-extractor.md
+@@ -43,6 +43,7 @@ export type Control<TFieldValues extends FieldValues = FieldValues, TContext = a
+         mount: boolean;
+         action: boolean;
+         watch: boolean;
++        isDebouncingValues: boolean;
+     };
+     _reset: UseFormReset<TFieldValues>;
+     _options: UseFormProps<TFieldValues, TContext>;
+@@ -685,6 +686,7 @@ export type UseFormProps<TFieldValues extends FieldValues = FieldValues, TContex
+     values: TFieldValues;
+     errors: FieldErrors<TFieldValues>;
+     resetOptions: Parameters<UseFormReset<TFieldValues>>[1];
++    debounceValuesMs: number;
+     resolver: Resolver<TFieldValues, TContext>;
+     context: TContext;
+     shouldFocusError: boolean;
+diff --git a/reports/api-extractor.md.api.md b/reports/api-extractor.md.api.md
+index 5eb98699..a4b95c25 100644
+--- a/reports/api-extractor.md.api.md
++++ b/reports/api-extractor.md.api.md
+@@ -43,6 +43,7 @@ export type Control<TFieldValues extends FieldValues = FieldValues, TContext = a
+         mount: boolean;
+         action: boolean;
+         watch: boolean;
++        isDebouncingValues: boolean;
+     };
+     _reset: UseFormReset<TFieldValues>;
+     _options: UseFormProps<TFieldValues, TContext>;
+@@ -685,6 +686,7 @@ export type UseFormProps<TFieldValues extends FieldValues = FieldValues, TContex
+     values: TFieldValues;
+     errors: FieldErrors<TFieldValues>;
+     resetOptions: Parameters<UseFormReset<TFieldValues>>[1];
++    debounceValuesMs: number;
+     resolver: Resolver<TFieldValues, TContext>;
+     context: TContext;
+     shouldFocusError: boolean;
+@@ -870,7 +872,7 @@ export type WatchObserver<TFieldValues extends FieldValues> = (value: DeepPartia
+ 
+ // Warnings were encountered during analysis:
+ //
+-// src/types/form.ts:445:3 - (ae-forgotten-export) The symbol "Subscription" needs to be exported by the entry point index.d.ts
++// src/types/form.ts:446:3 - (ae-forgotten-export) The symbol "Subscription" needs to be exported by the entry point index.d.ts
+ 
+ // (No @packageDocumentation comment for this package)
+ 
+diff --git a/src/__tests__/useForm.test.tsx b/src/__tests__/useForm.test.tsx
+index ac26da8b..12ce7ace 100644
+--- a/src/__tests__/useForm.test.tsx
++++ b/src/__tests__/useForm.test.tsx
+@@ -2259,6 +2259,190 @@ describe('useForm', () => {
+     });
+   });
+ 
++  it('should debounce values update when debounceValuesMs is set', () => {
++    type FormValues = {
++      test: string;
++    };
++
++    function App() {
++      const [values, setValues] = React.useState<FormValues>({ test: '' });
++      const { register } = useForm<FormValues>({
++        values,
++        debounceValuesMs: 100,
++      });
++
++      return (
++        <form>
++          <input {...register('test')} />
++          <button type="button" onClick={() => setValues({ test: 'test' })}>
++            update
++          </button>
++        </form>
++      );
++    }
++
++    render(<App />);
++
++    fireEvent.click(screen.getByRole('button', { name: 'update' }));
++
++    expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual('');
++
++    act(() => {
++      jest.advanceTimersByTime(100);
++    });
++
++    expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual(
++      'test',
++    );
++  });
++
++  it('should only apply the latest values when values update rapidly with debounceValuesMs', () => {
++    type FormValues = {
++      test: string;
++    };
++
++    function App() {
++      const [values, setValues] = React.useState<FormValues>({ test: '' });
++      const { register } = useForm<FormValues>({
++        values,
++        debounceValuesMs: 100,
++      });
++
++      return (
++        <form>
++          <input {...register('test')} />
++          <button type="button" onClick={() => setValues({ test: 'first' })}>
++            first
++          </button>
++          <button type="button" onClick={() => setValues({ test: 'second' })}>
++            second
++          </button>
++        </form>
++      );
++    }
++
++    render(<App />);
++
++    fireEvent.click(screen.getByRole('button', { name: 'first' }));
++    act(() => {
++      jest.advanceTimersByTime(50);
++    });
++    fireEvent.click(screen.getByRole('button', { name: 'second' }));
++
++    expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual('');
++
++    act(() => {
++      jest.advanceTimersByTime(100);
++    });
++
++    expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual(
++      'second',
++    );
++  });
++
++  it('should reset values immediately when debounceValuesMs is not set', () => {
++    type FormValues = {
++      test: string;
++    };
++
++    function App() {
++      const [values, setValues] = React.useState<FormValues>({ test: '' });
++      const { register } = useForm<FormValues>({ values });
++
++      return (
++        <form>
++          <input {...register('test')} />
++          <button type="button" onClick={() => setValues({ test: 'test' })}>
++            update
++          </button>
++        </form>
++      );
++    }
++
++    render(<App />);
++
++    fireEvent.click(screen.getByRole('button', { name: 'update' }));
++
++    expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual(
++      'test',
++    );
++  });
++
++  it('should toggle isDebouncingValues while values are debounced', () => {
++    type FormValues = {
++      test: string;
++    };
++
++    function App() {
++      const [values, setValues] = React.useState<FormValues>({ test: '' });
++      const { register, control } = useForm<FormValues>({
++        values,
++        debounceValuesMs: 100,
++      });
++
++      return (
++        <form>
++          <input {...register('test')} />
++          <button type="button" onClick={() => setValues({ test: 'test' })}>
++            update
++          </button>
++          <p>{control._state.isDebouncingValues ? 'debouncing' : 'idle'}</p>
++        </form>
++      );
++    }
++
++    render(<App />);
++
++    expect(screen.getByText('idle')).toBeVisible();
++
++    fireEvent.click(screen.getByRole('button', { name: 'update' }));
++
++    expect(screen.getByText('debouncing')).toBeVisible();
++
++    act(() => {
++      jest.advanceTimersByTime(100);
++    });
++
++    expect(screen.getByText('idle')).toBeVisible();
++    expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual(
++      'test',
++    );
++  });
++
++  it('should clear pending debounce timeout on unmount', () => {
++    type FormValues = {
++      test: string;
++    };
++
++    function App() {
++      const [values, setValues] = React.useState<FormValues>({ test: '' });
++      const { register } = useForm<FormValues>({
++        values,
++        debounceValuesMs: 100,
++      });
++
++      return (
++        <form>
++          <input {...register('test')} />
++          <button type="button" onClick={() => setValues({ test: 'test' })}>
++            update
++          </button>
++        </form>
++      );
++    }
++
++    const { unmount } = render(<App />);
++
++    fireEvent.click(screen.getByRole('button', { name: 'update' }));
++    unmount();
++
++    expect(() =>
++      act(() => {
++        jest.advanceTimersByTime(100);
++      }),
++    ).not.toThrow();
++  });
++
+   it('should disable the entire form inputs', async () => {
+     function App() {
+       const { register } = useForm({
+diff --git a/src/logic/createFormControl.ts b/src/logic/createFormControl.ts
+index fb589b9a..f158fb64 100644
+--- a/src/logic/createFormControl.ts
++++ b/src/logic/createFormControl.ts
+@@ -129,6 +129,7 @@ export function createFormControl<
+     action: false,
+     mount: false,
+     watch: false,
++    isDebouncingValues: false,
+   };
+   let _names: Names = {
+     mount: new Set(),
+diff --git a/src/types/form.ts b/src/types/form.ts
+index c25c1387..7b206c6b 100644
+--- a/src/types/form.ts
++++ b/src/types/form.ts
+@@ -116,6 +116,7 @@ export type UseFormProps<
+   values: TFieldValues;
+   errors: FieldErrors<TFieldValues>;
+   resetOptions: Parameters<UseFormReset<TFieldValues>>[1];
++  debounceValuesMs: number;
+   resolver: Resolver<TFieldValues, TContext>;
+   context: TContext;
+   shouldFocusError: boolean;
+@@ -777,6 +778,7 @@ export type Control<
+     mount: boolean;
+     action: boolean;
+     watch: boolean;
++    isDebouncingValues: boolean;
+   };
+   _reset: UseFormReset<TFieldValues>;
+   _options: UseFormProps<TFieldValues, TContext>;
+diff --git a/src/useForm.ts b/src/useForm.ts
+index 27cc6f29..585f7c96 100644
+--- a/src/useForm.ts
++++ b/src/useForm.ts
+@@ -54,6 +54,9 @@ export function useForm<
+     UseFormReturn<TFieldValues, TContext, TTransformedValues> | undefined
+   >();
+   const _values = React.useRef<typeof props.values>();
++  const _debounceValuesTimeout = React.useRef<ReturnType<
++    typeof setTimeout
++  > | null>(null);
+   const [formState, updateFormState] = React.useState<FormState<TFieldValues>>({
+     isDirty: false,
+     isValidating: false,
+@@ -118,14 +121,51 @@ export function useForm<
+   }, [control, formState.isDirty]);
+ 
+   React.useEffect(() => {
++    const clearDebounceValuesTimeout = () => {
++      if (_debounceValuesTimeout.current) {
++        clearTimeout(_debounceValuesTimeout.current);
++        _debounceValuesTimeout.current = null;
++        control._state.isDebouncingValues = false;
++      }
++    };
++
+     if (props.values && !deepEqual(props.values, _values.current)) {
+-      control._reset(props.values, control._options.resetOptions);
+-      _values.current = props.values;
+-      updateFormState((state) => ({ ...state }));
++      if (props.debounceValuesMs && props.debounceValuesMs > 0) {
++        clearDebounceValuesTimeout();
++
++        control._state.isDebouncingValues = true;
++
++        _debounceValuesTimeout.current = setTimeout(() => {
++          control._state.isDebouncingValues = false;
++          control._reset(
++            control._options.values,
++            control._options.resetOptions,
++          );
++          _values.current = control._options.values;
++          updateFormState((state) => ({ ...state }));
++        }, props.debounceValuesMs);
++      } else {
++        clearDebounceValuesTimeout();
++
++        control._reset(props.values, control._options.resetOptions);
++        _values.current = props.values;
++        updateFormState((state) => ({ ...state }));
++      }
+     } else {
++      clearDebounceValuesTimeout();
++
+       control._resetDefaultValues();
+     }
+-  }, [props.values, control]);
++  }, [props.values, props.debounceValuesMs, control]);
++
++  React.useEffect(
++    () => () => {
++      if (_debounceValuesTimeout.current) {
++        clearTimeout(_debounceValuesTimeout.current);
++      }
++    },
++    [],
++  );
+ 
+   React.useEffect(() => {
+     if (props.errors) {

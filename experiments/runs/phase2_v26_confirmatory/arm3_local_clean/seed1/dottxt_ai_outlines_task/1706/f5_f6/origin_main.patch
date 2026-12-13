@@ -1,0 +1,167 @@
+diff --git a/outlines/backends/xgrammar.py b/outlines/backends/xgrammar.py
+index fcb1672..d5b5ede 100644
+--- a/outlines/backends/xgrammar.py
++++ b/outlines/backends/xgrammar.py
+@@ -1,6 +1,6 @@
+ """Backend class for XGrammar."""
+ 
+-from typing import TYPE_CHECKING
++from typing import TYPE_CHECKING, Callable, Optional
+ 
+ from outlines.backends.base import BaseBackend
+ from outlines.models import SteerableModel
+@@ -79,7 +79,9 @@ class XGrammarBackend(BaseBackend):
+         self.grammar_compiler = xgr.GrammarCompiler(tokenizer_info)
+ 
+     def get_json_schema_logits_processor(
+-        self, json_schema: str
++        self,
++        json_schema: str,
++        validate_grammar: Optional[Callable[[str], None]] = None,
+     ) -> "LogitsProcessor":
+         """Create a logits processor from a JSON schema.
+ 
+@@ -87,6 +89,9 @@ class XGrammarBackend(BaseBackend):
+         ----------
+         json_schema: str
+             The JSON schema to create a logits processor from.
++        validate_grammar: Optional[Callable[[str], None]]
++            Optional callable to validate the grammar before compilation.
++            Should raise an exception if validation fails.
+ 
+         Returns
+         -------
+@@ -94,18 +99,27 @@ class XGrammarBackend(BaseBackend):
+             The logits processor to use to constrain the generation.
+ 
+         """
++        if validate_grammar is not None:
++            validate_grammar(json_schema)
+         compiled_grammar = self.grammar_compiler.compile_json_schema(
+             json_schema
+         )
+         return XGrammarLogitsProcessor(compiled_grammar)
+ 
+-    def get_regex_logits_processor(self, regex: str) -> "LogitsProcessor":
++    def get_regex_logits_processor(
++        self,
++        regex: str,
++        validate_grammar: Optional[Callable[[str], None]] = None,
++    ) -> "LogitsProcessor":
+         """Create a logits processor from a regex.
+ 
+         Parameters
+         ----------
+         regex: str
+             The regex to create a logits processor from.
++        validate_grammar: Optional[Callable[[str], None]]
++            Optional callable to validate the grammar before compilation.
++            Should raise an exception if validation fails.
+ 
+         Returns
+         -------
+@@ -113,16 +127,25 @@ class XGrammarBackend(BaseBackend):
+             The logits processor to use to constrain the generation.
+ 
+         """
++        if validate_grammar is not None:
++            validate_grammar(regex)
+         compiled_grammar = self.grammar_compiler.compile_regex(regex)
+         return XGrammarLogitsProcessor(compiled_grammar)
+ 
+-    def get_cfg_logits_processor(self, grammar: str) -> "LogitsProcessor":
++    def get_cfg_logits_processor(
++        self,
++        grammar: str,
++        validate_grammar: Optional[Callable[[str], None]] = None,
++    ) -> "LogitsProcessor":
+         """Create a logits processor from a context-free grammar.
+ 
+         Parameters
+         ----------
+         grammar: str
+             The context-free grammar to create a logits processor from.
++        validate_grammar: Optional[Callable[[str], None]]
++            Optional callable to validate the grammar before compilation.
++            Should raise an exception if validation fails.
+ 
+         Returns
+         -------
+@@ -130,5 +153,7 @@ class XGrammarBackend(BaseBackend):
+             The logits processor to use to constrain the generation.
+ 
+         """
++        if validate_grammar is not None:
++            validate_grammar(grammar)
+         compiled_grammar = self.grammar_compiler.compile_grammar(grammar)
+         return XGrammarLogitsProcessor(compiled_grammar)
+diff --git a/tests/backends/test_xgrammar.py b/tests/backends/test_xgrammar.py
+index 1133b9f..ab4fb8e 100644
+--- a/tests/backends/test_xgrammar.py
++++ b/tests/backends/test_xgrammar.py
+@@ -93,3 +93,65 @@ def test_xgrammar_backend_invalid_model(model_llamacpp):
+         match="The xgrammar backend only supports Transformers models",
+     ):
+         XGrammarBackend(model_llamacpp)
++
++
++def test_xgrammar_backend_validate_grammar(model_transformers, json_schema, regex, cfg):
++    backend = XGrammarBackend(model_transformers)
++    calls = []
++
++    def validator(grammar):
++        calls.append(grammar)
++
++    # json schema
++    processor = backend.get_json_schema_logits_processor(
++        json_schema, validate_grammar=validator
++    )
++    assert isinstance(processor, XGrammarLogitsProcessor)
++    assert calls == [json_schema]
++
++    # regex
++    calls.clear()
++    processor = backend.get_regex_logits_processor(regex, validate_grammar=validator)
++    assert isinstance(processor, XGrammarLogitsProcessor)
++    assert calls == [regex]
++
++    # cfg
++    calls.clear()
++    processor = backend.get_cfg_logits_processor(cfg, validate_grammar=validator)
++    assert isinstance(processor, XGrammarLogitsProcessor)
++    assert calls == [cfg]
++
++
++def test_xgrammar_backend_validate_grammar_raises(model_transformers, json_schema, regex, cfg):
++    backend = XGrammarBackend(model_transformers)
++
++    def failing_validator(grammar):
++        raise ValueError("Invalid grammar")
++
++    with pytest.raises(ValueError, match="Invalid grammar"):
++        backend.get_json_schema_logits_processor(
++            json_schema, validate_grammar=failing_validator
++        )
++
++    with pytest.raises(ValueError, match="Invalid grammar"):
++        backend.get_regex_logits_processor(regex, validate_grammar=failing_validator)
++
++    with pytest.raises(ValueError, match="Invalid grammar"):
++        backend.get_cfg_logits_processor(cfg, validate_grammar=failing_validator)
++
++
++def test_xgrammar_backend_validate_grammar_none(model_transformers, json_schema, regex, cfg):
++    backend = XGrammarBackend(model_transformers)
++
++    assert isinstance(
++        backend.get_json_schema_logits_processor(json_schema, validate_grammar=None),
++        XGrammarLogitsProcessor,
++    )
++    assert isinstance(
++        backend.get_regex_logits_processor(regex, validate_grammar=None),
++        XGrammarLogitsProcessor,
++    )
++    assert isinstance(
++        backend.get_cfg_logits_processor(cfg, validate_grammar=None),
++        XGrammarLogitsProcessor,
++    )

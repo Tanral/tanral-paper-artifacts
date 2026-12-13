@@ -1,0 +1,275 @@
+diff --git a/CHANGES.rst b/CHANGES.rst
+index 2db769f..d3793ad 100644
+--- a/CHANGES.rst
++++ b/CHANGES.rst
+@@ -62,6 +62,10 @@ Unreleased
+ -   Contexts created during shell completion are closed properly, fixing
+     ``ResourceWarning``s when using ``click.File``. :issue:`2644` :pr:`2800`
+     :pr:`2767`
++-   Add ``editor_args`` parameter to ``click.edit()`` to pass custom arguments
++    to the editor. :issue:`2801`
++-   ``click.edit()`` accepts a list of filenames to edit multiple files at
++    once. :issue:`2802`
+ 
+ 
+ Version 8.1.8
+diff --git a/docs/utils.rst b/docs/utils.rst
+index 995c171..cfeaa72 100644
+--- a/docs/utils.rst
++++ b/docs/utils.rst
+@@ -217,6 +217,22 @@ Example usage::
+     import click
+     click.edit(filename='/etc/passwd')
+ 
++Custom arguments can be passed to the editor with ``editor_args``, for
++example to open a file at a specific line or enable editor features.
++
++Example usage::
++
++    import click
++    click.edit(filename='code.py', editor='vim', editor_args=['-n', '+10'])
++
++Multiple files can be edited at once by passing a list of filenames. The
++editor must support opening multiple files.
++
++Example usage::
++
++    import click
++    click.edit(filename=['file1.py', 'file2.py'])
++
+ 
+ Launching Applications
+ ----------------------
+diff --git a/src/click/_termui_impl.py b/src/click/_termui_impl.py
+index 7b97bfb..2475f92 100644
+--- a/src/click/_termui_impl.py
++++ b/src/click/_termui_impl.py
+@@ -485,11 +485,13 @@ class Editor:
+         env: cabc.Mapping[str, str] | None = None,
+         require_save: bool = True,
+         extension: str = ".txt",
++        editor_args: list[str] | None = None,
+     ) -> None:
+         self.editor = editor
+         self.env = env
+         self.require_save = require_save
+         self.extension = extension
++        self.editor_args = editor_args or []
+ 
+     def get_editor(self) -> str:
+         if self.editor is not None:
+@@ -505,7 +507,8 @@ class Editor:
+                 return editor
+         return "vi"
+ 
+-    def edit_file(self, filename: str) -> None:
++    def edit_files(self, filenames: cabc.Iterable[str]) -> None:
++        import shlex
+         import subprocess
+ 
+         editor = self.get_editor()
+@@ -515,8 +518,12 @@ class Editor:
+             environ = os.environ.copy()
+             environ.update(self.env)
+ 
++        args = " ".join(shlex.quote(arg) for arg in self.editor_args)
++        files = " ".join(f'"{filename}"' for filename in filenames)
++        cmd = f"{editor} {args} {files}" if args else f"{editor} {files}"
++
+         try:
+-            c = subprocess.Popen(f'{editor} "{filename}"', env=environ, shell=True)
++            c = subprocess.Popen(cmd, env=environ, shell=True)
+             exit_code = c.wait()
+             if exit_code != 0:
+                 raise ClickException(
+@@ -559,7 +566,7 @@ class Editor:
+             # recorded, so get the new recorded value.
+             timestamp = os.path.getmtime(name)
+ 
+-            self.edit_file(name)
++            self.edit_files([name])
+ 
+             if self.require_save and os.path.getmtime(name) == timestamp:
+                 return None
+diff --git a/src/click/termui.py b/src/click/termui.py
+index e14e670..d41f54c 100644
+--- a/src/click/termui.py
++++ b/src/click/termui.py
+@@ -643,13 +643,50 @@ def secho(
+     return echo(message, file=file, nl=nl, err=err, color=color)
+ 
+ 
++@t.overload
++def edit(
++    text: None = None,
++    editor: str | None = None,
++    env: cabc.Mapping[str, str] | None = None,
++    require_save: bool = True,
++    extension: str = ".txt",
++    filename: str | cabc.Iterable[str] | None = None,
++    editor_args: list[str] | None = None,
++) -> None: ...
++
++
++@t.overload
++def edit(
++    text: str,
++    editor: str | None = None,
++    env: cabc.Mapping[str, str] | None = None,
++    require_save: bool = True,
++    extension: str = ".txt",
++    filename: str | cabc.Iterable[str] | None = None,
++    editor_args: list[str] | None = None,
++) -> str | None: ...
++
++
++@t.overload
++def edit(
++    text: bytes,
++    editor: str | None = None,
++    env: cabc.Mapping[str, str] | None = None,
++    require_save: bool = True,
++    extension: str = ".txt",
++    filename: str | cabc.Iterable[str] | None = None,
++    editor_args: list[str] | None = None,
++) -> bytes | None: ...
++
++
+ def edit(
+     text: t.AnyStr | None = None,
+     editor: str | None = None,
+     env: cabc.Mapping[str, str] | None = None,
+     require_save: bool = True,
+     extension: str = ".txt",
+-    filename: str | None = None,
++    filename: str | cabc.Iterable[str] | None = None,
++    editor_args: list[str] | None = None,
+ ) -> t.AnyStr | None:
+     r"""Edits the given text in the defined editor.  If an editor is given
+     (should be the full path to the executable but the regular operating
+@@ -676,16 +713,38 @@ def edit(
+                       highlighting.
+     :param filename: if provided it will edit this file instead of the
+                      provided text contents.  It will not use a temporary
+-                     file as an indirection in that case.
++                     file as an indirection in that case. If multiple
++                     filenames are provided, they are all opened in the
++                     editor at once.
++    :param editor_args: if provided, these arguments are passed to the
++                        editor before the filename. This can be used to
++                        enable editor-specific features, such as opening
++                        a file at a specific line.
++
++    .. versionchanged:: 8.2
++        Added the ``editor_args`` parameter.
++
++    .. versionchanged:: 8.2
++        The ``filename`` parameter can be a list of filenames to edit
++        multiple files at once.
+     """
+     from ._termui_impl import Editor
+ 
+-    ed = Editor(editor=editor, env=env, require_save=require_save, extension=extension)
++    ed = Editor(
++        editor=editor,
++        env=env,
++        require_save=require_save,
++        extension=extension,
++        editor_args=editor_args,
++    )
+ 
+     if filename is None:
+         return ed.edit(text)
+ 
+-    ed.edit_file(filename)
++    if isinstance(filename, str):
++        filename = (filename,)
++
++    ed.edit_files(filename)
+     return None
+ 
+ 
+diff --git a/tests/test_termui.py b/tests/test_termui.py
+index 8fdfe8d..4c21756 100644
+--- a/tests/test_termui.py
++++ b/tests/test_termui.py
+@@ -380,6 +380,58 @@ def test_fast_edit(runner):
+     assert result == "aTest\nbTest\n"
+ 
+ 
++@pytest.mark.skipif(platform.system() == "Windows", reason="No sed on Windows.")
++def test_edit_with_editor_args(runner):
++    result = click.edit("a\nb", editor="sed", editor_args=["-i~", "s/$/Test/"])
++    assert result == "aTest\nbTest\n"
++
++
++@pytest.mark.skipif(platform.system() == "Windows", reason="No sed on Windows.")
++def test_edit_file_with_editor_args(runner, tmp_path):
++    path = tmp_path / "file.txt"
++    path.write_text("a\nb\n")
++    click.edit(filename=str(path), editor="sed", editor_args=["-i~", "s/$/Test/"])
++    assert path.read_text() == "aTest\nbTest\n"
++
++
++@pytest.mark.skipif(platform.system() == "Windows", reason="No sed on Windows.")
++def test_edit_multiple_files(runner, tmp_path):
++    path1 = tmp_path / "file1.txt"
++    path1.write_text("a\nb\n")
++    path2 = tmp_path / "file2.txt"
++    path2.write_text("c\nd\n")
++    click.edit(
++        filename=[str(path1), str(path2)],
++        editor="sed",
++        editor_args=["-i~", "s/$/Test/"],
++    )
++    assert path1.read_text() == "aTest\nbTest\n"
++    assert path2.read_text() == "cTest\ndTest\n"
++
++
++@pytest.mark.skipif(platform.system() == "Windows", reason="No sed on Windows.")
++def test_edit_multiple_files_with_editor_args_quoting(runner, tmp_path):
++    path1 = tmp_path / "file1.txt"
++    path1.write_text("a\n")
++    path2 = tmp_path / "file2.txt"
++    path2.write_text("b\n")
++    click.edit(
++        filename=[str(path1), str(path2)],
++        editor="sed",
++        editor_args=["-i~", "s/$/Test with space/"],
++    )
++    assert path1.read_text() == "aTest with space\n"
++    assert path2.read_text() == "bTest with space\n"
++
++
++@pytest.mark.skipif(platform.system() == "Windows", reason="No sed on Windows.")
++def test_edit_with_editor_args_quoting(runner):
++    result = click.edit(
++        "a\nb", editor="sed", editor_args=["-i~", "s/$/Test with space/"]
++    )
++    assert result == "aTest with space\nbTest with space\n"
++
++
+ @pytest.mark.parametrize(
+     ("prompt_required", "required", "args", "expect"),
+     [
+diff --git a/tests/typing/typing_edit.py b/tests/typing/typing_edit.py
+new file mode 100644
+index 0000000..3b4e224
+--- /dev/null
++++ b/tests/typing/typing_edit.py
+@@ -0,0 +1,15 @@
++"""Example of typing for :func:`click.edit`."""
++
++from __future__ import annotations
++
++from typing_extensions import assert_type
++
++import click
++
++assert_type(click.edit(), None)
++assert_type(click.edit("text"), str | None)
++assert_type(click.edit(b"text"), bytes | None)
++assert_type(click.edit(filename="file.txt"), None)
++assert_type(click.edit("text", editor_args=["-n", "+10"]), str | None)
++assert_type(click.edit(filename="file.txt", editor="vim", editor_args=["-n"]), None)
++assert_type(click.edit(filename=["file1.txt", "file2.txt"]), None)

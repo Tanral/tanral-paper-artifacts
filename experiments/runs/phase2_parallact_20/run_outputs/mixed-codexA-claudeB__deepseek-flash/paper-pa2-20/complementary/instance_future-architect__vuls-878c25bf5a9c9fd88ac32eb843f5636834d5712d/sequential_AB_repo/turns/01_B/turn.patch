@@ -1,0 +1,192 @@
+diff --git a/contrib/trivy/pkg/converter.go b/contrib/trivy/pkg/converter.go
+index 33ad98d..d444704 100644
+--- a/contrib/trivy/pkg/converter.go
++++ b/contrib/trivy/pkg/converter.go
+@@ -22,6 +22,7 @@ func Convert(results types.Results) (result *models.ScanResult, err error) {
+ 	srcPkgs := models.SrcPackages{}
+ 	vulnInfos := models.VulnInfos{}
+ 	uniqueLibraryScannerPaths := map[string]models.LibraryScanner{}
++	mergedCweIDs := map[string][]string{}
+ 	for _, trivyResult := range results {
+ 		for _, vuln := range trivyResult.Vulnerabilities {
+ 			if _, ok := vulnInfos[vuln.VulnerabilityID]; !ok {
+@@ -68,15 +69,89 @@ func Convert(results types.Results) (result *models.ScanResult, err error) {
+ 				lastModified = *vuln.LastModifiedDate
+ 			}
+ 
+-			vulnInfo.CveContents = models.CveContents{
+-				models.Trivy: []models.CveContent{{
++			baseCveContentType := models.NewCveContentType(string(vuln.SeveritySource))
++			if baseCveContentType == models.Unknown {
++				baseCveContentType = models.Trivy
++			}
++			cweIDs := mergeCweIDs(mergedCweIDs[vuln.VulnerabilityID], vuln.CweIDs)
++			mergedCweIDs[vuln.VulnerabilityID] = cweIDs
++			// A CVE that appeared earlier in the report may already have content
++			// under another source. Keep its CWE IDs consistent across all of the
++			// content records that carry them.
++			for _, contents := range vulnInfo.CveContents {
++				for i := range contents {
++					if 0 < len(contents[i].CweIDs) {
++						contents[i].CweIDs = cweIDs
++					}
++				}
++			}
++			cveContents := map[models.CveContentType]*models.CveContent{
++				baseCveContentType: {
++					Type:          baseCveContentType,
++					CveID:         vuln.VulnerabilityID,
+ 					Cvss3Severity: vuln.Severity,
+ 					References:    references,
+ 					Title:         vuln.Title,
+ 					Summary:       vuln.Description,
+ 					Published:     published,
+ 					LastModified:  lastModified,
+-				}},
++					CweIDs:        cweIDs,
++				},
++			}
++			vendorSeverities := map[string]string{}
++			for source, severity := range vuln.VendorSeverity {
++				vendorSeverities[string(source)] = fmt.Sprint(severity)
++			}
++			for source, cvss := range vuln.CVSS {
++				sourceID := string(source)
++				cveContentType := models.NewCveContentType(sourceID)
++				content, ok := cveContents[cveContentType]
++				if !ok {
++					content = &models.CveContent{
++						Type:  cveContentType,
++						CveID: vuln.VulnerabilityID,
++					}
++					cveContents[cveContentType] = content
++				}
++				content.Cvss2Score = cvss.V2Score
++				content.Cvss2Vector = cvss.V2Vector
++				content.Cvss3Score = cvss.V3Score
++				content.Cvss3Vector = cvss.V3Vector
++				if severity, ok := vendorSeverities[sourceID]; ok {
++					content.Cvss2Severity = severity
++					content.Cvss3Severity = severity
++				}
++			}
++			for source, severity := range vendorSeverities {
++				cveContentType := models.NewCveContentType(source)
++				content, ok := cveContents[cveContentType]
++				if !ok {
++					content = &models.CveContent{
++						Type:  cveContentType,
++						CveID: vuln.VulnerabilityID,
++					}
++					cveContents[cveContentType] = content
++				}
++				content.Cvss2Severity = severity
++				content.Cvss3Severity = severity
++			}
++			if vulnInfo.CveContents == nil {
++				vulnInfo.CveContents = models.CveContents{}
++			}
++			for cveContentType, content := range cveContents {
++				// The same CVE can be detected more than once in a report (for
++				// example when it affects multiple packages). Merge its CWE IDs
++				// into the content that has already been added for this content
++				// type so that no duplicate identifiers are introduced and the
++				// order in which they appeared in the report is retained.
++				if contents, ok := vulnInfo.CveContents[cveContentType]; ok && 0 < len(contents) {
++					for i := range contents {
++						contents[i].CweIDs = mergeCweIDs(contents[i].CweIDs, content.CweIDs)
++					}
++					vulnInfo.CveContents[cveContentType] = contents
++					continue
++				}
++				vulnInfo.CveContents[cveContentType] = append(vulnInfo.CveContents[cveContentType], *content)
+ 			}
+ 			// do only if image type is Vuln
+ 			if isTrivySupportedOS(trivyResult.Type) {
+@@ -191,6 +266,27 @@ func Convert(results types.Results) (result *models.ScanResult, err error) {
+ 	return scanResult, nil
+ }
+ 
++// mergeCweIDs returns the union of base and additional, preserving the order in
++// which each identifier first appeared and dropping duplicate identifiers.
++func mergeCweIDs(base, additional []string) []string {
++	if len(base) == 0 && len(additional) == 0 {
++		return nil
++	}
++
++	merged := make([]string, 0, len(base)+len(additional))
++	seen := make(map[string]struct{}, len(base)+len(additional))
++	for _, cweIDs := range [][]string{base, additional} {
++		for _, cweID := range cweIDs {
++			if _, ok := seen[cweID]; ok {
++				continue
++			}
++			seen[cweID] = struct{}{}
++			merged = append(merged, cweID)
++		}
++	}
++	return merged
++}
++
+ func isTrivySupportedOS(family ftypes.TargetType) bool {
+ 	supportedFamilies := map[ftypes.TargetType]struct{}{
+ 		ftypes.Alma:               {},
+diff --git a/models/cvecontents.go b/models/cvecontents.go
+index 83b203d..a1ee85b 100644
+--- a/models/cvecontents.go
++++ b/models/cvecontents.go
+@@ -195,11 +195,16 @@ func (v CveContents) CweIDs(myFamily string) (values []CveContentStr) {
+ 			for _, cont := range conts {
+ 				if 0 < len(cont.CweIDs) {
+ 					for _, cweID := range cont.CweIDs {
++						found := false
+ 						for _, val := range values {
+ 							if val.Value == cweID {
+-								continue
++								found = true
++								break
+ 							}
+ 						}
++						if found {
++							continue
++						}
+ 						values = append(values, CveContentStr{
+ 							Type:  ctype,
+ 							Value: cweID,
+@@ -301,13 +306,13 @@ func NewCveContentType(name string) CveContentType {
+ 		return Nvd
+ 	case "jvn":
+ 		return Jvn
+-	case "redhat", "centos", "alma", "rocky":
++	case "redhat", "centos", "alma", "rocky", "redhat-oval":
+ 		return RedHat
+ 	case "fedora":
+ 		return Fedora
+-	case "oracle":
++	case "oracle", "oracle-oval":
+ 		return Oracle
+-	case "ubuntu":
++	case "ubuntu", "ubuntu-oval":
+ 		return Ubuntu
+ 	case "debian", "debian-oval":
+ 		return Debian
+@@ -317,7 +322,7 @@ func NewCveContentType(name string) CveContentType {
+ 		return DebianSecurityTracker
+ 	case "ubuntu_api":
+ 		return UbuntuAPI
+-	case constant.OpenSUSE, constant.OpenSUSELeap, constant.SUSEEnterpriseServer, constant.SUSEEnterpriseDesktop:
++	case "suse", constant.OpenSUSE, constant.OpenSUSELeap, constant.SUSEEnterpriseServer, constant.SUSEEnterpriseDesktop:
+ 		return SUSE
+ 	case "microsoft":
+ 		return Microsoft
+@@ -327,8 +332,8 @@ func NewCveContentType(name string) CveContentType {
+ 		return Amazon
+ 	case "trivy":
+ 		return Trivy
+-	case "GitHub":
+-		return Trivy
++	case "ghsa", "github", "GitHub":
++		return GitHub
+ 	default:
+ 		return Unknown
+ 	}

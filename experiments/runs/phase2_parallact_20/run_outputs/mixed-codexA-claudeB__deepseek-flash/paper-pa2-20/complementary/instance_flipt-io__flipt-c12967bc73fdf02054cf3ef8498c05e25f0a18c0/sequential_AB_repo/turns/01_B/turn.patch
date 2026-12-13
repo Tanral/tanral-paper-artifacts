@@ -1,0 +1,253 @@
+diff --git a/cmd/flipt/main.go b/cmd/flipt/main.go
+index 3a46ca71..eb569384 100644
+--- a/cmd/flipt/main.go
++++ b/cmd/flipt/main.go
+@@ -20,6 +20,7 @@ import (
+ 	"go.flipt.io/flipt/internal/config"
+ 	"go.flipt.io/flipt/internal/info"
+ 	"go.flipt.io/flipt/internal/release"
++	middlewaregrpc "go.flipt.io/flipt/internal/server/middleware/grpc"
+ 	"go.flipt.io/flipt/internal/storage/sql"
+ 	"go.flipt.io/flipt/internal/telemetry"
+ 	"go.uber.org/zap"
+@@ -392,7 +393,10 @@ func initLocalState(cfg *config.Config) error {
+ 
+ // clientConn constructs and configures a client connection to the underlying gRPC server.
+ func clientConn(ctx context.Context, cfg *config.Config) (*grpc.ClientConn, error) {
+-	opts := []grpc.DialOption{grpc.WithBlock()}
++	opts := []grpc.DialOption{
++		grpc.WithBlock(),
++		grpc.WithUnaryInterceptor(middlewaregrpc.UnaryClientInterceptor),
++	}
+ 	switch cfg.Server.Protocol {
+ 	case config.HTTPS:
+ 		creds, err := credentials.NewClientTLSFromFile(cfg.Server.CertFile, "")
+diff --git a/cmd/flipt/server.go b/cmd/flipt/server.go
+index c20f0ae9..a28e9414 100644
+--- a/cmd/flipt/server.go
++++ b/cmd/flipt/server.go
+@@ -6,6 +6,7 @@ import (
+ 
+ 	"go.flipt.io/flipt/internal/config"
+ 	"go.flipt.io/flipt/internal/server"
++	middlewaregrpc "go.flipt.io/flipt/internal/server/middleware/grpc"
+ 	"go.flipt.io/flipt/internal/storage"
+ 	"go.flipt.io/flipt/internal/storage/sql"
+ 	"go.flipt.io/flipt/internal/storage/sql/mysql"
+@@ -55,7 +56,8 @@ func fliptClient(logger *zap.Logger, address, token string) *sdk.Flipt {
+ 		transport = sdkhttp.NewTransport(address)
+ 	case "grpc":
+ 		conn, err := grpc.Dial(addr.Host,
+-			grpc.WithTransportCredentials(insecure.NewCredentials()))
++			grpc.WithTransportCredentials(insecure.NewCredentials()),
++			grpc.WithUnaryInterceptor(middlewaregrpc.UnaryClientInterceptor))
+ 		if err != nil {
+ 			logger.Fatal("failed to dial Flipt", zap.Error(err))
+ 		}
+diff --git a/internal/server/auth/middleware.go b/internal/server/auth/middleware.go
+index c11a60d1..e54477e9 100644
+--- a/internal/server/auth/middleware.go
++++ b/internal/server/auth/middleware.go
+@@ -2,6 +2,7 @@ package auth
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"net/http"
+ 	"strings"
+ 	"time"
+@@ -90,6 +91,10 @@ func UnaryInterceptor(logger *zap.Logger, authenticator Authenticator, o ...cont
+ 			return handler(ctx, req)
+ 		}
+ 
++		if err := ctx.Err(); err != nil {
++			return ctx, status.FromContextError(err).Err()
++		}
++
+ 		md, ok := metadata.FromIncomingContext(ctx)
+ 		if !ok {
+ 			logger.Error("unauthenticated", zap.String("reason", "metadata not found on context"))
+@@ -107,6 +112,14 @@ func UnaryInterceptor(logger *zap.Logger, authenticator Authenticator, o ...cont
+ 
+ 		auth, err := authenticator.GetAuthenticationByClientToken(ctx, clientToken)
+ 		if err != nil {
++			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
++				return ctx, status.FromContextError(err).Err()
++			}
++
++			if cerr := ctx.Err(); cerr != nil {
++				return ctx, status.FromContextError(cerr).Err()
++			}
++
+ 			logger.Error("unauthenticated",
+ 				zap.String("reason", "error retrieving authentication for client token"),
+ 				zap.Error(err))
+diff --git a/internal/server/middleware/grpc/client.go b/internal/server/middleware/grpc/client.go
+new file mode 100644
+index 00000000..a8bf68df
+--- /dev/null
++++ b/internal/server/middleware/grpc/client.go
+@@ -0,0 +1,63 @@
++package grpc_middleware
++
++import (
++	"context"
++
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++)
++
++// UnaryClientInterceptor is a grpc.UnaryClientInterceptor which translates
++// gRPC status errors for canceled and deadline exceeded calls into errors
++// which unwrap to context.Canceled and context.DeadlineExceeded respectively.
++//
++// The returned errors retain the original gRPC status code and message, so
++// callers can still use the status package, while also being able to use
++// errors.Is with the standard context errors. All other errors are returned
++// unchanged.
++func UnaryClientInterceptor(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
++	err := invoker(ctx, method, req, reply, cc, opts...)
++	if err == nil {
++		return nil
++	}
++
++	s, ok := status.FromError(err)
++	if !ok {
++		return err
++	}
++
++	switch s.Code() {
++	case codes.Canceled:
++		return &contextError{ctxErr: context.Canceled, status: s}
++	case codes.DeadlineExceeded:
++		return &contextError{ctxErr: context.DeadlineExceeded, status: s}
++	default:
++		return err
++	}
++}
++
++// ErrorUnaryClientInterceptor is an alias for UnaryClientInterceptor.
++func ErrorUnaryClientInterceptor(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
++	return UnaryClientInterceptor(ctx, method, req, reply, cc, invoker, opts...)
++}
++
++// contextError couples a Go context error with the original gRPC status.
++// It unwraps to the context error while continuing to expose the original
++// gRPC status code and message through GRPCStatus.
++type contextError struct {
++	ctxErr error
++	status *status.Status
++}
++
++func (e *contextError) Error() string {
++	return e.status.Err().Error()
++}
++
++func (e *contextError) Unwrap() error {
++	return e.ctxErr
++}
++
++func (e *contextError) GRPCStatus() *status.Status {
++	return e.status
++}
+diff --git a/internal/server/middleware/grpc/middleware.go b/internal/server/middleware/grpc/middleware.go
+index 2b182c1a..468b5da2 100644
+--- a/internal/server/middleware/grpc/middleware.go
++++ b/internal/server/middleware/grpc/middleware.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"crypto/md5"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"time"
+ 
+@@ -44,6 +45,10 @@ func ErrorUnaryInterceptor(ctx context.Context, req interface{}, _ *grpc.UnarySe
+ 
+ 	metrics.ErrorsTotal.Add(ctx, 1)
+ 
++	if err := ctx.Err(); err != nil {
++		return resp, status.FromContextError(err).Err()
++	}
++
+ 	// given already a *status.Error then forward unchanged
+ 	if _, ok := status.FromError(err); ok {
+ 		return
+@@ -56,6 +61,12 @@ func ErrorUnaryInterceptor(ctx context.Context, req interface{}, _ *grpc.UnarySe
+ 
+ 	code := codes.Internal
+ 	switch {
++	case errors.Is(err, context.Canceled):
++		code = codes.Canceled
++	case errors.Is(err, context.DeadlineExceeded):
++		code = codes.DeadlineExceeded
++	case errs.AsMatch[errs.ErrCanceled](err):
++		code = codes.Canceled
+ 	case errs.AsMatch[errs.ErrNotFound](err):
+ 		code = codes.NotFound
+ 	case errs.AsMatch[errs.ErrInvalid](err),
+diff --git a/sdk/go/grpc/interceptor.go b/sdk/go/grpc/interceptor.go
+new file mode 100644
+index 00000000..a32ff754
+--- /dev/null
++++ b/sdk/go/grpc/interceptor.go
+@@ -0,0 +1,58 @@
++package grpc
++
++import (
++	"context"
++
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	status "google.golang.org/grpc/status"
++)
++
++// UnaryClientInterceptor is a grpc.UnaryClientInterceptor which translates
++// gRPC status errors for canceled and deadline exceeded calls into errors
++// which unwrap to context.Canceled and context.DeadlineExceeded respectively.
++//
++// The returned errors retain the original gRPC status code and message, so
++// callers can still use the status package, while also being able to use
++// errors.Is with the standard context errors. All other errors are returned
++// unchanged.
++func UnaryClientInterceptor(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
++	err := invoker(ctx, method, req, reply, cc, opts...)
++	if err == nil {
++		return nil
++	}
++
++	s, ok := status.FromError(err)
++	if !ok {
++		return err
++	}
++
++	switch s.Code() {
++	case codes.Canceled:
++		return &contextError{ctxErr: context.Canceled, status: s}
++	case codes.DeadlineExceeded:
++		return &contextError{ctxErr: context.DeadlineExceeded, status: s}
++	default:
++		return err
++	}
++}
++
++// contextError couples a Go context error with the original gRPC status.
++// It unwraps to the context error while continuing to expose the original
++// gRPC status code and message through GRPCStatus.
++type contextError struct {
++	ctxErr error
++	status *status.Status
++}
++
++func (e *contextError) Error() string {
++	return e.status.Err().Error()
++}
++
++func (e *contextError) Unwrap() error {
++	return e.ctxErr
++}
++
++func (e *contextError) GRPCStatus() *status.Status {
++	return e.status
++}

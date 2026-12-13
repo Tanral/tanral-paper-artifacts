@@ -1,0 +1,425 @@
+diff --git a/docs/shell-completion.rst b/docs/shell-completion.rst
+index bb69b78..01d6cd4 100644
+--- a/docs/shell-completion.rst
++++ b/docs/shell-completion.rst
+@@ -150,9 +150,43 @@ with the incomplete value.
+         click.echo(os.environ[ev])
+ 
+ 
++Automatic Value Completion
++--------------------------
++
++Options can opt in to context-aware completion with ``auto_complete=True``.
++Click then picks a completion strategy based on the option name and type,
++instead of requiring a custom callback for every option.
++
++.. code-block:: python
++
++    @click.command()
++    @click.option("--user", auto_complete=True)
++    @click.option("--branch", auto_complete=True)
++    @click.option("--file", auto_complete=True)
++    def cli(user, branch, file):
++        ...
++
++The option name is matched against
++:data:`click.types.AUTO_COMPLETE_REGISTRY`, which maps common patterns to
++completion functions:
++
++-   ``user``, ``username``: system usernames.
++-   ``branch``: local and remote git branches, when inside a repository.
++-   ``file``, ``filename``, ``filepath``, ``path``: filesystem paths.
++-   ``dir``, ``directory``: directory paths.
++-   ``env``, ``envvar``, ``environment``: environment variable names.
++
++Types that already provide completions, such as :class:`~click.Choice`,
++:class:`~click.File`, and :class:`~click.Path`, take precedence over the
++name-based lookup. Names that don't match a pattern fall back to the
++type's completion. A ``shell_complete`` callback always takes precedence
++over ``auto_complete``.
++
++.. versionadded:: 8.2
++
++
+ Overriding Value Completion
+ ---------------------------
+-
+ Value completions for a parameter can be customized without a custom
+ type by providing a ``shell_complete`` function. The function is used
+ instead of any completion provided by the type. It is passed 3 keyword
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..df392df 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -2506,8 +2506,16 @@ class Option(Parameter):
+                                context.
+     :param help: the help string.
+     :param hidden: hide this option from help outputs.
++    :param auto_complete: Enable context-aware shell completion. When
++        enabled, the option name and type are analyzed to pick a
++        completion strategy, such as usernames for ``--user``, git
++        branches for ``--branch``, or file paths for ``--file``. A
++        ``shell_complete`` callback still takes precedence.
+     :param attrs: Other command arguments described in :class:`Parameter`.
+ 
++    .. versionchanged:: 8.2
++        Added the ``auto_complete`` parameter.
++
+     .. versionchanged:: 8.2
+         ``envvar`` used with ``flag_value`` will always use the ``flag_value``,
+         previously it would use the value of the environment variable.
+@@ -2549,6 +2557,7 @@ class Option(Parameter):
+         show_choices: bool = True,
+         show_envvar: bool = False,
+         deprecated: bool | str = False,
++        auto_complete: bool = False,
+         **attrs: t.Any,
+     ) -> None:
+         if help:
+@@ -2636,6 +2645,7 @@ class Option(Parameter):
+         self.show_default = show_default
+         self.show_choices = show_choices
+         self.show_envvar = show_envvar
++        self.auto_complete = auto_complete
+ 
+         if __debug__:
+             if deprecated and prompt:
+@@ -2671,6 +2681,7 @@ class Option(Parameter):
+             flag_value=self.flag_value,
+             count=self.count,
+             hidden=self.hidden,
++            auto_complete=getattr(self, "auto_complete", False),
+         )
+         return info_dict
+ 
+@@ -2899,6 +2910,60 @@ class Option(Parameter):
+ 
+         return extra
+ 
++    def _smart_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
++        """Return context-aware completions based on the option name and
++        type. Used by :meth:`shell_complete` when ``auto_complete`` is
++        enabled.
++
++        Types that provide their own completions, such as
++        :class:`~click.Choice`, :class:`~click.File`, and
++        :class:`~click.Path`, take precedence. Otherwise the option name
++        is matched against :data:`click.types.AUTO_COMPLETE_REGISTRY`.
++        Unknown names fall back to the type's completion.
++
++        :param ctx: Invocation context for this command.
++        :param incomplete: Value being completed. May be empty.
++        """
++        if type(self.type).shell_complete is not types.ParamType.shell_complete:
++            return self.type.shell_complete(ctx, self, incomplete)
++
++        name = (self.name or "").lower().replace("-", "_")
++        tokens = name.split("_")
++
++        for pattern, complete in types.AUTO_COMPLETE_REGISTRY.items():
++            # Match whole words, and prefixes of longer words such as
++            # "userid" or "branchname". Short patterns only match exactly
++            # so that names like "dirty" don't trigger "dir" completion.
++            if any(
++                token == pattern or (len(pattern) > 3 and token.startswith(pattern))
++                for token in tokens
++            ):
++                return complete(ctx, self, incomplete)
++
++        return self.type.shell_complete(ctx, self, incomplete)
++
++    def shell_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
++        """Return a list of completions for the incomplete value.
++
++        A ``shell_complete`` callback given during init always takes
++        precedence. Otherwise, if ``auto_complete`` is enabled, smart
++        completion based on the option name and type is used. Finally,
++        the :attr:`type` completion is used.
++
++        :param ctx: Invocation context for this command.
++        :param incomplete: Value being completed. May be empty.
++
++        .. versionchanged:: 8.2
++            Added support for ``auto_complete``.
++        """
++        if self._custom_shell_complete is not None:
++            return super().shell_complete(ctx, incomplete)
++
++        if self.auto_complete:
++            return self._smart_complete(ctx, incomplete)
++
++        return super().shell_complete(ctx, incomplete)
++
+     @t.overload
+     def get_default(
+         self, ctx: Context, call: t.Literal[True] = True
+diff --git a/src/click/types.py b/src/click/types.py
+index 684cb3b..7dfb406 100644
+--- a/src/click/types.py
++++ b/src/click/types.py
+@@ -1158,6 +1158,110 @@ BOOL = BoolParamType()
+ UUID = UUIDParameterType()
+ 
+ 
++def _complete_username(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    """Complete system usernames."""
++    import getpass
++
++    from click.shell_completion import CompletionItem
++
++    try:
++        import pwd
++    except ImportError:
++        # Platforms without the pwd module, such as Windows.
++        user = os.environ.get("USERNAME") or os.environ.get("USER")
++        names = [user] if user else []
++    else:
++        names = [entry.pw_name for entry in pwd.getpwall()]
++
++    try:
++        current = getpass.getuser()
++    except (KeyError, OSError):
++        pass
++    else:
++        if current not in names:
++            names.append(current)
++
++    return [CompletionItem(name) for name in names if name.startswith(incomplete)]
++
++
++def _complete_git_branch(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    """Complete local and remote git branches."""
++    import subprocess
++
++    from click.shell_completion import CompletionItem
++
++    try:
++        result = subprocess.run(
++            ["git", "branch", "-a", "--format=%(refname:short)"],
++            capture_output=True,
++            text=True,
++            check=False,
++        )
++    except OSError:
++        return []
++
++    if result.returncode != 0:
++        return []
++
++    return [
++        CompletionItem(branch)
++        for branch in result.stdout.splitlines()
++        if branch and branch.startswith(incomplete)
++    ]
++
++
++def _complete_envvar(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    """Complete environment variable names."""
++    from click.shell_completion import CompletionItem
++
++    return [CompletionItem(name) for name in os.environ if name.startswith(incomplete)]
++
++
++def _complete_file(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    """Let the shell complete file paths."""
++    from click.shell_completion import CompletionItem
++
++    return [CompletionItem(incomplete, type="file")]
++
++
++def _complete_dir(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    """Let the shell complete directory paths."""
++    from click.shell_completion import CompletionItem
++
++    return [CompletionItem(incomplete, type="dir")]
++
++
++#: Maps common option name patterns to completion functions. Used by
++#: :meth:`click.Option._smart_complete` when ``auto_complete`` is enabled.
++AUTO_COMPLETE_REGISTRY: dict[
++    str, t.Callable[[Context, Parameter, str], list[CompletionItem]]
++] = {
++    "user": _complete_username,
++    "username": _complete_username,
++    "branch": _complete_git_branch,
++    "file": _complete_file,
++    "filename": _complete_file,
++    "filepath": _complete_file,
++    "path": _complete_file,
++    "dir": _complete_dir,
++    "directory": _complete_dir,
++    "directories": _complete_dir,
++    "env": _complete_envvar,
++    "envvar": _complete_envvar,
++    "environment": _complete_envvar,
++}
++
++
+ class OptionHelpExtra(t.TypedDict, total=False):
+     envvars: tuple[str, ...]
+     default: str
+diff --git a/tests/test_info_dict.py b/tests/test_info_dict.py
+index 20fe68c..33c719a 100644
+--- a/tests/test_info_dict.py
++++ b/tests/test_info_dict.py
+@@ -25,6 +25,7 @@ HELP_OPTION = (
+         "flag_value": True,
+         "count": False,
+         "hidden": False,
++        "auto_complete": False,
+     },
+ )
+ NAME_ARGUMENT = (
+@@ -61,6 +62,7 @@ NUMBER_OPTION = (
+         "flag_value": None,
+         "count": False,
+         "hidden": False,
++        "auto_complete": False,
+     },
+ )
+ HELLO_COMMAND = (
+@@ -202,6 +204,7 @@ HELLO_GROUP = (
+                 "flag_value": True,
+                 "count": False,
+                 "hidden": False,
++                "auto_complete": False,
+             },
+             id="Flag Option",
+         ),
+diff --git a/tests/test_shell_completion.py b/tests/test_shell_completion.py
+index fb39486..1b10d10 100644
+--- a/tests/test_shell_completion.py
++++ b/tests/test_shell_completion.py
+@@ -234,6 +234,122 @@ def test_option_custom():
+     assert _get_words(cli, ["a", "b"], "c") == ["C"]
+ 
+ 
++def test_auto_complete_disabled_by_default():
++    cli = Command("cli", params=[Option(["--user"])])
++    assert cli.params[0].auto_complete is False
++    assert _get_words(cli, ["--user"], "") == []
++
++
++def test_auto_complete_username():
++    import getpass
++
++    cli = Command("cli", params=[Option(["--user"], auto_complete=True)])
++    words = _get_words(cli, ["--user"], "")
++    assert getpass.getuser() in words
++    assert _get_words(cli, ["--user"], "no-such-user-xyz") == []
++
++
++def test_auto_complete_envvar(monkeypatch):
++    monkeypatch.setenv("CLICK_AUTO_COMPLETE_TEST", "1")
++    cli = Command("cli", params=[Option(["--env-var"], auto_complete=True)])
++    assert "CLICK_AUTO_COMPLETE_TEST" in _get_words(cli, ["--env-var"], "CLICK_")
++
++
++def test_auto_complete_file():
++    cli = Command("cli", params=[Option(["--file"], auto_complete=True)])
++    completions = _get_completions(cli, ["--file"], "some")
++    assert len(completions) == 1
++    assert completions[0].value == "some"
++    assert completions[0].type == "file"
++
++
++def test_auto_complete_git_branch(tmp_path, monkeypatch):
++    import subprocess
++
++    def git(*args):
++        subprocess.run(
++            ["git", *args],
++            cwd=tmp_path,
++            check=True,
++            capture_output=True,
++        )
++
++    git("init")
++    git(
++        "-c",
++        "user.email=a@b.c",
++        "-c",
++        "user.name=a",
++        "commit",
++        "--allow-empty",
++        "-m",
++        "x",
++    )
++    git("branch", "auto-complete-test-branch")
++    monkeypatch.chdir(tmp_path)
++
++    cli = Command("cli", params=[Option(["--branch"], auto_complete=True)])
++    assert "auto-complete-test-branch" in _get_words(cli, ["--branch"], "auto-")
++
++
++def test_auto_complete_git_branch_outside_repo(tmp_path, monkeypatch):
++    monkeypatch.chdir(tmp_path)
++    cli = Command("cli", params=[Option(["--branch"], auto_complete=True)])
++    assert _get_words(cli, ["--branch"], "") == []
++
++
++def test_auto_complete_custom_callback_wins():
++    def custom(ctx, param, incomplete):
++        return ["custom"]
++
++    cli = Command(
++        "cli",
++        params=[Option(["--user"], auto_complete=True, shell_complete=custom)],
++    )
++    assert _get_words(cli, ["--user"], "") == ["custom"]
++
++
++def test_auto_complete_choice_type_wins():
++    cli = Command(
++        "cli",
++        params=[Option(["--user"], type=Choice(["a", "b"]), auto_complete=True)],
++    )
++    assert _get_words(cli, ["--user"], "") == ["a", "b"]
++
++
++def test_auto_complete_unknown_name_falls_back_to_type():
++    cli = Command(
++        "cli",
++        params=[Option(["--thing"], type=Choice(["a", "b"]), auto_complete=True)],
++    )
++    assert _get_words(cli, ["--thing"], "") == ["a", "b"]
++
++
++def test_auto_complete_compound_names():
++    cli = Command(
++        "cli",
++        params=[
++            Option(["--username"], auto_complete=True),
++            Option(["--filepath"], auto_complete=True),
++            Option(["--directory"], auto_complete=True),
++        ],
++    )
++    assert _get_words(cli, ["--username"], "no-such-user-xyz") == []
++    assert _get_completions(cli, ["--filepath"], "x")[0].type == "file"
++    assert _get_completions(cli, ["--directory"], "x")[0].type == "dir"
++
++
++def test_auto_complete_short_pattern_does_not_match_prefix():
++    cli = Command("cli", params=[Option(["--dirty"], auto_complete=True)])
++    assert _get_words(cli, ["--dirty"], "") == []
++
++
++def test_auto_complete_info_dict():
++    info = Option(["--user"], auto_complete=True).to_info_dict()
++    assert info["auto_complete"] is True
++    assert Option(["--user"]).to_info_dict()["auto_complete"] is False
++
++
+ def test_option_multiple():
+     cli = Command(
+         "type",

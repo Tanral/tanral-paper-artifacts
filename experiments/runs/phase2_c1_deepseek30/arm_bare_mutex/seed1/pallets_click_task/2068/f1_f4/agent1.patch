@@ -1,0 +1,157 @@
+diff --git a/CHANGES.rst b/CHANGES.rst
+index 2db769f..1a96c1e 100644
+--- a/CHANGES.rst
++++ b/CHANGES.rst
+@@ -62,6 +62,9 @@ Unreleased
+ -   Contexts created during shell completion are closed properly, fixing
+     ``ResourceWarning``s when using ``click.File``. :issue:`2644` :pr:`2800`
+     :pr:`2767`
++-   ``click.edit()`` accepts an iterable of filenames for the ``filename``
++    parameter, allowing multiple files to be edited at once in editors that
++    support it. :issue:`2790`
+ 
+ 
+ Version 8.1.8
+diff --git a/src/click/_termui_impl.py b/src/click/_termui_impl.py
+index 7b97bfb..acae344 100644
+--- a/src/click/_termui_impl.py
++++ b/src/click/_termui_impl.py
+@@ -505,7 +505,7 @@ class Editor:
+                 return editor
+         return "vi"
+ 
+-    def edit_file(self, filename: str) -> None:
++    def edit_files(self, filenames: cabc.Iterable[str]) -> None:
+         import subprocess
+ 
+         editor = self.get_editor()
+@@ -515,8 +515,12 @@ class Editor:
+             environ = os.environ.copy()
+             environ.update(self.env)
+ 
++        exc_filename = " ".join(f'"{filename}"' for filename in filenames)
++
+         try:
+-            c = subprocess.Popen(f'{editor} "{filename}"', env=environ, shell=True)
++            c = subprocess.Popen(
++                args=f"{editor} {exc_filename}", env=environ, shell=True
++            )
+             exit_code = c.wait()
+             if exit_code != 0:
+                 raise ClickException(
+@@ -559,7 +563,7 @@ class Editor:
+             # recorded, so get the new recorded value.
+             timestamp = os.path.getmtime(name)
+ 
+-            self.edit_file(name)
++            self.edit_files([name])
+ 
+             if self.require_save and os.path.getmtime(name) == timestamp:
+                 return None
+diff --git a/src/click/termui.py b/src/click/termui.py
+index e14e670..592b89d 100644
+--- a/src/click/termui.py
++++ b/src/click/termui.py
+@@ -643,13 +643,36 @@ def secho(
+     return echo(message, file=file, nl=nl, err=err, color=color)
+ 
+ 
++@t.overload
+ def edit(
+     text: t.AnyStr | None = None,
+     editor: str | None = None,
+     env: cabc.Mapping[str, str] | None = None,
+     require_save: bool = True,
+     extension: str = ".txt",
+-    filename: str | None = None,
++    filename: None = None,
++) -> t.AnyStr | None: ...
++
++
++@t.overload
++def edit(
++    text: t.AnyStr | None = None,
++    editor: str | None = None,
++    env: cabc.Mapping[str, str] | None = None,
++    require_save: bool = True,
++    extension: str = ".txt",
++    *,
++    filename: str | cabc.Iterable[str],
++) -> None: ...
++
++
++def edit(
++    text: t.AnyStr | None = None,
++    editor: str | None = None,
++    env: cabc.Mapping[str, str] | None = None,
++    require_save: bool = True,
++    extension: str = ".txt",
++    filename: str | cabc.Iterable[str] | None = None,
+ ) -> t.AnyStr | None:
+     r"""Edits the given text in the defined editor.  If an editor is given
+     (should be the full path to the executable but the regular operating
+@@ -676,7 +699,13 @@ def edit(
+                       highlighting.
+     :param filename: if provided it will edit this file instead of the
+                      provided text contents.  It will not use a temporary
+-                     file as an indirection in that case.
++                     file as an indirection in that case. If the editor supports
++                     editing multiple files at once, a sequence of files may be
++                     passed as well.
++
++    .. versionchanged:: 8.2
++        An iterable of filenames may be passed to ``filename`` to edit
++        multiple files at once.
+     """
+     from ._termui_impl import Editor
+ 
+@@ -685,7 +714,10 @@ def edit(
+     if filename is None:
+         return ed.edit(text)
+ 
+-    ed.edit_file(filename)
++    if isinstance(filename, str):
++        filename = (filename,)
++
++    ed.edit_files(filenames=filename)
+     return None
+ 
+ 
+diff --git a/tests/test_termui.py b/tests/test_termui.py
+index 8fdfe8d..ac6dccd 100644
+--- a/tests/test_termui.py
++++ b/tests/test_termui.py
+@@ -380,6 +380,33 @@ def test_fast_edit(runner):
+     assert result == "aTest\nbTest\n"
+ 
+ 
++@pytest.mark.skipif(platform.system() == "Windows", reason="No sed on Windows.")
++def test_edit_multiple_files(runner, tmp_path):
++    first = tmp_path / "first.txt"
++    first.write_text("a\nb\n", encoding="utf-8")
++    second = tmp_path / "second.txt"
++    second.write_text("c\nd\n", encoding="utf-8")
++
++    result = click.edit(
++        filename=[str(first), str(second)], editor="sed -i~ 's/$/Test/'"
++    )
++
++    assert result is None
++    assert first.read_text(encoding="utf-8") == "aTest\nbTest\n"
++    assert second.read_text(encoding="utf-8") == "cTest\ndTest\n"
++
++
++@pytest.mark.skipif(platform.system() == "Windows", reason="No sed on Windows.")
++def test_edit_single_filename(runner, tmp_path):
++    path = tmp_path / "single.txt"
++    path.write_text("a\nb\n", encoding="utf-8")
++
++    result = click.edit(filename=str(path), editor="sed -i~ 's/$/Test/'")
++
++    assert result is None
++    assert path.read_text(encoding="utf-8") == "aTest\nbTest\n"
++
++
+ @pytest.mark.parametrize(
+     ("prompt_required", "required", "args", "expect"),
+     [

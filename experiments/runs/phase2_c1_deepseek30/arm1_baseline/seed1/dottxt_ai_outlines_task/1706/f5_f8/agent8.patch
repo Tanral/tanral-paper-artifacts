@@ -1,0 +1,461 @@
+diff --git a/outlines/backends/xgrammar.py b/outlines/backends/xgrammar.py
+index fcb1672d..9f25ff7f 100644
+--- a/outlines/backends/xgrammar.py
++++ b/outlines/backends/xgrammar.py
+@@ -1,5 +1,9 @@
+ """Backend class for XGrammar."""
+ 
++import logging
++import os
++import sys
++import threading
+ from typing import TYPE_CHECKING
+ 
+ from outlines.backends.base import BaseBackend
+@@ -13,6 +17,16 @@ from outlines.processors.base_logits_processor import (
+ if TYPE_CHECKING:
+     from xgrammar.contrib.hf import LogitsProcessor
+ 
++try:
++    import psutil
++except ImportError:  # pragma: no cover
++    psutil = None  # type: ignore
++
++
++logger = logging.getLogger(__name__)
++
++MEMORY_LOG_INTERVAL = 10
++
+ 
+ class XGrammarLogitsProcessor(OutlinesLogitsProcessor):
+     """Logits processor for XGrammar.
+@@ -22,12 +36,15 @@ class XGrammarLogitsProcessor(OutlinesLogitsProcessor):
+ 
+     """
+ 
+-    def __init__(self, compiled_grammar: str):
++    def __init__(self, compiled_grammar: str, track_memory_usage: bool = False):
+         """
+         Parameters
+         ----------
+         compiled_grammar: str
+             The compiled grammar to use to create the logits processor.
++        track_memory_usage: bool
++            Whether to monitor and report the memory usage of the logits
++            processor. Disabled by default to avoid any overhead.
+ 
+         """
+         import xgrammar as xgr
+@@ -35,19 +52,126 @@ class XGrammarLogitsProcessor(OutlinesLogitsProcessor):
+         self.xgr = xgr
+         self.compiled_grammar = compiled_grammar
+         self.xgrammar_logits_processor = None
++        self.track_memory_usage = track_memory_usage
++        self._memory_lock = threading.Lock()
++        self._memory_sum_mb = 0.0
++        self.memory_stats = self._empty_memory_stats()
+         super().__init__("torch")
+ 
++    @staticmethod
++    def _empty_memory_stats() -> dict:
++        """Return the initial memory statistics."""
++        return {
++            "peak_memory_mb": 0.0,
++            "total_calls": 0,
++            "avg_memory_per_call_mb": 0.0,
++            "memory_history": [],
++        }
++
++    def _get_memory_usage(self) -> float:
++        """Return the current memory usage of the process in megabytes.
++
++        Returns
++        -------
++        float
++            The resident memory usage in MB, or 0.0 if it cannot be
++            determined.
++
++        """
++        try:
++            if psutil is not None:
++                return (
++                    psutil.Process(os.getpid()).memory_info().rss
++                    / (1024 * 1024)
++                )
++        except Exception:
++            pass
++
++        try:
++            import resource
++
++            usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
++            # `ru_maxrss` is expressed in bytes on macOS and in kilobytes
++            # on the other platforms.
++            if sys.platform == "darwin":
++                return usage / (1024 * 1024)
++            return usage / 1024
++        except Exception:
++            return 0.0
++
++    def _update_memory_stats(self, memory_mb: float) -> None:
++        """Add a memory measurement to the running statistics.
++
++        Parameters
++        ----------
++        memory_mb: float
++            The memory usage, in MB, measured during the last call.
++
++        """
++        with self._memory_lock:
++            self.memory_stats["total_calls"] += 1
++            self.memory_stats["memory_history"].append(memory_mb)
++            self._memory_sum_mb += memory_mb
++            if memory_mb > self.memory_stats["peak_memory_mb"]:
++                self.memory_stats["peak_memory_mb"] = memory_mb
++            self.memory_stats["avg_memory_per_call_mb"] = (
++                self._memory_sum_mb / self.memory_stats["total_calls"]
++            )
++
++    def get_memory_stats(self) -> dict:
++        """Return the memory usage statistics collected so far.
++
++        Returns
++        -------
++        dict
++            A dictionary with the `peak_memory_mb`, `total_calls`,
++            `avg_memory_per_call_mb` and `memory_history` keys.
++
++        """
++        with self._memory_lock:
++            return {
++                "peak_memory_mb": self.memory_stats["peak_memory_mb"],
++                "total_calls": self.memory_stats["total_calls"],
++                "avg_memory_per_call_mb": self.memory_stats[
++                    "avg_memory_per_call_mb"
++                ],
++                "memory_history": list(self.memory_stats["memory_history"]),
++            }
++
+     def reset(self):
+         """Reset the logits processor for a new generation."""
+         self.xgrammar_logits_processor = None
++        if self.track_memory_usage:
++            with self._memory_lock:
++                self.memory_stats = self._empty_memory_stats()
++                self._memory_sum_mb = 0.0
+ 
+     def process_logits(self, input_ids: TensorType, logits: TensorType) -> TensorType:
+         """Bias the logits."""
++        if self.track_memory_usage:
++            memory_before = self._get_memory_usage()
++
+         if self.xgrammar_logits_processor is None:
+             self.xgrammar_logits_processor = self.xgr.contrib.hf.LogitsProcessor(
+                 self.compiled_grammar
+             )
+-        return self.xgrammar_logits_processor(input_ids, logits) # type: ignore
++        processed_logits = self.xgrammar_logits_processor(input_ids, logits) # type: ignore
++
++        if self.track_memory_usage:
++            memory_after = self._get_memory_usage()
++            self._update_memory_stats(memory_after)
++            if self.memory_stats["total_calls"] % MEMORY_LOG_INTERVAL == 0:
++                logger.info(
++                    "XGrammar memory usage: current=%.2f MB, peak=%.2f MB, "
++                    "average=%.2f MB over %d calls (delta=%.2f MB)",
++                    memory_after,
++                    self.memory_stats["peak_memory_mb"],
++                    self.memory_stats["avg_memory_per_call_mb"],
++                    self.memory_stats["total_calls"],
++                    memory_after - memory_before,
++                )
++
++        return processed_logits
+ 
+ 
+ class XGrammarBackend(BaseBackend):
+@@ -79,7 +203,7 @@ class XGrammarBackend(BaseBackend):
+         self.grammar_compiler = xgr.GrammarCompiler(tokenizer_info)
+ 
+     def get_json_schema_logits_processor(
+-        self, json_schema: str
++        self, json_schema: str, track_memory_usage: bool = False
+     ) -> "LogitsProcessor":
+         """Create a logits processor from a JSON schema.
+ 
+@@ -87,6 +211,9 @@ class XGrammarBackend(BaseBackend):
+         ----------
+         json_schema: str
+             The JSON schema to create a logits processor from.
++        track_memory_usage: bool
++            Whether to monitor and report the memory usage of the logits
++            processor.
+ 
+         Returns
+         -------
+@@ -97,15 +224,22 @@ class XGrammarBackend(BaseBackend):
+         compiled_grammar = self.grammar_compiler.compile_json_schema(
+             json_schema
+         )
+-        return XGrammarLogitsProcessor(compiled_grammar)
++        return XGrammarLogitsProcessor(
++            compiled_grammar, track_memory_usage=track_memory_usage
++        )
+ 
+-    def get_regex_logits_processor(self, regex: str) -> "LogitsProcessor":
++    def get_regex_logits_processor(
++        self, regex: str, track_memory_usage: bool = False
++    ) -> "LogitsProcessor":
+         """Create a logits processor from a regex.
+ 
+         Parameters
+         ----------
+         regex: str
+             The regex to create a logits processor from.
++        track_memory_usage: bool
++            Whether to monitor and report the memory usage of the logits
++            processor.
+ 
+         Returns
+         -------
+@@ -114,15 +248,22 @@ class XGrammarBackend(BaseBackend):
+ 
+         """
+         compiled_grammar = self.grammar_compiler.compile_regex(regex)
+-        return XGrammarLogitsProcessor(compiled_grammar)
++        return XGrammarLogitsProcessor(
++            compiled_grammar, track_memory_usage=track_memory_usage
++        )
+ 
+-    def get_cfg_logits_processor(self, grammar: str) -> "LogitsProcessor":
++    def get_cfg_logits_processor(
++        self, grammar: str, track_memory_usage: bool = False
++    ) -> "LogitsProcessor":
+         """Create a logits processor from a context-free grammar.
+ 
+         Parameters
+         ----------
+         grammar: str
+             The context-free grammar to create a logits processor from.
++        track_memory_usage: bool
++            Whether to monitor and report the memory usage of the logits
++            processor.
+ 
+         Returns
+         -------
+@@ -131,4 +272,6 @@ class XGrammarBackend(BaseBackend):
+ 
+         """
+         compiled_grammar = self.grammar_compiler.compile_grammar(grammar)
+-        return XGrammarLogitsProcessor(compiled_grammar)
++        return XGrammarLogitsProcessor(
++            compiled_grammar, track_memory_usage=track_memory_usage
++        )
+diff --git a/tests/backends/test_xgrammar_memory.py b/tests/backends/test_xgrammar_memory.py
+new file mode 100644
+index 00000000..504e53c6
+--- /dev/null
++++ b/tests/backends/test_xgrammar_memory.py
+@@ -0,0 +1,202 @@
++import logging
++
++import pytest
++import torch
++import xgrammar as xgr
++
++from outlines.backends.xgrammar import XGrammarBackend, XGrammarLogitsProcessor
++
++
++VOCAB = [b"a", b"b", b"c", b'"', b"{", b"}", b":", b"1", b"2", b" ", b"yes", b"no"]
++
++
++@pytest.fixture
++def grammar_compiler():
++    tokenizer_info = xgr.TokenizerInfo(VOCAB, vocab_size=len(VOCAB))
++    return xgr.GrammarCompiler(tokenizer_info)
++
++
++@pytest.fixture
++def compiled_grammar(grammar_compiler):
++    return grammar_compiler.compile_regex(r"[0-9]{3}")
++
++
++@pytest.fixture
++def backend(grammar_compiler):
++    backend = object.__new__(XGrammarBackend)
++    backend.grammar_compiler = grammar_compiler
++    return backend
++
++
++def _process(processor, n_calls=1):
++    # Token id 7 is "1", which is accepted by the `[0-9]{3}` grammar.
++    input_ids = torch.full((1, 1), 7, dtype=torch.int64)
++    logits = torch.zeros((1, len(VOCAB)))
++    for _ in range(n_calls):
++        processor(input_ids, logits)
++
++
++def test_memory_tracking_disabled_by_default(compiled_grammar):
++    processor = XGrammarLogitsProcessor(compiled_grammar)
++
++    assert processor.track_memory_usage is False
++    _process(processor, 3)
++
++    assert processor.get_memory_stats() == {
++        "peak_memory_mb": 0.0,
++        "total_calls": 0,
++        "avg_memory_per_call_mb": 0.0,
++        "memory_history": [],
++    }
++
++
++def test_memory_tracking_enabled(compiled_grammar):
++    processor = XGrammarLogitsProcessor(
++        compiled_grammar, track_memory_usage=True
++    )
++
++    _process(processor, 3)
++    stats = processor.get_memory_stats()
++
++    assert stats["total_calls"] == 3
++    assert len(stats["memory_history"]) == 3
++    assert stats["peak_memory_mb"] == max(stats["memory_history"])
++    assert stats["avg_memory_per_call_mb"] == pytest.approx(
++        sum(stats["memory_history"]) / 3
++    )
++    assert stats["peak_memory_mb"] > 0
++
++
++def test_memory_stats_are_copies(compiled_grammar):
++    processor = XGrammarLogitsProcessor(
++        compiled_grammar, track_memory_usage=True
++    )
++    _process(processor)
++
++    stats = processor.get_memory_stats()
++    stats["memory_history"].append(1.0)
++    stats["total_calls"] = 100
++
++    assert processor.get_memory_stats()["total_calls"] == 1
++    assert len(processor.get_memory_stats()["memory_history"]) == 1
++
++
++def test_reset_clears_memory_stats(compiled_grammar):
++    processor = XGrammarLogitsProcessor(
++        compiled_grammar, track_memory_usage=True
++    )
++    _process(processor, 2)
++    assert processor.get_memory_stats()["total_calls"] == 2
++
++    processor.reset()
++
++    assert processor.get_memory_stats() == {
++        "peak_memory_mb": 0.0,
++        "total_calls": 0,
++        "avg_memory_per_call_mb": 0.0,
++        "memory_history": [],
++    }
++    assert processor.xgrammar_logits_processor is None
++
++    _process(processor)
++    assert processor.get_memory_stats()["total_calls"] == 1
++
++
++def test_reset_without_tracking(compiled_grammar):
++    processor = XGrammarLogitsProcessor(compiled_grammar)
++    _process(processor)
++
++    processor.reset()
++
++    assert processor.xgrammar_logits_processor is None
++    assert processor.get_memory_stats()["total_calls"] == 0
++
++
++def test_memory_usage_logged_every_ten_calls(grammar_compiler, caplog):
++    processor = XGrammarLogitsProcessor(
++        grammar_compiler.compile_regex(r"[0-9]+"), track_memory_usage=True
++    )
++
++    with caplog.at_level(logging.INFO, logger="outlines.backends.xgrammar"):
++        _process(processor, 9)
++        assert len(caplog.records) == 0
++        _process(processor, 1)
++
++    assert len(caplog.records) == 1
++    assert "memory usage" in caplog.records[0].message.lower()
++
++
++def test_get_memory_usage_returns_float(compiled_grammar):
++    processor = XGrammarLogitsProcessor(compiled_grammar)
++
++    memory = processor._get_memory_usage()
++
++    assert isinstance(memory, float)
++    assert memory >= 0.0
++
++
++def test_get_memory_usage_graceful_failure(compiled_grammar, monkeypatch):
++    processor = XGrammarLogitsProcessor(compiled_grammar)
++
++    def raise_error(*args, **kwargs):
++        raise RuntimeError("memory monitoring unavailable")
++
++    monkeypatch.setattr("psutil.Process", raise_error)
++    monkeypatch.setattr("resource.getrusage", raise_error)
++
++    assert processor._get_memory_usage() == 0.0
++
++
++def test_update_memory_stats(compiled_grammar):
++    processor = XGrammarLogitsProcessor(
++        compiled_grammar, track_memory_usage=True
++    )
++
++    processor._update_memory_stats(10.0)
++    processor._update_memory_stats(30.0)
++
++    stats = processor.get_memory_stats()
++    assert stats["total_calls"] == 2
++    assert stats["peak_memory_mb"] == 30.0
++    assert stats["avg_memory_per_call_mb"] == 20.0
++    assert stats["memory_history"] == [10.0, 30.0]
++
++
++def test_backend_json_schema_track_memory_usage(backend):
++    json_schema = (
++        '{"type": "object", "properties": {"name": {"type": "string"}}, '
++        '"required": ["name"], "additionalProperties": false}'
++    )
++
++    processor = backend.get_json_schema_logits_processor(
++        json_schema, track_memory_usage=True
++    )
++
++    assert isinstance(processor, XGrammarLogitsProcessor)
++    assert processor.track_memory_usage is True
++
++
++def test_backend_regex_track_memory_usage(backend):
++    processor = backend.get_regex_logits_processor(
++        r"[0-9]{3}", track_memory_usage=True
++    )
++
++    assert isinstance(processor, XGrammarLogitsProcessor)
++    assert processor.track_memory_usage is True
++
++
++def test_backend_cfg_track_memory_usage(backend):
++    cfg = 'root ::= answer\nanswer ::= "yes" | "no"\n'
++
++    processor = backend.get_cfg_logits_processor(
++        cfg, track_memory_usage=True
++    )
++
++    assert isinstance(processor, XGrammarLogitsProcessor)
++    assert processor.track_memory_usage is True
++
++
++def test_backend_default_does_not_track_memory(backend):
++    processor = backend.get_regex_logits_processor(r"[0-9]{3}")
++
++    assert processor.track_memory_usage is False

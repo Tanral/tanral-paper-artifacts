@@ -1,0 +1,94 @@
+diff --git a/doc/changelog.asciidoc b/doc/changelog.asciidoc
+index 3387198e9..582831cfe 100644
+--- a/doc/changelog.asciidoc
++++ b/doc/changelog.asciidoc
+@@ -26,6 +26,8 @@ Added
+   non-essential motion/animations.
+ - New `colors.prompts.selected.fg` setting to customize the text color for
+   selected items in filename prompts.
++- New `:adblock-check` command to check whether a URL is blocked by the host
++  blocker.
+ 
+ Changed
+ ~~~~~~~
+diff --git a/doc/help/commands.asciidoc b/doc/help/commands.asciidoc
+index f570a3ffd..261a137ad 100644
+--- a/doc/help/commands.asciidoc
++++ b/doc/help/commands.asciidoc
+@@ -29,6 +29,7 @@ possible to run or bind multiple commands by separating them with `;;`.
+ [options="header",width="75%",cols="25%,75%"]
+ |==============
+ |Command|Description
++|<<adblock-check,adblock-check>>|Check whether the given URL is blocked by the host blocker.
+ |<<adblock-update,adblock-update>>|Update block lists for both the host- and the Brave ad blocker.
+ |<<back,back>>|Go back in the history of the current tab.
+ |<<bind,bind>>|Bind a key to a command.
+@@ -140,6 +141,16 @@ possible to run or bind multiple commands by separating them with `;;`.
+ |<<zoom-in,zoom-in>>|Increase the zoom level for the current tab.
+ |<<zoom-out,zoom-out>>|Decrease the zoom level for the current tab.
+ |==============
++[[adblock-check]]
++=== adblock-check
++Syntax: +:adblock-check 'url'+
++
++Check whether the given URL is blocked by the host blocker.
++
++==== positional arguments
++* +'url'+: The URL to check.
++
++
+ [[adblock-update]]
+ === adblock-update
+ Update block lists for both the host- and the Brave ad blocker.
+diff --git a/qutebrowser/components/adblockcommands.py b/qutebrowser/components/adblockcommands.py
+index 3b2cbe24d..a148d84d4 100644
+--- a/qutebrowser/components/adblockcommands.py
++++ b/qutebrowser/components/adblockcommands.py
+@@ -19,8 +19,9 @@
+ 
+ """Commands relating to ad blocking."""
+ 
+-from qutebrowser.api import cmdutils
++from qutebrowser.api import cmdutils, message
+ from qutebrowser.components import braveadblock, hostblock
++from qutebrowser.utils import urlutils
+ 
+ 
+ @cmdutils.register()
+@@ -29,3 +30,21 @@ def adblock_update() -> None:
+     if braveadblock.ad_blocker is not None:
+         braveadblock.ad_blocker.adblock_update()
+     hostblock.host_blocker.adblock_update()
++
++
++@cmdutils.register()
++def adblock_check(url: str) -> None:
++    """Check whether the given URL is blocked by the host blocker.
++
++    Args:
++        url: The URL to check.
++    """
++    try:
++        qurl = urlutils.fuzzy_url(url)
++    except urlutils.InvalidUrlError as e:
++        raise cmdutils.CommandError(e)
++
++    if hostblock.host_blocker.is_blocked(qurl):
++        message.info(f"Blocked by hosts: {qurl.toDisplayString()}")
++    else:
++        message.info(f"Not blocked by hosts: {qurl.toDisplayString()}")
+diff --git a/qutebrowser/components/hostblock.py b/qutebrowser/components/hostblock.py
+index 8a0174584..7d2278b74 100644
+--- a/qutebrowser/components/hostblock.py
++++ b/qutebrowser/components/hostblock.py
+@@ -129,6 +129,10 @@ class HostBlocker:
+             host in self._blocked_hosts or host in self._config_blocked_hosts
+         ) and not blockutils.is_whitelisted_url(request_url)
+ 
++    def is_blocked(self, url: QUrl) -> bool:
++        """Check whether the given URL is blocked by the host blocker."""
++        return self._is_blocked(url)
++
+     def filter_request(self, info: interceptor.Request) -> None:
+         """Block the given request if necessary."""
+         if self._is_blocked(

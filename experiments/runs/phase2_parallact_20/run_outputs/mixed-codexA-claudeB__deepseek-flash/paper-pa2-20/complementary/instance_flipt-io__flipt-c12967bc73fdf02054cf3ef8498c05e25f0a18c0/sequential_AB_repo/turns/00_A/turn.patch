@@ -1,0 +1,74 @@
+diff --git a/internal/server/auth/middleware.go b/internal/server/auth/middleware.go
+index c11a60d1..e54477e9 100644
+--- a/internal/server/auth/middleware.go
++++ b/internal/server/auth/middleware.go
+@@ -2,6 +2,7 @@ package auth
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"net/http"
+ 	"strings"
+ 	"time"
+@@ -90,6 +91,10 @@ func UnaryInterceptor(logger *zap.Logger, authenticator Authenticator, o ...cont
+ 			return handler(ctx, req)
+ 		}
+ 
++		if err := ctx.Err(); err != nil {
++			return ctx, status.FromContextError(err).Err()
++		}
++
+ 		md, ok := metadata.FromIncomingContext(ctx)
+ 		if !ok {
+ 			logger.Error("unauthenticated", zap.String("reason", "metadata not found on context"))
+@@ -107,6 +112,14 @@ func UnaryInterceptor(logger *zap.Logger, authenticator Authenticator, o ...cont
+ 
+ 		auth, err := authenticator.GetAuthenticationByClientToken(ctx, clientToken)
+ 		if err != nil {
++			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
++				return ctx, status.FromContextError(err).Err()
++			}
++
++			if cerr := ctx.Err(); cerr != nil {
++				return ctx, status.FromContextError(cerr).Err()
++			}
++
+ 			logger.Error("unauthenticated",
+ 				zap.String("reason", "error retrieving authentication for client token"),
+ 				zap.Error(err))
+diff --git a/internal/server/middleware/grpc/middleware.go b/internal/server/middleware/grpc/middleware.go
+index 2b182c1a..468b5da2 100644
+--- a/internal/server/middleware/grpc/middleware.go
++++ b/internal/server/middleware/grpc/middleware.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"crypto/md5"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"time"
+ 
+@@ -44,6 +45,10 @@ func ErrorUnaryInterceptor(ctx context.Context, req interface{}, _ *grpc.UnarySe
+ 
+ 	metrics.ErrorsTotal.Add(ctx, 1)
+ 
++	if err := ctx.Err(); err != nil {
++		return resp, status.FromContextError(err).Err()
++	}
++
+ 	// given already a *status.Error then forward unchanged
+ 	if _, ok := status.FromError(err); ok {
+ 		return
+@@ -56,6 +61,12 @@ func ErrorUnaryInterceptor(ctx context.Context, req interface{}, _ *grpc.UnarySe
+ 
+ 	code := codes.Internal
+ 	switch {
++	case errors.Is(err, context.Canceled):
++		code = codes.Canceled
++	case errors.Is(err, context.DeadlineExceeded):
++		code = codes.DeadlineExceeded
++	case errs.AsMatch[errs.ErrCanceled](err):
++		code = codes.Canceled
+ 	case errs.AsMatch[errs.ErrNotFound](err):
+ 		code = codes.NotFound
+ 	case errs.AsMatch[errs.ErrInvalid](err),

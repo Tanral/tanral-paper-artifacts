@@ -1,0 +1,108 @@
+diff --git a/llama-index-core/llama_index/core/base/llms/types.py b/llama-index-core/llama_index/core/base/llms/types.py
+index dedf4ad1e..b8ea8daf6 100644
+--- a/llama-index-core/llama_index/core/base/llms/types.py
++++ b/llama-index-core/llama_index/core/base/llms/types.py
+@@ -118,12 +118,18 @@ class ImageBlock(BaseModel):
+             as_base64 (bool): whether the resolved image should be returned as base64-encoded bytes
+ 
+         """
+-        return resolve_binary(
++        buffer = resolve_binary(
+             raw_bytes=self.image,
+             path=self.path,
+             url=str(self.url) if self.url else None,
+             as_base64=as_base64,
+         )
++        buffer.seek(0, 2)
++        size = buffer.tell()
++        buffer.seek(0)
++        if size == 0:
++            raise ValueError("resolve_image returned zero bytes")
++        return buffer
+ 
+ 
+ class AudioBlock(BaseModel):
+@@ -215,12 +221,18 @@ class DocumentBlock(BaseModel):
+         """
+         Resolve a document such that it is represented by a BufferIO object.
+         """
+-        return resolve_binary(
++        buffer = resolve_binary(
+             raw_bytes=self.data,
+             path=self.path,
+             url=str(self.url) if self.url else None,
+             as_base64=False,
+         )
++        buffer.seek(0, 2)
++        size = buffer.tell()
++        buffer.seek(0)
++        if size == 0:
++            raise ValueError("resolve_document returned zero bytes")
++        return buffer
+ 
+     def _get_b64_string(self, data_buffer: BytesIO) -> str:
+         """
+diff --git a/llama-index-core/tests/base/llms/test_types.py b/llama-index-core/tests/base/llms/test_types.py
+index 0eb7c6161..a19d9fe86 100644
+--- a/llama-index-core/tests/base/llms/test_types.py
++++ b/llama-index-core/tests/base/llms/test_types.py
+@@ -6,6 +6,7 @@ import pytest
+ import httpx
+ 
+ from llama_index.core.base.llms.types import (
++    AudioBlock,
+     ChatMessage,
+     ChatResponse,
+     CompletionResponse,
+@@ -184,12 +185,30 @@ def test_image_block_resolve_error():
+         b.resolve_image()
+ 
+ 
++def test_image_block_resolve_image_zero_bytes():
++    with pytest.raises(ValueError, match="resolve_image returned zero bytes"):
++        ImageBlock(image=b"").resolve_image()
++
++
++def test_image_block_resolve_image_zero_bytes_from_path(tmp_path: Path):
++    empty_path = tmp_path / "empty.png"
++    empty_path.write_bytes(b"")
++
++    with pytest.raises(ValueError, match="resolve_image returned zero bytes"):
++        ImageBlock(path=empty_path).resolve_image()
++
++
+ def test_image_block_store_as_anyurl():
+     url_str = "http://example.com"
+     b = ImageBlock(url=url_str)
+     assert b.url == AnyUrl(url=url_str)
+ 
+ 
++def test_audio_block_resolve_audio_zero_bytes():
++    with pytest.raises(ValueError, match="resolve_audio returned zero bytes"):
++        AudioBlock(audio=b"").resolve_audio()
++
++
+ def test_image_block_store_as_base64(png_1px_b64: bytes, png_1px: bytes):
+     # Store regular bytes
+     assert ImageBlock(image=png_1px).image == png_1px_b64
+@@ -226,6 +245,20 @@ def test_document_block_from_b64(pdf_base64: bytes):
+     assert document.title == "input_document"
+     assert pdf_base64 == document.data
+ 
++
++def test_document_block_resolve_document_zero_bytes():
++    with pytest.raises(ValueError, match="resolve_document returned zero bytes"):
++        DocumentBlock(data=b"").resolve_document()
++
++
++def test_document_block_resolve_document_zero_bytes_from_path(tmp_path: Path):
++    empty_path = tmp_path / "empty.pdf"
++    empty_path.write_bytes(b"")
++
++    with pytest.raises(ValueError, match="resolve_document returned zero bytes"):
++        DocumentBlock(path=empty_path.__str__()).resolve_document()
++
++
+ def test_document_block_from_path(tmp_path: Path, pdf_url: str):
+     pdf_path = tmp_path / "test.pdf"
+     pdf_content = httpx.get(pdf_url).content

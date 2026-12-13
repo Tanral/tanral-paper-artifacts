@@ -1,0 +1,95 @@
+diff --git a/src/__tests__/useForm/handleSubmit.test.tsx b/src/__tests__/useForm/handleSubmit.test.tsx
+index a5d98cf0..6ac3799f 100644
+--- a/src/__tests__/useForm/handleSubmit.test.tsx
++++ b/src/__tests__/useForm/handleSubmit.test.tsx
+@@ -286,6 +286,49 @@ describe('handleSubmit', () => {
+     expect(await screen.findByText(errorMsg)).toBeVisible();
+   });
+ 
++  it('should update form state when an error is thrown in the onValid function', async () => {
++    const errorMsg = 'this is an error';
++    const App = () => {
++      const [error, setError] = React.useState('');
++      const {
++        register,
++        handleSubmit,
++        formState: { isSubmitting, isSubmitted, isSubmitSuccessful },
++      } = useForm();
++
++      return (
++        <form>
++          <input {...register('test')} />
++          <p>{error}</p>
++          <p>{isSubmitting ? 'isSubmitting' : 'notSubmitting'}</p>
++          <p>{isSubmitted ? 'isSubmitted' : 'notSubmitted'}</p>
++          <p>
++            {isSubmitSuccessful ? 'isSubmitSuccessful' : 'notSubmitSuccessful'}
++          </p>
++          <button
++            type={'button'}
++            onClick={() =>
++              handleSubmit(() => {
++                throw new Error(errorMsg);
++              })().catch((err) => setError(err.message))
++            }
++          >
++            Submit
++          </button>
++        </form>
++      );
++    };
++
++    render(<App />);
++
++    fireEvent.click(screen.getByRole('button'));
++
++    expect(await screen.findByText(errorMsg)).toBeVisible();
++    expect(screen.getByText('notSubmitting')).toBeVisible();
++    expect(screen.getByText('isSubmitted')).toBeVisible();
++    expect(screen.getByText('notSubmitSuccessful')).toBeVisible();
++  });
++
+   describe('with validationSchema', () => {
+     it('should invoke callback when error not found', async () => {
+       const resolver = async (data: any) => {
+diff --git a/src/logic/createFormControl.ts b/src/logic/createFormControl.ts
+index f7079332..1aa78d0b 100644
+--- a/src/logic/createFormControl.ts
++++ b/src/logic/createFormControl.ts
+@@ -1098,6 +1098,7 @@ export function createFormControl<
+ 
+   const handleSubmit: UseFormHandleSubmit<TFieldValues> =
+     (onValid, onInvalid) => async (e) => {
++      let onValidError = undefined;
+       if (e) {
+         e.preventDefault && e.preventDefault();
+         e.persist && e.persist();
+@@ -1122,7 +1123,11 @@ export function createFormControl<
+         _subjects.state.next({
+           errors: {},
+         });
+-        await onValid(fieldValues as TFieldValues, e);
++        try {
++          await onValid(fieldValues as TFieldValues, e);
++        } catch (error) {
++          onValidError = error;
++        }
+       } else {
+         if (onInvalid) {
+           await onInvalid({ ..._formState.errors }, e);
+@@ -1134,10 +1139,14 @@ export function createFormControl<
+       _subjects.state.next({
+         isSubmitted: true,
+         isSubmitting: false,
+-        isSubmitSuccessful: isEmptyObject(_formState.errors),
++        isSubmitSuccessful: isEmptyObject(_formState.errors) && !onValidError,
+         submitCount: _formState.submitCount + 1,
+         errors: _formState.errors,
+       });
++
++      if (onValidError) {
++        throw onValidError;
++      }
+     };
+ 
+   const resetField: UseFormResetField<TFieldValues> = (name, options = {}) => {

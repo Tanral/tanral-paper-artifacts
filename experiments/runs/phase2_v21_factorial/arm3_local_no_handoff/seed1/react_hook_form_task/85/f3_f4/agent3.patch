@@ -1,0 +1,242 @@
+diff --git a/reports/api-extractor.md.api.md b/reports/api-extractor.md.api.md
+index 5eb98699..d2d243c6 100644
+--- a/reports/api-extractor.md.api.md
++++ b/reports/api-extractor.md.api.md
+@@ -43,11 +43,12 @@ export type Control<TFieldValues extends FieldValues = FieldValues, TContext = a
+         mount: boolean;
+         action: boolean;
+         watch: boolean;
++        hasResolvedInitialDefaults: boolean;
+     };
+     _reset: UseFormReset<TFieldValues>;
+     _options: UseFormProps<TFieldValues, TContext>;
+     _getDirty: GetIsDirty;
+-    _resetDefaultValues: Noop;
++    _resetDefaultValues: () => Promise<void> | undefined;
+     _formState: FormState<TFieldValues>;
+     _updateValid: (shouldUpdateValid?: boolean) => void;
+     _updateFormState: (formState: Partial<FormState<TFieldValues>>) => void;
+@@ -693,6 +694,7 @@ export type UseFormProps<TFieldValues extends FieldValues = FieldValues, TContex
+     progressive: boolean;
+     criteriaMode: CriteriaMode;
+     delayError: number;
++    onDefaultValuesResolved: () => void;
+ }>;
+ 
+ // @public
+@@ -870,7 +872,7 @@ export type WatchObserver<TFieldValues extends FieldValues> = (value: DeepPartia
+ 
+ // Warnings were encountered during analysis:
+ //
+-// src/types/form.ts:445:3 - (ae-forgotten-export) The symbol "Subscription" needs to be exported by the entry point index.d.ts
++// src/types/form.ts:446:3 - (ae-forgotten-export) The symbol "Subscription" needs to be exported by the entry point index.d.ts
+ 
+ // (No @packageDocumentation comment for this package)
+ 
+diff --git a/src/__tests__/useForm/onDefaultValuesResolvedCallback.test.tsx b/src/__tests__/useForm/onDefaultValuesResolvedCallback.test.tsx
+new file mode 100644
+index 00000000..6ecb2518
+--- /dev/null
++++ b/src/__tests__/useForm/onDefaultValuesResolvedCallback.test.tsx
+@@ -0,0 +1,114 @@
++import React from 'react';
++import { render, renderHook, screen, waitFor } from '@testing-library/react';
++
++import { useForm } from '../../';
++import sleep from '../../utils/sleep';
++
++describe('onDefaultValuesResolved', () => {
++  it('should invoke callback once with sync defaultValues', () => {
++    const onDefaultValuesResolved = jest.fn();
++
++    renderHook(() =>
++      useForm<{ test: string }>({
++        defaultValues: { test: 'default' },
++        onDefaultValuesResolved,
++      }),
++    );
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++  });
++
++  it('should invoke callback once when no defaultValues are provided', () => {
++    const onDefaultValuesResolved = jest.fn();
++
++    renderHook(() => useForm({ onDefaultValuesResolved }));
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++  });
++
++  it('should invoke callback once after async defaultValues are applied', async () => {
++    const onDefaultValuesResolved = jest.fn();
++    const valuesAtCallback: unknown[] = [];
++
++    const App = () => {
++      const { register, getValues } = useForm<{ test: string }>({
++        defaultValues: async () => {
++          await sleep(10);
++
++          return { test: 'async' };
++        },
++        onDefaultValuesResolved: () => {
++          valuesAtCallback.push(getValues());
++          onDefaultValuesResolved();
++        },
++      });
++
++      return <input {...register('test')} />;
++    };
++
++    render(<App />);
++
++    expect(onDefaultValuesResolved).not.toHaveBeenCalled();
++
++    await waitFor(() =>
++      expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual(
++        'async',
++      ),
++    );
++
++    await waitFor(() =>
++      expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1),
++    );
++    expect(valuesAtCallback).toEqual([{ test: 'async' }]);
++  });
++
++  it('should not invoke callback again when values prop updates', async () => {
++    const onDefaultValuesResolved = jest.fn();
++
++    const { rerender } = renderHook(
++      ({ values }: { values?: { test: string } }) =>
++        useForm<{ test: string }>({
++          defaultValues: { test: 'default' },
++          values,
++          onDefaultValuesResolved,
++        }),
++      { initialProps: {} as { values?: { test: string } } },
++    );
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++
++    rerender({ values: { test: 'updated' } });
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++
++    rerender({ values: { test: 'updated-again' } });
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++  });
++
++  it('should not invoke callback again when async defaultValues resolve after a values update', async () => {
++    const onDefaultValuesResolved = jest.fn();
++
++    const { rerender } = renderHook(
++      ({ values }: { values?: { test: string } }) =>
++        useForm<{ test: string }>({
++          defaultValues: async () => {
++            await sleep(10);
++
++            return { test: 'async' };
++          },
++          values,
++          onDefaultValuesResolved,
++        }),
++      { initialProps: {} as { values?: { test: string } } },
++    );
++
++    await waitFor(() =>
++      expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1),
++    );
++
++    rerender({ values: { test: 'updated' } });
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++  });
++});
+diff --git a/src/logic/createFormControl.ts b/src/logic/createFormControl.ts
+index fb589b9a..6e9b47d4 100644
+--- a/src/logic/createFormControl.ts
++++ b/src/logic/createFormControl.ts
+@@ -129,6 +129,7 @@ export function createFormControl<
+     action: false,
+     mount: false,
+     watch: false,
++    hasResolvedInitialDefaults: false,
+   };
+   let _names: Names = {
+     mount: new Set(),
+@@ -1390,13 +1391,14 @@ export function createFormControl<
+   };
+ 
+   const _resetDefaultValues = () =>
+-    isFunction(_options.defaultValues) &&
+-    _options.defaultValues().then((values: TFieldValues) => {
+-      reset(values, _options.resetOptions);
+-      _subjects.state.next({
+-        isLoading: false,
+-      });
+-    });
++    isFunction(_options.defaultValues)
++      ? _options.defaultValues().then((values: TFieldValues) => {
++          reset(values, _options.resetOptions);
++          _subjects.state.next({
++            isLoading: false,
++          });
++        })
++      : undefined;
+ 
+   return {
+     control: {
+diff --git a/src/types/form.ts b/src/types/form.ts
+index c25c1387..b5273e7b 100644
+--- a/src/types/form.ts
++++ b/src/types/form.ts
+@@ -124,6 +124,7 @@ export type UseFormProps<
+   progressive: boolean;
+   criteriaMode: CriteriaMode;
+   delayError: number;
++  onDefaultValuesResolved: () => void;
+ }>;
+ 
+ export type FieldNamesMarkedBoolean<TFieldValues extends FieldValues> = DeepMap<
+@@ -777,11 +778,12 @@ export type Control<
+     mount: boolean;
+     action: boolean;
+     watch: boolean;
++    hasResolvedInitialDefaults: boolean;
+   };
+   _reset: UseFormReset<TFieldValues>;
+   _options: UseFormProps<TFieldValues, TContext>;
+   _getDirty: GetIsDirty;
+-  _resetDefaultValues: Noop;
++  _resetDefaultValues: () => Promise<void> | undefined;
+   _formState: FormState<TFieldValues>;
+   _updateValid: (shouldUpdateValid?: boolean) => void;
+   _updateFormState: (formState: Partial<FormState<TFieldValues>>) => void;
+diff --git a/src/useForm.ts b/src/useForm.ts
+index 27cc6f29..713d34dd 100644
+--- a/src/useForm.ts
++++ b/src/useForm.ts
+@@ -123,7 +123,21 @@ export function useForm<
+       _values.current = props.values;
+       updateFormState((state) => ({ ...state }));
+     } else {
+-      control._resetDefaultValues();
++      const resolved = control._resetDefaultValues();
++
++      if (!control._state.hasResolvedInitialDefaults) {
++        if (resolved) {
++          resolved.then(() => {
++            if (!control._state.hasResolvedInitialDefaults) {
++              control._state.hasResolvedInitialDefaults = true;
++              control._options.onDefaultValuesResolved?.();
++            }
++          });
++        } else {
++          control._state.hasResolvedInitialDefaults = true;
++          control._options.onDefaultValuesResolved?.();
++        }
++      }
+     }
+   }, [props.values, control]);
+ 

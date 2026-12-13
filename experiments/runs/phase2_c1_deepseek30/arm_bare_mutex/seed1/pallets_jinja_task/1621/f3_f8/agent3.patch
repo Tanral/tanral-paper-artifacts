@@ -1,0 +1,79 @@
+diff --git a/src/jinja2/loaders.py b/src/jinja2/loaders.py
+index d7d9bd04..cd68128d 100644
+--- a/src/jinja2/loaders.py
++++ b/src/jinja2/loaders.py
+@@ -21,10 +21,39 @@ if t.TYPE_CHECKING:
+     from .environment import Template
+ 
+ 
++def validate_template_path(template: str) -> None:
++    """Validate a template path for security issues.  Raises
++    `TemplateNotFound` if the path is empty, contains a null byte, is
++    absolute, starts with a Windows drive letter, or contains ASCII control
++    characters other than tab, newline, and carriage return.
++    """
++    if not template:
++        raise TemplateNotFound(template)
++
++    if "\x00" in template:
++        raise TemplateNotFound(template)
++
++    if template[0] in ("/", "\\"):
++        raise TemplateNotFound(template)
++
++    if (
++        len(template) >= 2
++        and template[0].isascii()
++        and template[0].isalpha()
++        and template[1] == ":"
++    ):
++        raise TemplateNotFound(template)
++
++    for char in template:
++        if ord(char) < 32 and char not in ("\t", "\n", "\r"):
++            raise TemplateNotFound(template)
++
++
+ def split_template_path(template: str) -> t.List[str]:
+     """Split a path into segments and perform a sanity check.  If it detects
+     '..' in the path it will raise a `TemplateNotFound` error.
+     """
++    validate_template_path(template)
+     pieces = []
+     for piece in template.split("/"):
+         if (
+diff --git a/tests/test_loader.py b/tests/test_loader.py
+index b300c8f2..9c7ab153 100644
+--- a/tests/test_loader.py
++++ b/tests/test_loader.py
+@@ -116,6 +116,30 @@ class TestLoaders:
+         assert split_template_path("./foo/bar") == ["foo", "bar"]
+         pytest.raises(TemplateNotFound, split_template_path, "../foo")
+ 
++    @pytest.mark.parametrize(
++        "template",
++        [
++            "",
++            None,
++            "foo\x00bar",
++            "/foo/bar",
++            "\\foo\\bar",
++            "C:/foo",
++            "d:foo",
++            "foo\x01bar",
++            "foo\x1fbar",
++        ],
++    )
++    def test_validate_template_path_invalid(self, template):
++        pytest.raises(TemplateNotFound, loaders.validate_template_path, template)
++
++    @pytest.mark.parametrize(
++        "template",
++        ["foo/bar", "foo.html", "foo\tbar", "foo\nbar", "foo\rbar", "1:2"],
++    )
++    def test_validate_template_path_valid(self, template):
++        assert loaders.validate_template_path(template) is None
++
+ 
+ class TestFileSystemLoader:
+     searchpath = (Path(__file__) / ".." / "res" / "templates").resolve()

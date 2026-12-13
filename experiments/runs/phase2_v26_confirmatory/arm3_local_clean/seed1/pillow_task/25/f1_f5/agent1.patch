@@ -1,0 +1,111 @@
+diff --git a/Tests/test_image.py b/Tests/test_image.py
+index c2e850c36..ae0c6a6af 100644
+--- a/Tests/test_image.py
++++ b/Tests/test_image.py
+@@ -258,6 +258,57 @@ class TestImage:
+             assert im.readonly
+             im.save(temp_file)
+ 
++    def test_mark_corners(self, tmp_path: Path) -> None:
++        out = str(tmp_path / "temp.png")
++        im = Image.new("RGB", (10, 10), "white")
++        im.save(out, mark_corners=True)
++
++        with Image.open(out) as reloaded:
++            assert reloaded.getpixel((0, 0)) == (255, 0, 0)
++            assert reloaded.getpixel((9, 9)) == (255, 0, 0)
++            assert reloaded.getpixel((5, 5)) == (255, 255, 255)
++
++    def test_mark_corners_not_requested(self, tmp_path: Path) -> None:
++        out = str(tmp_path / "temp.png")
++        im = Image.new("RGB", (10, 10), "white")
++        im.save(out)
++
++        with Image.open(out) as reloaded:
++            assert reloaded.getpixel((0, 0)) == (255, 255, 255)
++            assert reloaded.getpixel((9, 9)) == (255, 255, 255)
++
++    def test_mark_corners_other_modes(self, tmp_path: Path) -> None:
++        for mode in ("L", "RGBA"):
++            out = str(tmp_path / f"temp_{mode}.png")
++            im = Image.new(mode, (10, 10))
++            im.save(out, mark_corners=True)
++
++            with Image.open(out) as reloaded:
++                assert reloaded.getpixel((0, 0)) == reloaded.getpixel((9, 9))
++                assert reloaded.getpixel((0, 0)) != reloaded.getpixel((5, 5))
++
++    def test_readonly_save_other_filename(self, tmp_path: Path) -> None:
++        temp_file = tmp_path / "temp.bmp"
++        shutil.copy("Tests/images/rgb32bf-rgba.bmp", temp_file)
++
++        with Image.open(temp_file) as im:
++            assert im.readonly
++            im.save(tmp_path / "temp2.bmp")
++            assert im.readonly
++
++    def test_frombuffer_save(self, tmp_path: Path) -> None:
++        data = bytearray([255])
++        im = Image.frombuffer("L", (1, 1), data)
++        assert im.readonly
++
++        data[0] = 128
++        assert im.getdata()[0] == 128
++
++        im.save(tmp_path / "temp.bmp")
++
++        data[0] = 64
++        assert im.getdata()[0] == 64
++
+     def test_dump(self, tmp_path: Path) -> None:
+         im = Image.new("L", (10, 10))
+         im._dump(str(tmp_path / "temp_L.ppm"))
+diff --git a/src/PIL/Image.py b/src/PIL/Image.py
+index 233df592c..a3a0a6e87 100644
+--- a/src/PIL/Image.py
++++ b/src/PIL/Image.py
+@@ -2466,6 +2466,13 @@ class Image:
+             (w, h), Transform.AFFINE, matrix, resample, fillcolor=fillcolor
+         )
+ 
++    def _mark_corners(self) -> None:
++        from . import ImageColor
++
++        color = ImageColor.getcolor("red", self.mode)
++        self.putpixel((0, 0), color)
++        self.putpixel((self.width - 1, self.height - 1), color)
++
+     def save(
+         self, fp: StrOrBytesPath | IO[bytes], format: str | None = None, **params: Any
+     ) -> None:
+@@ -2505,6 +2512,15 @@ class Image:
+              red = Image.new("RGB", (1, 1), "#f00")
+              red.encoderinfo = {"xmp": b"test"}
+              black.save("out.mpo", save_all=True, append_images=[red])
++
++           The ``mark_corners`` parameter is handled by this method rather than
++           by the image writer. If it is true, the top-left and bottom-right
++           pixels are set to red before the image is saved::
++
++             # Mark the corners of an image as processed
++             from PIL import Image
++             with Image.open("photo.jpg") as im:
++                 im.save("marked.jpg", mark_corners=True)
+         :returns: None
+         :exception ValueError: If the output format could not be determined
+            from the file name.  Use the format option to solve this.
+@@ -2541,7 +2557,13 @@ class Image:
+                 raise ValueError(msg) from e
+ 
+         # may mutate self!
+-        self._ensure_mutable()
++        if filename and getattr(self, "filename", None) == filename:
++            self._ensure_mutable()
++        else:
++            self.load()
++
++        if params.pop("mark_corners", False):
++            self._mark_corners()
+ 
+         save_all = params.pop("save_all", None)
+         self.encoderinfo = {**getattr(self, "encoderinfo", {}), **params}

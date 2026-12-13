@@ -1,0 +1,133 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..6445a27c
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,13 @@
++# Repository Notes
++
++- Jinja2 source lives in `src/jinja2`, tests in `tests/` (pytest).
++- Run tests with `python -m pytest tests/ -q`; the package is installed in
++  editable/development mode, so source edits take effect immediately.
++- Lint config is in `setup.cfg` (flake8, max line length 80, B950 allows up
++  to 88) and `.pre-commit-config.yaml` (black, reorder-python-imports,
++  pyupgrade). flake8/black/mypy are not installed in this environment.
++- Template path handling is centralized in `split_template_path` in
++  `src/jinja2/loaders.py`; `FileSystemLoader` and `PackageLoader` both use
++  it. `validate_template_path` runs there, so any new loader that calls
++  `split_template_path` gets validation for free.
++- Invalid template paths raise `jinja2.exceptions.TemplateNotFound`.
+diff --git a/CHANGES.rst b/CHANGES.rst
+index 88e167d2..a19fe956 100644
+--- a/CHANGES.rst
++++ b/CHANGES.rst
+@@ -36,6 +36,9 @@ Unreleased
+ -   The ``groupby`` filter is case-insensitive by default, matching
+     other comparison filters. Added the ``case_sensitive`` parameter to
+     control this. :issue:`1463`
++-   Template paths are validated before loading. Empty paths, null bytes,
++    absolute paths, Windows drive letters, and control characters other
++    than tab, newline, and carriage return raise ``TemplateNotFound``.
+ 
+ 
+ Version 3.0.3
+diff --git a/src/jinja2/loaders.py b/src/jinja2/loaders.py
+index d7d9bd04..d8c15568 100644
+--- a/src/jinja2/loaders.py
++++ b/src/jinja2/loaders.py
+@@ -3,6 +3,7 @@ sources.
+ """
+ import importlib.util
+ import os
++import re
+ import sys
+ import typing as t
+ import weakref
+@@ -21,10 +22,36 @@ if t.TYPE_CHECKING:
+     from .environment import Template
+ 
+ 
++_windows_drive_re = re.compile(r"^[A-Za-z]:")
++
++
++def validate_template_path(template: str) -> None:
++    """Check a template path for characters and sequences that could be
++    used to escape the loader's search path or otherwise cause problems.
++    Raises `TemplateNotFound` if the path is invalid.
++    """
++    if not template:
++        raise TemplateNotFound(template)
++
++    if "\x00" in template:
++        raise TemplateNotFound(template)
++
++    if template[0] in ("/", "\\"):
++        raise TemplateNotFound(template)
++
++    if _windows_drive_re.match(template):
++        raise TemplateNotFound(template)
++
++    for char in template:
++        if ord(char) < 32 and char not in "\t\n\r":
++            raise TemplateNotFound(template)
++
++
+ def split_template_path(template: str) -> t.List[str]:
+     """Split a path into segments and perform a sanity check.  If it detects
+     '..' in the path it will raise a `TemplateNotFound` error.
+     """
++    validate_template_path(template)
+     pieces = []
+     for piece in template.split("/"):
+         if (
+diff --git a/tests/test_loader.py b/tests/test_loader.py
+index b300c8f2..db07ce75 100644
+--- a/tests/test_loader.py
++++ b/tests/test_loader.py
+@@ -116,6 +116,46 @@ class TestLoaders:
+         assert split_template_path("./foo/bar") == ["foo", "bar"]
+         pytest.raises(TemplateNotFound, split_template_path, "../foo")
+ 
++    @pytest.mark.parametrize(
++        "template",
++        [
++            "",
++            None,
++            "foo\x00bar",
++            "/etc/passwd",
++            "\\windows\\path",
++            "C:/windows/path",
++            "d:template.html",
++            "foo\x01bar",
++            "foo\x1fbar",
++        ],
++    )
++    def test_validate_template_path_invalid(self, template):
++        pytest.raises(TemplateNotFound, loaders.validate_template_path, template)
++        pytest.raises(TemplateNotFound, split_template_path, template)
++
++    @pytest.mark.parametrize(
++        "template",
++        ["foo", "foo/bar", "./foo/bar", "foo\tbar", "foo\nbar", "foo\rbar", "ab:c"],
++    )
++    def test_validate_template_path_valid(self, template):
++        assert loaders.validate_template_path(template) is None
++        assert split_template_path(template) == [
++            p for p in template.split("/") if p and p != "."
++        ]
++
++    def test_filesystem_loader_rejects_invalid_path(self, filesystem_loader):
++        env = Environment(loader=filesystem_loader)
++        pytest.raises(TemplateNotFound, env.get_template, "/test.html")
++        pytest.raises(TemplateNotFound, env.get_template, "foo\x00/test.html")
++        pytest.raises(TemplateNotFound, env.get_template, "C:/test.html")
++
++    def test_package_loader_rejects_invalid_path(self, package_loader):
++        env = Environment(loader=package_loader)
++        pytest.raises(TemplateNotFound, env.get_template, "/test.html")
++        pytest.raises(TemplateNotFound, env.get_template, "foo\x00/test.html")
++        pytest.raises(TemplateNotFound, env.get_template, "C:/test.html")
++
+ 
+ class TestFileSystemLoader:
+     searchpath = (Path(__file__) / ".." / "res" / "templates").resolve()

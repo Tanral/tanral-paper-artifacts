@@ -1,0 +1,225 @@
+diff --git a/mux.go b/mux.go
+index 56fa4d2..a7b7c0b 100644
+--- a/mux.go
++++ b/mux.go
+@@ -10,6 +10,21 @@ import (
+ 
+ var _ Router = &Mux{}
+ 
++// methodAliasMap maps common HTTP method aliases to their canonical names.
++var methodAliasMap = map[string]string{
++	"DEL": http.MethodDelete,
++}
++
++// resolveMethod returns the canonical, upper-cased form of an HTTP method,
++// resolving any known aliases.
++func resolveMethod(method string) string {
++	method = strings.ToUpper(method)
++	if canonical, ok := methodAliasMap[method]; ok {
++		return canonical
++	}
++	return method
++}
++
+ // Mux is a simple HTTP route multiplexer that parses a request path,
+ // records any URL params, and executes an end handler. It implements
+ // the http.Handler interface and is friendly with the standard library.
+@@ -106,18 +121,14 @@ func (mx *Mux) Use(middlewares ...func(http.Handler) http.Handler) {
+ 
+ // Handle adds the route `pattern` that matches any http method to
+ // execute the `handler` http.Handler.
++//
++// The pattern may optionally be prefixed with an HTTP method, e.g.
++// "GET /users/{id}" or "GET /static/*". Method names are case-insensitive
++// and common aliases such as "DEL" are accepted.
+ func (mx *Mux) Handle(pattern string, handler http.Handler) {
+ 	parts := strings.SplitN(pattern, " ", 2)
+ 	if len(parts) == 2 {
+-		methodStr := strings.ToUpper(parts[0])
+-		path := parts[1]
+-
+-		method, ok := methodMap[methodStr]
+-		if !ok {
+-			panic("chi: invalid HTTP method specified in pattern: " + methodStr)
+-		}
+-
+-		mx.handle(method, path, handler)
++		mx.Method(parts[0], parts[1], handler)
+ 		return
+ 	}
+ 
+@@ -126,14 +137,18 @@ func (mx *Mux) Handle(pattern string, handler http.Handler) {
+ 
+ // HandleFunc adds the route `pattern` that matches any http method to
+ // execute the `handlerFn` http.HandlerFunc.
++//
++// The pattern may optionally be prefixed with an HTTP method, e.g.
++// "GET /users/{id}" or "GET /static/*". Method names are case-insensitive
++// and common aliases such as "DEL" are accepted.
+ func (mx *Mux) HandleFunc(pattern string, handlerFn http.HandlerFunc) {
+-	mx.handle(mALL, pattern, handlerFn)
++	mx.Handle(pattern, handlerFn)
+ }
+ 
+ // Method adds the route `pattern` that matches `method` http method to
+ // execute the `handler` http.Handler.
+ func (mx *Mux) Method(method, pattern string, handler http.Handler) {
+-	m, ok := methodMap[strings.ToUpper(method)]
++	m, ok := methodMap[resolveMethod(method)]
+ 	if !ok {
+ 		panic(fmt.Sprintf("chi: '%s' http method is not supported.", method))
+ 	}
+diff --git a/mux_test.go b/mux_test.go
+index 9190cb5..948b743 100644
+--- a/mux_test.go
++++ b/mux_test.go
+@@ -669,6 +669,33 @@ func TestMuxHandlePatternValidation(t *testing.T) {
+ 			expectedBody:   "with-prefix POST",
+ 			expectedStatus: http.StatusOK,
+ 		},
++		{
++			name:           "Valid pattern with lowercase method",
++			pattern:        "get /lowercase",
++			shouldPanic:    false,
++			method:         "GET",
++			path:           "/lowercase",
++			expectedBody:   "lowercase GET",
++			expectedStatus: http.StatusOK,
++		},
++		{
++			name:           "Valid pattern with method alias",
++			pattern:        "DEL /alias/{id}",
++			shouldPanic:    false,
++			method:         "DELETE",
++			path:           "/alias/789",
++			expectedBody:   "alias DELETE",
++			expectedStatus: http.StatusOK,
++		},
++		{
++			name:           "Valid pattern with path prefix",
++			pattern:        "GET /prefix/*",
++			shouldPanic:    false,
++			method:         "GET",
++			path:           "/prefix/nested/resource",
++			expectedBody:   "prefix GET",
++			expectedStatus: http.StatusOK,
++		},
+ 		// Invalid patterns
+ 		{
+ 			name:        "Invalid pattern with no method",
+@@ -687,29 +714,93 @@ func TestMuxHandlePatternValidation(t *testing.T) {
+ 		},
+ 	}
+ 
+-	for _, tc := range testCases {
+-		t.Run(tc.name, func(t *testing.T) {
+-			defer func() {
+-				if r := recover(); r != nil && !tc.shouldPanic {
+-					t.Errorf("Unexpected panic for pattern %s", tc.pattern)
+-				}
+-			}()
+-
+-			r := NewRouter()
+-			r.Handle(tc.pattern, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+-				w.Write([]byte(tc.expectedBody))
+-			}))
+-
+-			if !tc.shouldPanic {
+-				// Use testRequest for valid patterns
+-				ts := httptest.NewServer(r)
+-				defer ts.Close()
+-
+-				resp, body := testRequest(t, ts, tc.method, tc.path, nil)
+-				if body != tc.expectedBody || resp.StatusCode != tc.expectedStatus {
+-					t.Errorf("Expected status %d and body %s; got status %d and body %s for pattern %s",
+-						tc.expectedStatus, tc.expectedBody, resp.StatusCode, body, tc.pattern)
++	registerFuncs := []struct {
++		name     string
++		register func(r *Mux, pattern string, handler http.HandlerFunc)
++	}{
++		{
++			name: "Handle",
++			register: func(r *Mux, pattern string, handler http.HandlerFunc) {
++				r.Handle(pattern, handler)
++			},
++		},
++		{
++			name: "HandleFunc",
++			register: func(r *Mux, pattern string, handler http.HandlerFunc) {
++				r.HandleFunc(pattern, handler)
++			},
++		},
++	}
++
++	for _, rf := range registerFuncs {
++		for _, tc := range testCases {
++			t.Run(rf.name+"/"+tc.name, func(t *testing.T) {
++				var panicked bool
++				func() {
++					defer func() {
++						if r := recover(); r != nil {
++							panicked = true
++						}
++					}()
++
++					r := NewRouter()
++					rf.register(r, tc.pattern, func(w http.ResponseWriter, r *http.Request) {
++						w.Write([]byte(tc.expectedBody))
++					})
++
++					if tc.shouldPanic {
++						return
++					}
++
++					ts := httptest.NewServer(r)
++					defer ts.Close()
++
++					resp, body := testRequest(t, ts, tc.method, tc.path, nil)
++					if body != tc.expectedBody || resp.StatusCode != tc.expectedStatus {
++						t.Errorf("Expected status %d and body %s; got status %d and body %s for pattern %s",
++							tc.expectedStatus, tc.expectedBody, resp.StatusCode, body, tc.pattern)
++					}
++				}()
++
++				if panicked != tc.shouldPanic {
++					t.Errorf("Expected panic %t for pattern %s; got %t", tc.shouldPanic, tc.pattern, panicked)
+ 				}
++			})
++		}
++	}
++}
++
++func TestMuxHandleFuncMethodPattern(t *testing.T) {
++	r := NewRouter()
++	r.HandleFunc("GET /hapi/*", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("hapi GET"))
++	})
++	r.HandleFunc("del /hapi/{id}", func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("hapi DELETE " + URLParam(r, "id")))
++	})
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	testCases := []struct {
++		method         string
++		path           string
++		expectedBody   string
++		expectedStatus int
++	}{
++		{"GET", "/hapi/", "hapi GET", http.StatusOK},
++		{"GET", "/hapi/nested/resource", "hapi GET", http.StatusOK},
++		{"GET", "/hapi", "404 page not found\n", http.StatusNotFound},
++		{"POST", "/hapi/", "", http.StatusMethodNotAllowed},
++		{"DELETE", "/hapi/42", "hapi DELETE 42", http.StatusOK},
++	}
++
++	for _, tc := range testCases {
++		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
++			resp, body := testRequest(t, ts, tc.method, tc.path, nil)
++			if resp.StatusCode != tc.expectedStatus || body != tc.expectedBody {
++				t.Fatalf("expected status %d and body %q; got status %d and body %q",
++					tc.expectedStatus, tc.expectedBody, resp.StatusCode, body)
+ 			}
+ 		})
+ 	}

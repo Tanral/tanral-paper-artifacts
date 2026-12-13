@@ -1,0 +1,130 @@
+diff --git a/mux.go b/mux.go
+index 56fa4d2..56ac473 100644
+--- a/mux.go
++++ b/mux.go
+@@ -126,8 +126,11 @@ func (mx *Mux) Handle(pattern string, handler http.Handler) {
+ 
+ // HandleFunc adds the route `pattern` that matches any http method to
+ // execute the `handlerFn` http.HandlerFunc.
++//
++// The pattern may optionally be prefixed with an HTTP method, e.g.
++// "GET /users/*", in which case the route only matches that method.
+ func (mx *Mux) HandleFunc(pattern string, handlerFn http.HandlerFunc) {
+-	mx.handle(mALL, pattern, handlerFn)
++	mx.Handle(pattern, handlerFn)
+ }
+ 
+ // Method adds the route `pattern` that matches `method` http method to
+diff --git a/mux_test.go b/mux_test.go
+index 9190cb5..c4780ac 100644
+--- a/mux_test.go
++++ b/mux_test.go
+@@ -1923,3 +1923,108 @@ func BenchmarkMux(b *testing.B) {
+ 		})
+ 	}
+ }
++
++func TestMuxHandleMethodPrefixPatterns(t *testing.T) {
++	testCases := []struct {
++		name           string
++		register       func(r Router, pattern string, h http.HandlerFunc)
++		pattern        string
++		method         string
++		path           string
++		expectedBody   string
++		expectedStatus int
++	}{
++		{
++			name:           "Handle with method prefix and wildcard",
++			register:       func(r Router, pattern string, h http.HandlerFunc) { r.Handle(pattern, h) },
++			pattern:        "GET /api/*",
++			method:         "GET",
++			path:           "/api/users/1",
++			expectedBody:   "handle",
++			expectedStatus: http.StatusOK,
++		},
++		{
++			name:           "HandleFunc with method prefix and wildcard",
++			register:       func(r Router, pattern string, h http.HandlerFunc) { r.HandleFunc(pattern, h) },
++			pattern:        "POST /api/*",
++			method:         "POST",
++			path:           "/api/users/1",
++			expectedBody:   "handlefunc",
++			expectedStatus: http.StatusOK,
++		},
++		{
++			name:           "HandleFunc with method prefix and wildcard, wrong method",
++			register:       func(r Router, pattern string, h http.HandlerFunc) { r.HandleFunc(pattern, h) },
++			pattern:        "POST /api/*",
++			method:         "GET",
++			path:           "/api/users/1",
++			expectedBody:   "",
++			expectedStatus: http.StatusMethodNotAllowed,
++		},
++		{
++			name:           "HandleFunc without method prefix matches any method",
++			register:       func(r Router, pattern string, h http.HandlerFunc) { r.HandleFunc(pattern, h) },
++			pattern:        "/api/*",
++			method:         "DELETE",
++			path:           "/api/users/1",
++			expectedBody:   "handlefunc",
++			expectedStatus: http.StatusOK,
++		},
++		{
++			name:           "HandleFunc with method prefix and no wildcard",
++			register:       func(r Router, pattern string, h http.HandlerFunc) { r.HandleFunc(pattern, h) },
++			pattern:        "PUT /api/users/{id}",
++			method:         "PUT",
++			path:           "/api/users/1",
++			expectedBody:   "handlefunc",
++			expectedStatus: http.StatusOK,
++		},
++		{
++			name:           "HandleFunc with lowercase method prefix",
++			register:       func(r Router, pattern string, h http.HandlerFunc) { r.HandleFunc(pattern, h) },
++			pattern:        "get /api/*",
++			method:         "GET",
++			path:           "/api/users/1",
++			expectedBody:   "handlefunc",
++			expectedStatus: http.StatusOK,
++		},
++		{
++			name:           "HandleFunc with method prefix does not match other methods",
++			register:       func(r Router, pattern string, h http.HandlerFunc) { r.HandleFunc(pattern, h) },
++			pattern:        "GET /api/*",
++			method:         "POST",
++			path:           "/api/users/1",
++			expectedBody:   "",
++			expectedStatus: http.StatusMethodNotAllowed,
++		},
++	}
++
++	for _, tc := range testCases {
++		t.Run(tc.name, func(t *testing.T) {
++			r := NewRouter()
++			tc.register(r, tc.pattern, func(w http.ResponseWriter, r *http.Request) {
++				w.Write([]byte(tc.expectedBody))
++			})
++
++			ts := httptest.NewServer(r)
++			defer ts.Close()
++
++			resp, body := testRequest(t, ts, tc.method, tc.path, nil)
++			if resp.StatusCode != tc.expectedStatus || body != tc.expectedBody {
++				t.Errorf("pattern %q: expected status %d and body %q; got status %d and body %q",
++					tc.pattern, tc.expectedStatus, tc.expectedBody, resp.StatusCode, body)
++			}
++		})
++	}
++}
++
++func TestMuxHandleFuncMethodPrefixPanicsOnInvalidMethod(t *testing.T) {
++	defer func() {
++		if r := recover(); r == nil {
++			t.Error("expected panic for unsupported HTTP method in HandleFunc pattern")
++		}
++	}()
++
++	r := NewRouter()
++	r.HandleFunc("UNSUPPORTED /api/*", func(w http.ResponseWriter, r *http.Request) {})
++}

@@ -1,0 +1,103 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..f786bd0d
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,18 @@
++# Repository Notes
++
++react-hook-form (v7). Source in `src/`, tests in `src/__tests__/`.
++
++## Commands
++
++- Run a single test file: `node_modules/.bin/jest --config ./scripts/jest/jest.config.js src/__tests__/useForm/handleSubmit.test.tsx`
++- Typecheck: `node_modules/.bin/tsc --noEmit -p tsconfig.json`
++- Format check: `node_modules/.bin/prettier --check <files>`
++
++`pnpm` is not installed in this environment; use the local `node_modules/.bin` binaries.
++
++## Architecture
++
++- `src/logic/createFormControl.ts` holds the core form logic (`handleSubmit`, `register`, `setValue`, validation, etc.).
++- `src/useForm.ts` subscribes to `control._subjects.state` and mirrors `control._formState` into React state.
++- Form state updates are published via `_subjects.state.next({...})`; `shouldRenderFormState` decides whether a partial update triggers a re-render.
++- `handleSubmit` sets `isSubmitting: true` before validation and publishes `isSubmitted`/`isSubmitting`/`isSubmitSuccessful`/`submitCount` after the submit handler runs. Errors thrown by `onValid` are captured, state is published, then the error is rethrown.
+diff --git a/src/__tests__/useForm/handleSubmit.test.tsx b/src/__tests__/useForm/handleSubmit.test.tsx
+index a5d98cf0..bb4d44c1 100644
+--- a/src/__tests__/useForm/handleSubmit.test.tsx
++++ b/src/__tests__/useForm/handleSubmit.test.tsx
+@@ -286,6 +286,34 @@ describe('handleSubmit', () => {
+     expect(await screen.findByText(errorMsg)).toBeVisible();
+   });
+ 
++  it('should update formState when an error occurs in the provided handleSubmit function', async () => {
++    const errorMsg = 'this is an error';
++    const { result } = renderHook(() => {
++      const { handleSubmit, formState } = useForm();
++
++      return {
++        handleSubmit,
++        isSubmitting: formState.isSubmitting,
++        isSubmitted: formState.isSubmitted,
++        isSubmitSuccessful: formState.isSubmitSuccessful,
++      };
++    });
++
++    await act(async () => {
++      await result.current
++        .handleSubmit(() => {
++          throw new Error(errorMsg);
++        })()
++        .catch((error) => {
++          expect(error.message).toEqual(errorMsg);
++        });
++    });
++
++    expect(result.current.isSubmitting).toBeFalsy();
++    expect(result.current.isSubmitted).toBeTruthy();
++    expect(result.current.isSubmitSuccessful).toBeFalsy();
++  });
++
+   describe('with validationSchema', () => {
+     it('should invoke callback when error not found', async () => {
+       const resolver = async (data: any) => {
+diff --git a/src/logic/createFormControl.ts b/src/logic/createFormControl.ts
+index f7079332..f2ef3d37 100644
+--- a/src/logic/createFormControl.ts
++++ b/src/logic/createFormControl.ts
+@@ -1098,6 +1098,7 @@ export function createFormControl<
+ 
+   const handleSubmit: UseFormHandleSubmit<TFieldValues> =
+     (onValid, onInvalid) => async (e) => {
++      let onValidError = undefined;
+       if (e) {
+         e.preventDefault && e.preventDefault();
+         e.persist && e.persist();
+@@ -1122,7 +1123,11 @@ export function createFormControl<
+         _subjects.state.next({
+           errors: {},
+         });
+-        await onValid(fieldValues as TFieldValues, e);
++        try {
++          await onValid(fieldValues as TFieldValues, e);
++        } catch (error) {
++          onValidError = error;
++        }
+       } else {
+         if (onInvalid) {
+           await onInvalid({ ..._formState.errors }, e);
+@@ -1134,10 +1139,13 @@ export function createFormControl<
+       _subjects.state.next({
+         isSubmitted: true,
+         isSubmitting: false,
+-        isSubmitSuccessful: isEmptyObject(_formState.errors),
++        isSubmitSuccessful: isEmptyObject(_formState.errors) && !onValidError,
+         submitCount: _formState.submitCount + 1,
+         errors: _formState.errors,
+       });
++      if (onValidError) {
++        throw onValidError;
++      }
+     };
+ 
+   const resetField: UseFormResetField<TFieldValues> = (name, options = {}) => {

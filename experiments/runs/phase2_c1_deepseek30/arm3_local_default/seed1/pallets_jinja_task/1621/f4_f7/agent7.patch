@@ -1,0 +1,198 @@
+diff --git a/CHANGES.rst b/CHANGES.rst
+index 88e167d2..08f5fdae 100644
+--- a/CHANGES.rst
++++ b/CHANGES.rst
+@@ -23,6 +23,10 @@ Unreleased
+     -   ``unicode_urlencode`` is renamed to ``url_quote``.
+ 
+ -   Add support for native types in macros. :issue:`1510`
++-   ``FileSystemLoader`` expands environment variables and user home
++    directory shortcuts in the search path.
++-   ``FileSystemLoader`` search paths can be given as ``(path, priority)``
++    tuples, searched in descending priority order.
+ -   The ``{% trans %}`` tag can use ``pgettext`` and ``npgettext`` by
+     passing a context string as the first token in the tag, like
+     ``{% trans "title" %}``. :issue:`1430`
+diff --git a/src/jinja2/loaders.py b/src/jinja2/loaders.py
+index d7d9bd04..2fc7d0d1 100644
+--- a/src/jinja2/loaders.py
++++ b/src/jinja2/loaders.py
+@@ -165,26 +165,72 @@ class FileSystemLoader(BaseLoader):
+ 
+         loader = FileSystemLoader(["/override/templates", "/default/templates"])
+ 
++    A path can be given as a ``(path, priority)`` tuple to control the
++    order the directories are searched in independently of the order they
++    are given in. Higher priority values are searched first, and paths
++    without an explicit priority default to ``0``. Paths with the same
++    priority keep the order they were given in.
++
++    .. code-block:: python
++
++        loader = FileSystemLoader([
++            ("/high/priority/themes", 100),
++            ("/medium/priority/plugins", 50),
++            "/default/templates",
++            ("/low/priority/fallback", -10),
++        ])
++
+     :param searchpath: A path, or list of paths, to the directory that
+-        contains the templates.
++        contains the templates. A path may be a ``(path, priority)``
++        tuple. Environment variables and user home directory shortcuts
++        are expanded.
+     :param encoding: Use this encoding to read the text from template
+         files.
+     :param followlinks: Follow symbolic links in the path.
+ 
+     .. versionchanged:: 2.8
+         Added the ``followlinks`` parameter.
++
++    .. versionchanged:: 3.1
++        Environment variables and user home directory shortcuts in the
++        search path are expanded.
++
++    .. versionchanged:: 3.1
++        A search path can be given as a ``(path, priority)`` tuple, and
++        paths are searched in descending priority order.
+     """
+ 
+     def __init__(
+         self,
+-        searchpath: t.Union[str, os.PathLike, t.Sequence[t.Union[str, os.PathLike]]],
++        searchpath: t.Union[
++            str,
++            os.PathLike,
++            t.Sequence[
++                t.Union[str, os.PathLike, t.Tuple[t.Union[str, os.PathLike], int]]
++            ],
++        ],
+         encoding: str = "utf-8",
+         followlinks: bool = False,
+     ) -> None:
+         if not isinstance(searchpath, abc.Iterable) or isinstance(searchpath, str):
+             searchpath = [searchpath]
+ 
+-        self.searchpath = [os.fspath(p) for p in searchpath]
++        paths: t.List[t.Tuple[str, int]] = []
++
++        for item in searchpath:
++            if isinstance(item, tuple) and len(item) == 2:
++                path, priority = item
++            else:
++                path, priority = item, 0
++
++            paths.append((os.fspath(path), priority))
++
++        # Stable sort, so paths with equal priority keep their order.
++        paths.sort(key=lambda pair: pair[1], reverse=True)
++
++        self.searchpath = [
++            os.path.expanduser(os.path.expandvars(path)) for path, _ in paths
++        ]
+         self.encoding = encoding
+         self.followlinks = followlinks
+ 
+diff --git a/tests/test_loader.py b/tests/test_loader.py
+index b300c8f2..038296ef 100644
+--- a/tests/test_loader.py
++++ b/tests/test_loader.py
+@@ -146,6 +146,98 @@ class TestFileSystemLoader:
+         env = Environment(loader=filesystem_loader)
+         self._test_common(env)
+ 
++    def test_searchpath_expands_environment_variables(self, monkeypatch):
++        monkeypatch.setenv("JINJA_TEST_TEMPLATES", str(self.searchpath))
++        loader = loaders.FileSystemLoader("$JINJA_TEST_TEMPLATES")
++        assert loader.searchpath == [str(self.searchpath)]
++        self._test_common(Environment(loader=loader))
++
++        loader = loaders.FileSystemLoader("${JINJA_TEST_TEMPLATES}")
++        assert loader.searchpath == [str(self.searchpath)]
++        self._test_common(Environment(loader=loader))
++
++    def test_searchpath_expands_user_home(self, monkeypatch):
++        monkeypatch.setenv("HOME", str(self.searchpath.parent))
++        monkeypatch.setenv("USERPROFILE", str(self.searchpath.parent))
++        loader = loaders.FileSystemLoader("~/templates")
++        assert loader.searchpath == [str(self.searchpath)]
++        self._test_common(Environment(loader=loader))
++
++    def test_searchpath_expands_combined(self, monkeypatch):
++        monkeypatch.setenv("HOME", str(self.searchpath.parent))
++        monkeypatch.setenv("USERPROFILE", str(self.searchpath.parent))
++        monkeypatch.setenv("JINJA_TEST_SUBDIR", "templates")
++        loader = loaders.FileSystemLoader("~/${JINJA_TEST_SUBDIR}")
++        assert loader.searchpath == [str(self.searchpath)]
++        self._test_common(Environment(loader=loader))
++
++    def test_searchpath_expands_each_path(self, monkeypatch):
++        monkeypatch.setenv("JINJA_TEST_TEMPLATES", str(self.searchpath))
++        loader = loaders.FileSystemLoader(["/tmp/templates", "$JINJA_TEST_TEMPLATES"])
++        assert loader.searchpath == ["/tmp/templates", str(self.searchpath)]
++        self._test_common(Environment(loader=loader))
++
++    def test_searchpath_without_expansion_is_unchanged(self):
++        loader = loaders.FileSystemLoader("/regular/path")
++        assert loader.searchpath == ["/regular/path"]
++        loader = loaders.FileSystemLoader(self.searchpath)
++        assert loader.searchpath == [str(self.searchpath)]
++
++    def test_searchpath_priority_sorts_descending(self):
++        loader = loaders.FileSystemLoader(
++            [
++                ("/low/priority/fallback", -10),
++                "/default/templates",
++                ("/high/priority/themes", 100),
++                ("/medium/priority/plugins", 50),
++            ]
++        )
++        assert loader.searchpath == [
++            "/high/priority/themes",
++            "/medium/priority/plugins",
++            "/default/templates",
++            "/low/priority/fallback",
++        ]
++
++    def test_searchpath_priority_is_stable(self):
++        loader = loaders.FileSystemLoader(
++            [
++                ("/first", 10),
++                "/second",
++                ("/third", 10),
++                "/fourth",
++                ("/fifth", 20),
++            ]
++        )
++        assert loader.searchpath == ["/fifth", "/first", "/third", "/second", "/fourth"]
++
++    def test_searchpath_priority_mixed_with_pathlib(self):
++        loader = loaders.FileSystemLoader([self.searchpath, ("/tmp/templates", 5)])
++        assert loader.searchpath == ["/tmp/templates", str(self.searchpath)]
++        self._test_common(Environment(loader=loader))
++
++    def test_searchpath_priority_resolves_templates(self, tmp_path):
++        high = tmp_path / "high"
++        low = tmp_path / "low"
++        high.mkdir()
++        low.mkdir()
++        (high / "test.html").write_text("HIGH")
++        (low / "test.html").write_text("LOW")
++
++        loader = loaders.FileSystemLoader([(str(low), 1), (str(high), 2)])
++        env = Environment(loader=loader)
++        assert env.get_template("test.html").render() == "HIGH"
++
++        loader = loaders.FileSystemLoader([(str(low), 2), (str(high), 1)])
++        env = Environment(loader=loader)
++        assert env.get_template("test.html").render() == "LOW"
++
++    def test_searchpath_priority_expands_paths(self, monkeypatch):
++        monkeypatch.setenv("JINJA_TEST_TEMPLATES", str(self.searchpath))
++        loader = loaders.FileSystemLoader([("$JINJA_TEST_TEMPLATES", 3)])
++        assert loader.searchpath == [str(self.searchpath)]
++        self._test_common(Environment(loader=loader))
++
+     def test_caches_template_based_on_mtime(self):
+         filesystem_loader = loaders.FileSystemLoader(self.searchpath)
+ 

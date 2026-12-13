@@ -1,0 +1,479 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..97b40aa1
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,30 @@
++# Repository notes
++
++## Layout
++- `outlines/backends/` — backends that build logits processors (`xgrammar.py`,
++  `outlines_core.py`, `llguidance.py`). All subclass `BaseBackend` and expose
++  `get_{json_schema,regex,cfg}_logits_processor`.
++- `outlines/processors/base_logits_processor.py` — `OutlinesLogitsProcessor`
++  owns the `tensor_adapter` and normalizes tensor shapes in `__call__`.
++- `outlines/processors/tensor_adapters/` — `TensorAdapter` ABC (`base.py`) plus
++  per-library implementations registered in the `tensor_adapters` dict.
++
++## Tensor adapters
++- `OutlinesLogitsProcessor.__init__(tensor_library_name, custom_adapter=None)`.
++  `tensor_library_name="custom"` requires `custom_adapter` (else
++  `ValueError: custom_adapter must be provided`); passing `custom_adapter` with
++  any other library raises `ValueError: custom_adapter should only be provided`.
++- `XGrammarLogitsProcessor` / `XGrammarBackend` forward both parameters, so
++  custom adapters work for JSON schema, regex and CFG grammars.
++- XGrammar does its own masking inside `xgr.contrib.hf.LogitsProcessor`; the
++  adapter is only used for shape normalization in `__call__`.
++
++## Testing
++- `jax`, `tensorflow`, `mlx` and `llguidance` are not installed in this
++  environment; `tests/processors/test_base_processor.py` imports `jax.numpy` at
++  module level, so it needs a stub (or the real package) to be collected.
++- Tests that download models (`erwanf/gpt2-mini`, llama.cpp/MLX fixtures) fail
++  with `httpx.ProxyError: 403 Forbidden`; select offline tests with
++  `-k "not test_xgrammar_backend"` or run `tests/test_utils tests/types
++  tests/test_inputs.py tests/test_templates.py tests/test_cache.py`.
++- `ruff`/`flake8` are not installed; `setup.cfg` sets max line length 88.
+diff --git a/outlines/backends/xgrammar.py b/outlines/backends/xgrammar.py
+index fcb1672d..afcc7a2f 100644
+--- a/outlines/backends/xgrammar.py
++++ b/outlines/backends/xgrammar.py
+@@ -1,6 +1,6 @@
+ """Backend class for XGrammar."""
+ 
+-from typing import TYPE_CHECKING
++from typing import TYPE_CHECKING, Optional
+ 
+ from outlines.backends.base import BaseBackend
+ from outlines.models import SteerableModel
+@@ -9,6 +9,7 @@ from outlines.processors.base_logits_processor import (
+     OutlinesLogitsProcessor,
+     TensorType
+ )
++from outlines.processors.tensor_adapters import TensorAdapter
+ 
+ if TYPE_CHECKING:
+     from xgrammar.contrib.hf import LogitsProcessor
+@@ -22,12 +23,23 @@ class XGrammarLogitsProcessor(OutlinesLogitsProcessor):
+ 
+     """
+ 
+-    def __init__(self, compiled_grammar: str):
++    def __init__(
++        self,
++        compiled_grammar: str,
++        tensor_library_name: str = "torch",
++        custom_adapter: Optional[TensorAdapter] = None,
++    ):
+         """
+         Parameters
+         ----------
+         compiled_grammar: str
+             The compiled grammar to use to create the logits processor.
++        tensor_library_name: str
++            The name of the tensor library used by the model. Possible values
++            are "torch", "mlx", "numpy", "jax", "tensorflow" and "custom".
++        custom_adapter: Optional[TensorAdapter]
++            The custom tensor adapter to use when `tensor_library_name` is
++            "custom". It must implement the `TensorAdapter` interface.
+ 
+         """
+         import xgrammar as xgr
+@@ -35,7 +47,7 @@ class XGrammarLogitsProcessor(OutlinesLogitsProcessor):
+         self.xgr = xgr
+         self.compiled_grammar = compiled_grammar
+         self.xgrammar_logits_processor = None
+-        super().__init__("torch")
++        super().__init__(tensor_library_name, custom_adapter)
+ 
+     def reset(self):
+         """Reset the logits processor for a new generation."""
+@@ -79,7 +91,10 @@ class XGrammarBackend(BaseBackend):
+         self.grammar_compiler = xgr.GrammarCompiler(tokenizer_info)
+ 
+     def get_json_schema_logits_processor(
+-        self, json_schema: str
++        self,
++        json_schema: str,
++        tensor_library_name: str = "torch",
++        custom_adapter: Optional[TensorAdapter] = None,
+     ) -> "LogitsProcessor":
+         """Create a logits processor from a JSON schema.
+ 
+@@ -87,6 +102,11 @@ class XGrammarBackend(BaseBackend):
+         ----------
+         json_schema: str
+             The JSON schema to create a logits processor from.
++        tensor_library_name: str
++            The name of the tensor library used by the model.
++        custom_adapter: Optional[TensorAdapter]
++            The custom tensor adapter to use when `tensor_library_name` is
++            "custom".
+ 
+         Returns
+         -------
+@@ -97,15 +117,27 @@ class XGrammarBackend(BaseBackend):
+         compiled_grammar = self.grammar_compiler.compile_json_schema(
+             json_schema
+         )
+-        return XGrammarLogitsProcessor(compiled_grammar)
++        return XGrammarLogitsProcessor(
++            compiled_grammar, tensor_library_name, custom_adapter
++        )
+ 
+-    def get_regex_logits_processor(self, regex: str) -> "LogitsProcessor":
++    def get_regex_logits_processor(
++        self,
++        regex: str,
++        tensor_library_name: str = "torch",
++        custom_adapter: Optional[TensorAdapter] = None,
++    ) -> "LogitsProcessor":
+         """Create a logits processor from a regex.
+ 
+         Parameters
+         ----------
+         regex: str
+             The regex to create a logits processor from.
++        tensor_library_name: str
++            The name of the tensor library used by the model.
++        custom_adapter: Optional[TensorAdapter]
++            The custom tensor adapter to use when `tensor_library_name` is
++            "custom".
+ 
+         Returns
+         -------
+@@ -114,15 +146,27 @@ class XGrammarBackend(BaseBackend):
+ 
+         """
+         compiled_grammar = self.grammar_compiler.compile_regex(regex)
+-        return XGrammarLogitsProcessor(compiled_grammar)
++        return XGrammarLogitsProcessor(
++            compiled_grammar, tensor_library_name, custom_adapter
++        )
+ 
+-    def get_cfg_logits_processor(self, grammar: str) -> "LogitsProcessor":
++    def get_cfg_logits_processor(
++        self,
++        grammar: str,
++        tensor_library_name: str = "torch",
++        custom_adapter: Optional[TensorAdapter] = None,
++    ) -> "LogitsProcessor":
+         """Create a logits processor from a context-free grammar.
+ 
+         Parameters
+         ----------
+         grammar: str
+             The context-free grammar to create a logits processor from.
++        tensor_library_name: str
++            The name of the tensor library used by the model.
++        custom_adapter: Optional[TensorAdapter]
++            The custom tensor adapter to use when `tensor_library_name` is
++            "custom".
+ 
+         Returns
+         -------
+@@ -131,4 +175,6 @@ class XGrammarBackend(BaseBackend):
+ 
+         """
+         compiled_grammar = self.grammar_compiler.compile_grammar(grammar)
+-        return XGrammarLogitsProcessor(compiled_grammar)
++        return XGrammarLogitsProcessor(
++            compiled_grammar, tensor_library_name, custom_adapter
++        )
+diff --git a/outlines/processors/base_logits_processor.py b/outlines/processors/base_logits_processor.py
+index 9b4e4fe5..1e7b2c0e 100644
+--- a/outlines/processors/base_logits_processor.py
++++ b/outlines/processors/base_logits_processor.py
+@@ -1,10 +1,10 @@
+ """Base class for logits processors."""
+ 
+ from abc import abstractmethod
+-from typing import TypeVar
++from typing import Optional, TypeVar
+ 
+ from outlines.processors.tensor_adapters import (
+-    TensorAdapterImplementation,
++    TensorAdapter,
+     tensor_adapters,
+ )
+ 
+@@ -20,17 +20,38 @@ class OutlinesLogitsProcessor:
+     tensor library name specified in the constructor, is used to manipulate the
+     tensors using the appropriate library for the model (numpy, torch...).
+     """
+-    tensor_adapter: TensorAdapterImplementation
++    tensor_adapter: TensorAdapter
+ 
+-    def __init__(self, tensor_library_name: str):
++    def __init__(
++        self,
++        tensor_library_name: str,
++        custom_adapter: Optional[TensorAdapter] = None,
++    ):
+         """
+         Parameters
+         ----------
+         tensor_library_name
+             The name of the library to use to manipulate tensors. Possible
+-            values are "jax", "mlx", "numpy", "tensorflow" and "torch". You
+-            must choose the library that your model is using.
++            values are "jax", "mlx", "numpy", "tensorflow", "torch" and
++            "custom". You must choose the library that your model is using.
++        custom_adapter
++            The custom tensor adapter to use when `tensor_library_name` is
++            "custom". It must implement the `TensorAdapter` interface. It
++            must be `None` for any other tensor library.
++
+         """
++        if tensor_library_name == "custom":
++            if custom_adapter is None:
++                raise ValueError("custom_adapter must be provided")
++            self.tensor_adapter = custom_adapter
++            return
++
++        if custom_adapter is not None:
++            raise ValueError(
++                "custom_adapter should only be provided when "
++                "tensor_library_name is 'custom'"
++            )
++
+         # Temporary fix as torch raises a warning that can cause can an error
+         # with python 3.12.
+         if tensor_library_name == "torch":
+diff --git a/outlines/processors/tensor_adapters/__init__.py b/outlines/processors/tensor_adapters/__init__.py
+index 8e3afe7f..8f9da66a 100644
+--- a/outlines/processors/tensor_adapters/__init__.py
++++ b/outlines/processors/tensor_adapters/__init__.py
+@@ -2,6 +2,7 @@
+ 
+ from typing import Union
+ 
++from .base import TensorAdapter
+ from .jax import JAXTensorAdapter
+ from .mlx import MLXTensorAdapter
+ from .numpy import NumpyTensorAdapter
+@@ -24,3 +25,14 @@ TensorAdapterImplementation = Union[
+     TensorFlowTensorAdapter,
+     TorchTensorAdapter,
+ ]
++
++__all__ = [
++    "TensorAdapter",
++    "TensorAdapterImplementation",
++    "tensor_adapters",
++    "JAXTensorAdapter",
++    "MLXTensorAdapter",
++    "NumpyTensorAdapter",
++    "TensorFlowTensorAdapter",
++    "TorchTensorAdapter",
++]
+diff --git a/tests/backends/test_xgrammar.py b/tests/backends/test_xgrammar.py
+index 1133b9f0..ac0acc66 100644
+--- a/tests/backends/test_xgrammar.py
++++ b/tests/backends/test_xgrammar.py
+@@ -1,4 +1,5 @@
+ import pytest
++import torch
+ 
+ import llama_cpp
+ import transformers
+@@ -8,6 +9,10 @@ from outlines.backends.xgrammar import XGrammarLogitsProcessor
+ 
+ import outlines
+ from outlines.backends.xgrammar import XGrammarBackend
++from outlines.processors.tensor_adapters import (
++    NumpyTensorAdapter,
++    TorchTensorAdapter,
++)
+ 
+ try:
+     import mlx_lm
+@@ -93,3 +98,145 @@ def test_xgrammar_backend_invalid_model(model_llamacpp):
+         match="The xgrammar backend only supports Transformers models",
+     ):
+         XGrammarBackend(model_llamacpp)
++
++
++class MockTensorAdapter(TorchTensorAdapter):
++    """Custom tensor adapter used to test custom adapter support."""
++
++    library_name = "mock"
++
++
++def test_xgrammar_logits_processor_default_tensor_library():
++    processor = XGrammarLogitsProcessor("grammar")
++    assert isinstance(processor.tensor_adapter, TorchTensorAdapter)
++
++
++def test_xgrammar_logits_processor_custom_adapter():
++    adapter = MockTensorAdapter()
++    processor = XGrammarLogitsProcessor(
++        "grammar", tensor_library_name="custom", custom_adapter=adapter
++    )
++    assert processor.tensor_adapter is adapter
++
++
++def test_xgrammar_logits_processor_missing_custom_adapter():
++    with pytest.raises(ValueError, match="custom_adapter must be provided"):
++        XGrammarLogitsProcessor("grammar", tensor_library_name="custom")
++
++
++def test_xgrammar_logits_processor_unexpected_custom_adapter():
++    with pytest.raises(
++        ValueError, match="custom_adapter should only be provided"
++    ):
++        XGrammarLogitsProcessor(
++            "grammar", tensor_library_name="torch", custom_adapter=MockTensorAdapter()
++        )
++
++
++@pytest.fixture
++def backend_without_model():
++    """Backend whose grammar compiler is stubbed to avoid model downloads."""
++    backend = object.__new__(XGrammarBackend)
++
++    class StubCompiler:
++        def compile_json_schema(self, json_schema):
++            return f"json:{json_schema}"
++
++        def compile_regex(self, regex):
++            return f"regex:{regex}"
++
++        def compile_grammar(self, grammar):
++            return f"cfg:{grammar}"
++
++    backend.grammar_compiler = StubCompiler()
++    return backend
++
++
++def test_xgrammar_backend_custom_adapter(
++    backend_without_model, json_schema, regex, cfg
++):
++    adapter = MockTensorAdapter()
++
++    processor = backend_without_model.get_json_schema_logits_processor(
++        json_schema, tensor_library_name="custom", custom_adapter=adapter
++    )
++    assert processor.tensor_adapter is adapter
++    assert processor.compiled_grammar == f"json:{json_schema}"
++
++    processor = backend_without_model.get_regex_logits_processor(
++        regex, tensor_library_name="custom", custom_adapter=adapter
++    )
++    assert processor.tensor_adapter is adapter
++    assert processor.compiled_grammar == f"regex:{regex}"
++
++    processor = backend_without_model.get_cfg_logits_processor(
++        cfg, tensor_library_name="custom", custom_adapter=adapter
++    )
++    assert processor.tensor_adapter is adapter
++    assert processor.compiled_grammar == f"cfg:{cfg}"
++
++
++def test_xgrammar_backend_tensor_library_name(
++    backend_without_model, json_schema, regex, cfg
++):
++    processor = backend_without_model.get_json_schema_logits_processor(
++        json_schema, tensor_library_name="numpy"
++    )
++    assert isinstance(processor.tensor_adapter, NumpyTensorAdapter)
++
++    processor = backend_without_model.get_regex_logits_processor(
++        regex, tensor_library_name="numpy"
++    )
++    assert isinstance(processor.tensor_adapter, NumpyTensorAdapter)
++
++    processor = backend_without_model.get_cfg_logits_processor(
++        cfg, tensor_library_name="numpy"
++    )
++    assert isinstance(processor.tensor_adapter, NumpyTensorAdapter)
++
++
++def test_xgrammar_backend_invalid_custom_adapter(
++    backend_without_model, json_schema, regex, cfg
++):
++    with pytest.raises(ValueError, match="custom_adapter must be provided"):
++        backend_without_model.get_json_schema_logits_processor(
++            json_schema, tensor_library_name="custom"
++        )
++
++    with pytest.raises(ValueError, match="custom_adapter must be provided"):
++        backend_without_model.get_regex_logits_processor(
++            regex, tensor_library_name="custom"
++        )
++
++    with pytest.raises(ValueError, match="custom_adapter must be provided"):
++        backend_without_model.get_cfg_logits_processor(
++            cfg, tensor_library_name="custom"
++        )
++
++
++def test_xgrammar_logits_processor_custom_adapter_processes_logits():
++    import xgrammar as xgr
++
++    tokenizer_info = xgr.TokenizerInfo(["a", "b", "c"], vocab_size=3)
++    compiled_grammar = xgr.GrammarCompiler(tokenizer_info).compile_regex(r"[ab]")
++
++    class TrackingAdapter(MockTensorAdapter):
++        calls = []
++
++        def shape(self, tensor):
++            TrackingAdapter.calls.append("shape")
++            return super().shape(tensor)
++
++    adapter = TrackingAdapter()
++    processor = XGrammarLogitsProcessor(
++        compiled_grammar, tensor_library_name="custom", custom_adapter=adapter
++    )
++
++    input_ids = torch.tensor([[0]], dtype=torch.int32)
++    logits = torch.zeros((1, 3), dtype=torch.float32)
++    processed_logits = processor(input_ids, logits)
++
++    assert TrackingAdapter.calls
++    assert processed_logits[0, 2] == float("-inf")
++    assert processed_logits[0, 0] == 0
++    assert processed_logits[0, 1] == 0
+diff --git a/tests/processors/test_base_processor.py b/tests/processors/test_base_processor.py
+index 3b729410..e7ae4ad3 100644
+--- a/tests/processors/test_base_processor.py
++++ b/tests/processors/test_base_processor.py
+@@ -6,6 +6,7 @@ import pytest
+ import torch
+ 
+ from outlines.processors.base_logits_processor import OutlinesLogitsProcessor
++from outlines.processors.tensor_adapters import TorchTensorAdapter
+ 
+ try:
+     import mlx.core as mx
+@@ -100,3 +101,30 @@ def test_base_logits_processor_init_library_name(library):
+     assert processor.tensor_adapter is not None
+     with pytest.raises(NotImplementedError):
+         processor = MockLogitsProcessor("foo")
++
++
++class MockCustomTensorAdapter(TorchTensorAdapter):
++    """Custom adapter used to test the "custom" tensor library support."""
++
++    library_name = "custom"
++
++
++def test_base_logits_processor_custom_adapter():
++    adapter = MockCustomTensorAdapter()
++    processor = MockLogitsProcessor("custom", custom_adapter=adapter)
++    assert processor.tensor_adapter is adapter
++
++    input_ids = torch.tensor([[1, 2]], dtype=torch.int32)
++    logits = torch.tensor([[1.0, 2.0]], dtype=torch.float32)
++    processed_logits = processor(input_ids, logits)
++    assert processor.tensor_adapter.shape(processed_logits) == (1, 2)
++
++
++def test_base_logits_processor_missing_custom_adapter():
++    with pytest.raises(ValueError, match="custom_adapter must be provided"):
++        MockLogitsProcessor("custom")
++
++
++def test_base_logits_processor_unexpected_custom_adapter():
++    with pytest.raises(ValueError, match="custom_adapter should only be provided"):
++        MockLogitsProcessor("torch", custom_adapter=MockCustomTensorAdapter())

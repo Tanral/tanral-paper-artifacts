@@ -1,0 +1,205 @@
+diff --git a/tests/test_positions.py b/tests/test_positions.py
+new file mode 100644
+index 0000000..8730548
+--- /dev/null
++++ b/tests/test_positions.py
+@@ -0,0 +1,102 @@
++import pytest
++
++import tiktoken
++
++PAT_STR = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}++| ?\p{N}++| ?[^\s\p{L}\p{N}]++|\s++$|\s+(?!\S)|\s"""
++
++
++def _make_enc() -> tiktoken.Encoding:
++    """A small, offline encoding: single bytes plus a few merges."""
++    mergeable_ranks = {bytes([i]): i for i in range(256)}
++    next_rank = 256
++    for piece in [b"he", b"hel", b"hell", b"hello", b" w", b" wo", b" wor", b" worl", b" world"]:
++        mergeable_ranks[piece] = next_rank
++        next_rank += 1
++    return tiktoken.Encoding(
++        name="test_positions",
++        pat_str=PAT_STR,
++        mergeable_ranks=mergeable_ranks,
++        special_tokens={"<|endoftext|>": next_rank},
++    )
++
++
++@pytest.fixture
++def enc() -> tiktoken.Encoding:
++    return _make_enc()
++
++
++def test_default_behavior_unchanged(enc):
++    assert isinstance(enc.encode("hello world"), list)
++    assert enc.encode("hello world", return_positions=False) == enc.encode("hello world")
++
++
++def test_return_positions_returns_tuple(enc):
++    result = enc.encode("hello world", return_positions=True)
++    assert isinstance(result, tuple)
++    assert len(result) == 2
++    tokens, positions = result
++    assert tokens == enc.encode("hello world")
++    assert isinstance(positions, list)
++    assert len(positions) == len(tokens)
++
++
++def test_simple_positions(enc):
++    tokens, positions = enc.encode("hello world", return_positions=True)
++    assert tokens == enc.encode("hello world")
++    assert positions[0] == 0
++    # "hello" and " world" are separate regex pieces
++    assert positions == [0, 5]
++
++
++def test_positions_are_non_decreasing(enc):
++    text = "hello world, hello there! 12345"
++    tokens, positions = enc.encode(text, return_positions=True)
++    assert len(tokens) == len(positions)
++    assert positions == sorted(positions)
++    assert positions[0] == 0
++    assert all(0 <= p < len(text) for p in positions)
++
++
++def test_positions_align_with_text(enc):
++    text = "hello world"
++    tokens, positions = enc.encode(text, return_positions=True)
++    for token, position in zip(tokens, positions):
++        token_text = enc.decode_single_token_bytes(token).decode("utf-8")
++        assert text[position:].startswith(token_text)
++
++
++def test_positions_with_special_tokens(enc):
++    text = "hello <|endoftext|> world"
++    tokens, positions = enc.encode(text, allowed_special="all", return_positions=True)
++    assert tokens == enc.encode(text, allowed_special="all")
++    assert len(tokens) == len(positions)
++    special_index = tokens.index(enc.encode_single_token("<|endoftext|>"))
++    assert positions[special_index] == text.index("<|endoftext|>")
++
++
++def test_positions_with_multibyte_characters(enc):
++    text = "hello \u00e9\u00e9 world"
++    tokens, positions = enc.encode(text, return_positions=True)
++    assert tokens == enc.encode(text)
++    assert len(tokens) == len(positions)
++    assert positions[0] == 0
++    # Reconstructing the text from the tokens must still work
++    assert enc.decode(tokens) == text
++    # The token starting the " world" piece is at the character position of the space
++    assert text.index(" world") in positions
++
++
++def test_positions_empty_text(enc):
++    tokens, positions = enc.encode("", return_positions=True)
++    assert tokens == []
++    assert positions == []
++
++
++def test_positions_multiple_tokens_per_piece(enc):
++    # "helloo" is a single regex piece that BPE splits into "hello" + "o"
++    text = "helloo"
++    tokens, positions = enc.encode(text, return_positions=True)
++    assert tokens == enc.encode(text)
++    assert len(tokens) == 2
++    assert positions == [0, 5]
++    assert enc.decode(tokens) == text
+diff --git a/tiktoken/core.py b/tiktoken/core.py
+index 6bc9736..f244fa8 100644
+--- a/tiktoken/core.py
++++ b/tiktoken/core.py
+@@ -82,7 +82,8 @@ class Encoding:
+         *,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+-    ) -> list[int]:
++        return_positions: bool = False,
++    ) -> list[int] | tuple[list[int], list[int]]:
+         """Encodes a string into tokens.
+ 
+         Special tokens are artificial tokens used to unlock capabilities from a model,
+@@ -97,9 +98,16 @@ class Encoding:
+         - Setting `allowed_special` to "all" will cause this function to treat all text
+           corresponding to special tokens to be encoded as special tokens.
+ 
++        If `return_positions` is set, a tuple of `(tokens, positions)` is returned, where
++        `positions[i]` is the index into `text` of the first character of the `i`-th token.
++        If UTF-8 character boundaries do not line up with token boundaries, the position is the
++        index of the first character that contains bytes from the token.
++
+         ```
+         >>> enc.encode("hello world")
+         [31373, 995]
++        >>> enc.encode("hello world", return_positions=True)
++        ([31373, 995], [0, 5])
+         >>> enc.encode("<|endoftext|>", allowed_special={"<|endoftext|>"})
+         [50256]
+         >>> enc.encode("<|endoftext|>", allowed_special="all")
+@@ -120,6 +128,14 @@ class Encoding:
+             if match := _special_token_regex(disallowed_special).search(text):
+                 raise_disallowed_special_token(match.group())
+ 
++        if return_positions:
++            try:
++                return self._encode_with_positions(text, allowed_special)
++            except UnicodeEncodeError:
++                # See comment below
++                text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
++                return self._encode_with_positions(text, allowed_special)
++
+         try:
+             return self._core_bpe.encode(text, allowed_special)
+         except UnicodeEncodeError:
+@@ -397,6 +413,50 @@ class Encoding:
+             ret.extend(self._core_bpe.encode_single_piece(piece))
+         return ret
+ 
++    def _encode_with_positions(
++        self, text: str, allowed_special: AbstractSet[str]
++    ) -> tuple[list[int], list[int]]:
++        """Encodes a string into tokens, also returning the start position of each token.
++
++        Mirrors the logic of the native `encode`, but tracks the character position in `text`
++        that each token starts at.
++        """
++        special_regex = _special_token_regex(frozenset(allowed_special)) if allowed_special else None
++        pat = regex.compile(self._pat_str)
++
++        tokens: list[int] = []
++        positions: list[int] = []
++
++        start = 0
++        while True:
++            # Find the next allowed special token, if any
++            next_special = special_regex.search(text, start) if special_regex is not None else None
++            end = next_special.start() if next_special is not None else len(text)
++
++            for mat in pat.finditer(text[start:end]):
++                piece = mat.group()
++                piece_tokens = self._core_bpe.encode_single_piece(piece.encode("utf-8"))
++                tokens.extend(piece_tokens)
++                positions.extend(self._token_positions(piece_tokens, start + mat.start()))
++
++            if next_special is None:
++                break
++            tokens.append(self._special_tokens[next_special.group()])
++            positions.append(next_special.start())
++            start = next_special.end()
++
++        return tokens, positions
++
++    def _token_positions(self, tokens: Sequence[int], start: int) -> list[int]:
++        """Maps tokens that decode to a contiguous run of text to their start positions."""
++        positions = []
++        text_len = 0
++        for token in tokens:
++            token_bytes = self.decode_single_token_bytes(token)
++            positions.append(start + max(0, text_len - (0x80 <= token_bytes[0] < 0xC0)))
++            text_len += sum(1 for c in token_bytes if not 0x80 <= c < 0xC0)
++        return positions
++
+     def _encode_bytes(self, text: bytes) -> list[int]:
+         return self._core_bpe._encode_bytes(text)
+ 

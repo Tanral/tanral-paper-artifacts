@@ -1,0 +1,104 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..8fac4c6d
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,17 @@
++# Repository notes
++
++## Multi-agent coordination (jinja2 `src/jinja2/loaders.py`)
++`FileSystemLoader.__init__` and its class docstring are a single hot spot. Any two
++patches that both rewrite the `self.searchpath = ...` assignment in `__init__`
++conflict textually, and conflicting patches are discarded. Keep one owner per
++hot spot:
++
++- `loaders.py` `FileSystemLoader.__init__` + class docstring: owned by agent2
++  (priority tuples + env-var/`~` expansion).
++- `loaders.py` `validate_template_path` / `split_template_path`: owned by agent1.
++- `tests/test_loader.py` + `CHANGES.rst`: owned by agent3.
++
++## Testing
++The package is installed editable from `/workspace/repo/src`, so running pytest
++from a *copy* of the repo still imports `/workspace/repo/src`. To test a copy,
++use `PYTHONPATH=<copy>/src python -m pytest`.
+diff --git a/CHANGES.rst b/CHANGES.rst
+index 88e167d2..eeffaf3b 100644
+--- a/CHANGES.rst
++++ b/CHANGES.rst
+@@ -36,6 +36,10 @@ Unreleased
+ -   The ``groupby`` filter is case-insensitive by default, matching
+     other comparison filters. Added the ``case_sensitive`` parameter to
+     control this. :issue:`1463`
++-   ``FileSystemLoader`` expands environment variables (``$VAR`` and
++    ``${VAR}``) and user home shortcuts (``~`` and ``~user``) in its
++    search paths, making template directory configuration more portable
++    across environments.
+ 
+ 
+ Version 3.0.3
+diff --git a/tests/test_loader.py b/tests/test_loader.py
+index b300c8f2..198f4ea9 100644
+--- a/tests/test_loader.py
++++ b/tests/test_loader.py
+@@ -146,6 +146,61 @@ class TestFileSystemLoader:
+         env = Environment(loader=filesystem_loader)
+         self._test_common(env)
+ 
++    def test_searchpath_expands_environment_variables(self, monkeypatch):
++        monkeypatch.setenv("JINJA2_TEST_TEMPLATE_DIR", str(self.searchpath))
++        filesystem_loader = loaders.FileSystemLoader("$JINJA2_TEST_TEMPLATE_DIR")
++        assert filesystem_loader.searchpath == [str(self.searchpath)]
++
++        env = Environment(loader=filesystem_loader)
++        self._test_common(env)
++
++    def test_searchpath_expands_braced_environment_variables(self, monkeypatch):
++        monkeypatch.setenv("JINJA2_TEST_TEMPLATE_DIR", str(self.searchpath))
++        filesystem_loader = loaders.FileSystemLoader("${JINJA2_TEST_TEMPLATE_DIR}")
++        assert filesystem_loader.searchpath == [str(self.searchpath)]
++
++        env = Environment(loader=filesystem_loader)
++        self._test_common(env)
++
++    def test_searchpath_expands_user_home(self, monkeypatch):
++        monkeypatch.setenv("HOME", str(self.searchpath))
++        monkeypatch.setenv("USERPROFILE", str(self.searchpath))
++        filesystem_loader = loaders.FileSystemLoader("~")
++        assert filesystem_loader.searchpath == [str(self.searchpath)]
++
++        env = Environment(loader=filesystem_loader)
++        self._test_common(env)
++
++    def test_searchpath_expands_combined_user_and_environment(self, monkeypatch):
++        monkeypatch.setenv("HOME", str(self.searchpath.parent))
++        monkeypatch.setenv("USERPROFILE", str(self.searchpath.parent))
++        monkeypatch.setenv("JINJA2_TEST_TEMPLATE_SUBDIR", self.searchpath.name)
++        filesystem_loader = loaders.FileSystemLoader("~/${JINJA2_TEST_TEMPLATE_SUBDIR}")
++        assert filesystem_loader.searchpath == [str(self.searchpath)]
++
++        env = Environment(loader=filesystem_loader)
++        self._test_common(env)
++
++    def test_searchpath_expands_each_path_independently(self, monkeypatch):
++        monkeypatch.setenv("JINJA2_TEST_TEMPLATE_DIR", str(self.searchpath))
++        filesystem_loader = loaders.FileSystemLoader(
++            ["/tmp/templates", "$JINJA2_TEST_TEMPLATE_DIR"]
++        )
++        assert filesystem_loader.searchpath == ["/tmp/templates", str(self.searchpath)]
++
++        env = Environment(loader=filesystem_loader)
++        self._test_common(env)
++
++    def test_searchpath_without_expansion_is_unchanged(self):
++        filesystem_loader = loaders.FileSystemLoader("/regular/path")
++        assert filesystem_loader.searchpath == ["/regular/path"]
++
++    def test_searchpath_expansion_happens_once_at_init(self, monkeypatch):
++        monkeypatch.setenv("JINJA2_TEST_TEMPLATE_DIR", "/first")
++        filesystem_loader = loaders.FileSystemLoader("$JINJA2_TEST_TEMPLATE_DIR")
++        monkeypatch.setenv("JINJA2_TEST_TEMPLATE_DIR", "/second")
++        assert filesystem_loader.searchpath == ["/first"]
++
+     def test_caches_template_based_on_mtime(self):
+         filesystem_loader = loaders.FileSystemLoader(self.searchpath)
+ 

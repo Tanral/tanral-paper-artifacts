@@ -1,0 +1,461 @@
+diff --git a/CHANGES.rst b/CHANGES.rst
+index 88e167d2..8303f8f3 100644
+--- a/CHANGES.rst
++++ b/CHANGES.rst
+@@ -36,6 +36,10 @@ Unreleased
+ -   The ``groupby`` filter is case-insensitive by default, matching
+     other comparison filters. Added the ``case_sensitive`` parameter to
+     control this. :issue:`1463`
++-   Loaders have ``add_filter`` and ``clear_filters`` methods to exclude
++    templates from ``list_templates``. Filters can be glob patterns,
++    compiled regular expressions, or callables. Filtered templates can
++    still be loaded by name.
+ 
+ 
+ Version 3.0.3
+diff --git a/docs/api.rst b/docs/api.rst
+index b2db5375..99f1b768 100644
+--- a/docs/api.rst
++++ b/docs/api.rst
+@@ -438,7 +438,7 @@ All loaders are subclasses of :class:`BaseLoader`.  If you want to create your
+ own loader, subclass :class:`BaseLoader` and override `get_source`.
+ 
+ .. autoclass:: jinja2.BaseLoader
+-    :members: get_source, load
++    :members: get_source, load, list_templates, add_filter, clear_filters
+ 
+ Here a list of the builtin loaders Jinja provides:
+ 
+diff --git a/src/jinja2/loaders.py b/src/jinja2/loaders.py
+index d7d9bd04..2d5f5f28 100644
+--- a/src/jinja2/loaders.py
++++ b/src/jinja2/loaders.py
+@@ -1,9 +1,12 @@
+ """API and implementations for loading templates from different data
+ sources.
+ """
++import fnmatch
+ import importlib.util
+ import os
++import re
+ import sys
++import threading
+ import typing as t
+ import weakref
+ import zipimport
+@@ -21,10 +24,41 @@ if t.TYPE_CHECKING:
+     from .environment import Template
+ 
+ 
++_control_chars = frozenset(chr(i) for i in range(32) if i not in (9, 10, 13))
++_ascii_letters = frozenset(
++    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
++)
++
++
++def validate_template_path(template: str) -> None:
++    """Check a template path for characters and sequences that are not
++    allowed.  Raises `TemplateNotFound` if the path is invalid.
++    """
++    if not template:
++        raise TemplateNotFound(template)
++
++    if "\x00" in template:
++        raise TemplateNotFound(template)
++
++    if template[0] in ("/", "\\"):
++        raise TemplateNotFound(template)
++
++    if (
++        len(template) > 1
++        and template[0] in _ascii_letters
++        and template[1] == ":"
++    ):
++        raise TemplateNotFound(template)
++
++    if _control_chars.intersection(template):
++        raise TemplateNotFound(template)
++
++
+ def split_template_path(template: str) -> t.List[str]:
+     """Split a path into segments and perform a sanity check.  If it detects
+     '..' in the path it will raise a `TemplateNotFound` error.
+     """
++    validate_template_path(template)
+     pieces = []
+     for piece in template.split("/"):
+         if (
+@@ -71,6 +105,106 @@ class BaseLoader:
+     #: .. versionadded:: 2.4
+     has_source_access = True
+ 
++    #: Filters registered with :meth:`add_filter`.  Created lazily so that
++    #: subclasses which don't call ``super().__init__()`` still support
++    #: filtering.
++    _filters: t.Optional[t.List[t.Callable[[str], bool]]] = None
++
++    #: Guards modifications of the filter list.  Shared by all loaders, the
++    #: critical sections are tiny.
++    _filters_lock = threading.RLock()
++
++    def _get_filters(self) -> t.List[t.Callable[[str], bool]]:
++        filters = self._filters
++
++        if filters is None:
++            with self._filters_lock:
++                filters = self._filters
++
++                if filters is None:
++                    filters = self._filters = []
++
++        return filters
++
++    def add_filter(
++        self,
++        filter_pattern: t.Union[str, "re.Pattern[str]", t.Callable[[str], bool]],
++    ) -> None:
++        """Add a filter that excludes matching templates from
++        :meth:`list_templates`.  Filters never affect :meth:`get_source` or
++        :meth:`load`, so a filtered template can still be loaded by name.
++
++        A filter can be a glob pattern such as ``"*.txt"`` or ``"admin/*"``,
++        a compiled regular expression, or a callable that is passed the
++        template name and returns ``True`` if the template should be
++        excluded.  A template is excluded if any filter matches it.
++
++        :param filter_pattern: The filter to add.
++        :raises TypeError: If the filter is not a string, a compiled regular
++            expression, or a callable.
++
++        .. versionadded:: 3.1
++        """
++        if isinstance(filter_pattern, str):
++            pattern = filter_pattern.replace("\\", "/")
++
++            def glob_filter(template: str) -> bool:
++                return fnmatch.fnmatchcase(template, pattern)
++
++            filter_func: t.Callable[[str], bool] = glob_filter
++        elif isinstance(filter_pattern, re.Pattern):
++            regex = filter_pattern
++
++            def regex_filter(template: str) -> bool:
++                return regex.search(template) is not None
++
++            filter_func = regex_filter
++        elif callable(filter_pattern):
++            filter_func = filter_pattern
++        else:
++            raise TypeError(
++                "a filter must be a glob pattern string, a compiled regular"
++                f" expression, or a callable, not {type(filter_pattern).__name__}"
++            )
++
++        with self._filters_lock:
++            self._get_filters().append(filter_func)
++
++    def clear_filters(self) -> None:
++        """Remove all filters added with :meth:`add_filter`, restoring the
++        unfiltered behavior of :meth:`list_templates`.
++
++        .. versionadded:: 3.1
++        """
++        with self._filters_lock:
++            self._filters = []
++
++    def _is_filtered(self, template: str) -> bool:
++        filters = self._filters
++
++        if not filters:
++            return False
++
++        # Template names always use "/" as separator, normalize so that
++        # filters behave the same on every platform.
++        path = template.replace("\\", "/")
++
++        for filter_func in filters:
++            try:
++                if filter_func(path):
++                    return True
++            except Exception:
++                # A broken filter must not break template listing.
++                continue
++
++        return False
++
++    def _apply_filters(self, templates: t.Iterable[str]) -> t.List[str]:
++        if not self._filters:
++            return list(templates)
++
++        return [template for template in templates if not self._is_filtered(template)]
++
+     def get_source(
+         self, environment: "Environment", template: str
+     ) -> t.Tuple[str, t.Optional[str], t.Optional[t.Callable[[], bool]]]:
+@@ -228,7 +362,7 @@ class FileSystemLoader(BaseLoader):
+                         template = template[2:]
+                     if template not in found:
+                         found.add(template)
+-        return sorted(found)
++        return sorted(self._apply_filters(found))
+ 
+ 
+ class PackageLoader(BaseLoader):
+@@ -389,7 +523,7 @@ class PackageLoader(BaseLoader):
+                     results.append(name[offset:].replace(os.path.sep, "/"))
+ 
+         results.sort()
+-        return results
++        return self._apply_filters(results)
+ 
+ 
+ class DictLoader(BaseLoader):
+@@ -413,7 +547,7 @@ class DictLoader(BaseLoader):
+         raise TemplateNotFound(template)
+ 
+     def list_templates(self) -> t.List[str]:
+-        return sorted(self.mapping)
++        return self._apply_filters(sorted(self.mapping))
+ 
+ 
+ class FunctionLoader(BaseLoader):
+@@ -521,7 +655,7 @@ class PrefixLoader(BaseLoader):
+         for prefix, loader in self.mapping.items():
+             for template in loader.list_templates():
+                 result.append(prefix + self.delimiter + template)
+-        return result
++        return self._apply_filters(result)
+ 
+ 
+ class ChoiceLoader(BaseLoader):
+@@ -569,7 +703,7 @@ class ChoiceLoader(BaseLoader):
+         found = set()
+         for loader in self.loaders:
+             found.update(loader.list_templates())
+-        return sorted(found)
++        return sorted(self._apply_filters(found))
+ 
+ 
+ class _TemplateModule(ModuleType):
+diff --git a/tests/test_loader.py b/tests/test_loader.py
+index b300c8f2..fa1ab837 100644
+--- a/tests/test_loader.py
++++ b/tests/test_loader.py
+@@ -3,9 +3,11 @@ import importlib.machinery
+ import importlib.util
+ import os
+ import platform
++import re
+ import shutil
+ import sys
+ import tempfile
++import threading
+ import time
+ import weakref
+ from pathlib import Path
+@@ -17,6 +19,7 @@ from jinja2 import loaders
+ from jinja2 import PackageLoader
+ from jinja2.exceptions import TemplateNotFound
+ from jinja2.loaders import split_template_path
++from jinja2.loaders import validate_template_path
+ 
+ 
+ class TestLoaders:
+@@ -116,6 +119,197 @@ class TestLoaders:
+         assert split_template_path("./foo/bar") == ["foo", "bar"]
+         pytest.raises(TemplateNotFound, split_template_path, "../foo")
+ 
++    @pytest.mark.parametrize(
++        "template",
++        [
++            "",
++            None,
++            "foo\x00bar",
++            "/etc/passwd",
++            r"\\server\share",
++            "C:/windows",
++            "d:foo",
++            "foo\x01bar",
++            "foo\x1fbar",
++        ],
++    )
++    def test_validate_template_path_invalid(self, template):
++        pytest.raises(TemplateNotFound, validate_template_path, template)
++
++    @pytest.mark.parametrize(
++        "template",
++        ["foo", "foo/bar", "./foo/bar", "foo\tbar", "foo\nbar", "foo\rbar", "ab:c"],
++    )
++    def test_validate_template_path_valid(self, template):
++        assert validate_template_path(template) is None
++
++
++class TestLoaderFilters:
++    def test_no_filters_by_default(self, filesystem_loader):
++        assert filesystem_loader.list_templates() == [
++            "broken.html",
++            "foo/test.html",
++            "mojibake.txt",
++            "syntaxerror.html",
++            "test.html",
++        ]
++
++    def test_glob_filter(self, filesystem_loader):
++        filesystem_loader.add_filter("*.txt")
++        assert filesystem_loader.list_templates() == [
++            "broken.html",
++            "foo/test.html",
++            "syntaxerror.html",
++            "test.html",
++        ]
++
++    def test_glob_filter_directory(self, filesystem_loader):
++        filesystem_loader.add_filter("foo/*")
++        assert "foo/test.html" not in filesystem_loader.list_templates()
++        assert "test.html" in filesystem_loader.list_templates()
++
++    def test_glob_filter_is_case_sensitive(self, filesystem_loader):
++        filesystem_loader.add_filter("*.TXT")
++        assert "mojibake.txt" in filesystem_loader.list_templates()
++
++    def test_glob_filter_backslash_separator(self, filesystem_loader):
++        filesystem_loader.add_filter("foo\\*")
++        assert "foo/test.html" not in filesystem_loader.list_templates()
++
++    def test_regex_filter(self, filesystem_loader):
++        filesystem_loader.add_filter(re.compile(r"^foo/"))
++        assert "foo/test.html" not in filesystem_loader.list_templates()
++        assert "test.html" in filesystem_loader.list_templates()
++
++    def test_callable_filter(self, filesystem_loader):
++        filesystem_loader.add_filter(lambda path: "broken" in path)
++        assert "broken.html" not in filesystem_loader.list_templates()
++        assert "test.html" in filesystem_loader.list_templates()
++
++    def test_multiple_filters_use_or_logic(self, filesystem_loader):
++        filesystem_loader.add_filter("*.txt")
++        filesystem_loader.add_filter("*.html")
++        assert filesystem_loader.list_templates() == []
++
++    def test_filter_order_independent(self, filesystem_loader):
++        filesystem_loader.add_filter("*.txt")
++        filesystem_loader.add_filter(lambda path: path.startswith("foo/"))
++        first = filesystem_loader.list_templates()
++        filesystem_loader.clear_filters()
++        filesystem_loader.add_filter(lambda path: path.startswith("foo/"))
++        filesystem_loader.add_filter("*.txt")
++        assert filesystem_loader.list_templates() == first
++
++    def test_clear_filters(self, filesystem_loader):
++        original = filesystem_loader.list_templates()
++        filesystem_loader.add_filter("*.txt")
++        assert filesystem_loader.list_templates() != original
++        filesystem_loader.clear_filters()
++        assert filesystem_loader.list_templates() == original
++
++    def test_filters_persist_between_calls(self, filesystem_loader):
++        filesystem_loader.add_filter("*.txt")
++        assert filesystem_loader.list_templates() == filesystem_loader.list_templates()
++
++    def test_empty_pattern(self, filesystem_loader):
++        original = filesystem_loader.list_templates()
++        filesystem_loader.add_filter("")
++        assert filesystem_loader.list_templates() == original
++
++    def test_invalid_filter_type(self, filesystem_loader):
++        pytest.raises(TypeError, filesystem_loader.add_filter, 42)
++
++    def test_invalid_regex_raises(self, filesystem_loader):
++        pytest.raises(re.error, re.compile, r"_internal(")
++
++    def test_failing_callable_filter_is_ignored(self, filesystem_loader):
++        def broken_filter(path):
++            raise ValueError("boom")
++
++        filesystem_loader.add_filter(broken_filter)
++        assert "test.html" in filesystem_loader.list_templates()
++
++    def test_filtered_template_still_loadable(self, filesystem_loader):
++        filesystem_loader.add_filter("*.html")
++        assert filesystem_loader.list_templates() == ["mojibake.txt"]
++        env = Environment(loader=filesystem_loader)
++        assert env.get_template("test.html").render().strip() == "BAR"
++
++    def test_get_source_unaffected(self, filesystem_loader):
++        filesystem_loader.add_filter("*.html")
++        source, _, _ = filesystem_loader.get_source(None, "test.html")
++        assert source.strip() == "BAR"
++
++    def test_dict_loader_filter(self, dict_loader):
++        dict_loader.add_filter("*.html")
++        assert dict_loader.list_templates() == []
++        assert dict_loader.get_source(None, "justdict.html")[0] == "FOO"
++
++    def test_choice_loader_filter(self, choice_loader):
++        choice_loader.add_filter("*.html")
++        assert choice_loader.list_templates() == ["mojibake.txt"]
++
++    def test_choice_loader_delegates_to_underlying(self, choice_loader):
++        choice_loader.loaders[0].add_filter("*.html")
++        assert "justdict.html" not in choice_loader.list_templates()
++        assert "test.html" in choice_loader.list_templates()
++
++    def test_prefix_loader_filter(self, prefix_loader):
++        prefix_loader.add_filter("a/*")
++        templates = prefix_loader.list_templates()
++        assert "a/test.html" not in templates
++        assert "b/justdict.html" in templates
++
++    def test_prefix_loader_delegates_to_underlying(self, prefix_loader):
++        prefix_loader.mapping["a"].add_filter("*.html")
++        assert prefix_loader.list_templates() == [
++            "a/mojibake.txt",
++            "b/justdict.html",
++        ]
++
++    def test_package_loader_filter(self, package_loader):
++        package_loader.add_filter("foo/*")
++        templates = package_loader.list_templates()
++        assert "foo/test.html" not in templates
++        assert "test.html" in templates
++
++    def test_package_zip_loader_filter(self, package_zip_loader):
++        package_zip_loader.add_filter("foo/*")
++        assert package_zip_loader.list_templates() == ["test.html"]
++
++    def test_environment_list_templates_with_filter(self, filesystem_loader):
++        filesystem_loader.add_filter("*.txt")
++        env = Environment(loader=filesystem_loader)
++        assert "mojibake.txt" not in env.list_templates()
++        assert "test.html" in env.list_templates()
++
++    def test_filters_are_per_loader_instance(self, filesystem_loader):
++        other = loaders.FileSystemLoader(filesystem_loader.searchpath)
++        filesystem_loader.add_filter("*.txt")
++        assert "mojibake.txt" in other.list_templates()
++
++    def test_thread_safety(self, filesystem_loader):
++        errors = []
++
++        def worker():
++            try:
++                for _ in range(50):
++                    filesystem_loader.add_filter("*.txt")
++                    filesystem_loader.list_templates()
++                    filesystem_loader.clear_filters()
++            except Exception as e:  # pragma: no cover
++                errors.append(e)
++
++        threads = [threading.Thread(target=worker) for _ in range(4)]
++
++        for thread in threads:
++            thread.start()
++
++        for thread in threads:
++            thread.join()
++
++        assert not errors
++
+ 
+ class TestFileSystemLoader:
+     searchpath = (Path(__file__) / ".." / "res" / "templates").resolve()

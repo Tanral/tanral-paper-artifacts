@@ -1,0 +1,332 @@
+diff --git a/-n b/-n
+new file mode 100644
+index 0000000..7663aa7
+--- /dev/null
++++ b/-n
+@@ -0,0 +1 @@
++edited
+diff --git a/CHANGES.rst b/CHANGES.rst
+index 2db769f..23c6321 100644
+--- a/CHANGES.rst
++++ b/CHANGES.rst
+@@ -62,6 +62,11 @@ Unreleased
+ -   Contexts created during shell completion are closed properly, fixing
+     ``ResourceWarning``s when using ``click.File``. :issue:`2644` :pr:`2800`
+     :pr:`2767`
++-   ``click.edit()`` supports opening multiple files at once by passing an
++    iterable of filenames to the ``filename`` parameter. :issue:`2790`
++-   ``click.edit()`` supports passing additional command line arguments to the
++    editor with the ``editor_args`` parameter, such as opening a file at a
++    specific line. :issue:`2791`
+ 
+ 
+ Version 8.1.8
+diff --git a/docs/utils.rst b/docs/utils.rst
+index 995c171..6576f63 100644
+--- a/docs/utils.rst
++++ b/docs/utils.rst
+@@ -217,6 +217,22 @@ Example usage::
+     import click
+     click.edit(filename='/etc/passwd')
+ 
++Multiple files can be opened at once by passing an iterable of filenames, if
++the editor supports it.
++
++Example usage::
++
++    import click
++    click.edit(filename=['/etc/passwd', '/etc/hosts'])
++
++Additional command line arguments can be passed to the editor with
++``editor_args``, for example to open a file at a specific line.
++
++Example usage::
++
++    import click
++    click.edit(filename='code.py', editor='vim', editor_args=['-n', '+10'])
++
+ 
+ Launching Applications
+ ----------------------
+diff --git a/src/click/_termui_impl.py b/src/click/_termui_impl.py
+index 7b97bfb..32a2f9a 100644
+--- a/src/click/_termui_impl.py
++++ b/src/click/_termui_impl.py
+@@ -10,6 +10,7 @@ import collections.abc as cabc
+ import contextlib
+ import math
+ import os
++import shlex
+ import sys
+ import time
+ import typing as t
+@@ -478,6 +479,16 @@ def _nullpager(
+         stream.write(text)
+ 
+ 
++def _quote_arg(arg: str) -> str:
++    """Quote a command line argument so that it is passed to the editor as a
++    single argument, even if it contains spaces or shell special characters.
++    """
++    if WIN:
++        return '"{}"'.format(arg.replace('"', '\\"'))
++
++    return shlex.quote(arg)
++
++
+ class Editor:
+     def __init__(
+         self,
+@@ -485,11 +496,13 @@ class Editor:
+         env: cabc.Mapping[str, str] | None = None,
+         require_save: bool = True,
+         extension: str = ".txt",
++        editor_args: cabc.Sequence[str] | None = None,
+     ) -> None:
+         self.editor = editor
+         self.env = env
+         self.require_save = require_save
+         self.extension = extension
++        self.editor_args = editor_args
+ 
+     def get_editor(self) -> str:
+         if self.editor is not None:
+@@ -505,7 +518,7 @@ class Editor:
+                 return editor
+         return "vi"
+ 
+-    def edit_file(self, filename: str) -> None:
++    def edit_files(self, filenames: cabc.Iterable[str]) -> None:
+         import subprocess
+ 
+         editor = self.get_editor()
+@@ -515,8 +528,16 @@ class Editor:
+             environ = os.environ.copy()
+             environ.update(self.env)
+ 
++        parts = [editor]
++
++        if self.editor_args:
++            parts.extend(_quote_arg(arg) for arg in self.editor_args)
++
++        parts.extend(f'"{filename}"' for filename in filenames)
++        command = " ".join(parts)
++
+         try:
+-            c = subprocess.Popen(f'{editor} "{filename}"', env=environ, shell=True)
++            c = subprocess.Popen(command, env=environ, shell=True)
+             exit_code = c.wait()
+             if exit_code != 0:
+                 raise ClickException(
+@@ -559,7 +580,7 @@ class Editor:
+             # recorded, so get the new recorded value.
+             timestamp = os.path.getmtime(name)
+ 
+-            self.edit_file(name)
++            self.edit_files([name])
+ 
+             if self.require_save and os.path.getmtime(name) == timestamp:
+                 return None
+diff --git a/src/click/termui.py b/src/click/termui.py
+index e14e670..22b33b0 100644
+--- a/src/click/termui.py
++++ b/src/click/termui.py
+@@ -643,14 +643,51 @@ def secho(
+     return echo(message, file=file, nl=nl, err=err, color=color)
+ 
+ 
++@t.overload
+ def edit(
+-    text: t.AnyStr | None = None,
++    text: None = None,
+     editor: str | None = None,
+     env: cabc.Mapping[str, str] | None = None,
+     require_save: bool = True,
+     extension: str = ".txt",
+-    filename: str | None = None,
+-) -> t.AnyStr | None:
++    filename: str | cabc.Iterable[str] | None = None,
++    editor_args: cabc.Sequence[str] | None = None,
++) -> None: ...
++
++
++@t.overload
++def edit(
++    text: str,
++    editor: str | None = None,
++    env: cabc.Mapping[str, str] | None = None,
++    require_save: bool = True,
++    extension: str = ".txt",
++    filename: str | cabc.Iterable[str] | None = None,
++    editor_args: cabc.Sequence[str] | None = None,
++) -> str: ...
++
++
++@t.overload
++def edit(
++    text: bytes,
++    editor: str | None = None,
++    env: cabc.Mapping[str, str] | None = None,
++    require_save: bool = True,
++    extension: str = ".txt",
++    filename: str | cabc.Iterable[str] | None = None,
++    editor_args: cabc.Sequence[str] | None = None,
++) -> bytes: ...
++
++
++def edit(
++    text: str | bytes | None = None,
++    editor: str | None = None,
++    env: cabc.Mapping[str, str] | None = None,
++    require_save: bool = True,
++    extension: str = ".txt",
++    filename: str | cabc.Iterable[str] | None = None,
++    editor_args: cabc.Sequence[str] | None = None,
++) -> str | bytes | None:
+     r"""Edits the given text in the defined editor.  If an editor is given
+     (should be the full path to the executable but the regular operating
+     system search path is used for finding the executable) it overrides
+@@ -676,16 +713,38 @@ def edit(
+                       highlighting.
+     :param filename: if provided it will edit this file instead of the
+                      provided text contents.  It will not use a temporary
+-                     file as an indirection in that case.
++                     file as an indirection in that case. If multiple
++                     filenames are provided, all of them are opened in the
++                     editor at once.
++    :param editor_args: additional command line arguments to pass to the
++                        editor, before the filename. This can be used to
++                        enable editor specific features, such as opening a
++                        file at a specific line.
++
++    .. versionchanged:: 8.2
++        An iterable of filenames can be passed to ``filename`` to edit
++        multiple files at once.
++
++    .. versionchanged:: 8.2
++        The ``editor_args`` parameter was added.
+     """
+     from ._termui_impl import Editor
+ 
+-    ed = Editor(editor=editor, env=env, require_save=require_save, extension=extension)
++    ed = Editor(
++        editor=editor,
++        env=env,
++        require_save=require_save,
++        extension=extension,
++        editor_args=editor_args,
++    )
+ 
+     if filename is None:
+         return ed.edit(text)
+ 
+-    ed.edit_file(filename)
++    if isinstance(filename, str):
++        filename = (filename,)
++
++    ed.edit_files(filenames=filename)
+     return None
+ 
+ 
+diff --git a/tests/test_termui.py b/tests/test_termui.py
+index 8fdfe8d..c068d51 100644
+--- a/tests/test_termui.py
++++ b/tests/test_termui.py
+@@ -380,6 +380,97 @@ def test_fast_edit(runner):
+     assert result == "aTest\nbTest\n"
+ 
+ 
++@pytest.mark.skipif(platform.system() == "Windows", reason="Requires a shell script.")
++@pytest.mark.parametrize("multiple", [False, True])
++def test_edit_filenames(tmp_path, multiple):
++    args_file = tmp_path / "args.txt"
++    editor = tmp_path / "editor.sh"
++    editor.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{args_file}"\n')
++    editor.chmod(0o755)
++
++    filenames = [str(tmp_path / "a.txt"), str(tmp_path / "b.txt")]
++    filename = filenames if multiple else filenames[0]
++
++    assert click.edit(filename=filename, editor=str(editor)) is None
++
++    expected = filenames if multiple else filenames[:1]
++    assert args_file.read_text().splitlines() == expected
++
++
++@pytest.mark.skipif(platform.system() == "Windows", reason="Requires a shell script.")
++@pytest.mark.parametrize(
++    ("editor_args", "expected"),
++    [
++        (None, []),
++        ([], []),
++        (["-n", "+10"], ["-n", "+10"]),
++        (["-c", "set number"], ["-c", "set number"]),
++        (["--eval", "(setq make-backup-files nil)"], ["--eval", "(setq make-backup-files nil)"]),
++        (["-T", "4", "-l"], ["-T", "4", "-l"]),
++    ],
++)
++def test_edit_editor_args(tmp_path, editor_args, expected):
++    args_file = tmp_path / "args.txt"
++    editor = tmp_path / "editor.sh"
++    editor.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{args_file}"\n')
++    editor.chmod(0o755)
++
++    filename = str(tmp_path / "a.txt")
++
++    assert (
++        click.edit(
++            filename=filename, editor=str(editor), editor_args=editor_args
++        )
++        is None
++    )
++
++    assert args_file.read_text().splitlines() == [*expected, filename]
++
++
++@pytest.mark.skipif(platform.system() == "Windows", reason="Requires a shell script.")
++def test_edit_editor_args_multiple_filenames(tmp_path):
++    args_file = tmp_path / "args.txt"
++    editor = tmp_path / "editor.sh"
++    editor.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{args_file}"\n')
++    editor.chmod(0o755)
++
++    filenames = [str(tmp_path / "a.txt"), str(tmp_path / "b.txt")]
++
++    assert (
++        click.edit(
++            filename=filenames,
++            editor=str(editor),
++            editor_args=["--new-window", "--wait"],
++        )
++        is None
++    )
++
++    assert args_file.read_text().splitlines() == [
++        "--new-window",
++        "--wait",
++        *filenames,
++    ]
++
++
++@pytest.mark.skipif(platform.system() == "Windows", reason="Requires a shell script.")
++def test_edit_editor_args_with_text(tmp_path):
++    args_file = tmp_path / "args.txt"
++    editor = tmp_path / "editor.sh"
++    editor.write_text(
++        f'#!/bin/sh\nprintf "%s\\n" "$@" > "{args_file}"\n'
++        'eval "target=\\${$#}"\n'
++        'printf "edited\\n" > "$target"\n'
++    )
++    editor.chmod(0o755)
++
++    result = click.edit("original", editor=str(editor), editor_args=["-n"])
++
++    assert result == "edited\n"
++    args = args_file.read_text().splitlines()
++    assert args[0] == "-n"
++    assert len(args) == 2
++
++
+ @pytest.mark.parametrize(
+     ("prompt_required", "required", "args", "expect"),
+     [

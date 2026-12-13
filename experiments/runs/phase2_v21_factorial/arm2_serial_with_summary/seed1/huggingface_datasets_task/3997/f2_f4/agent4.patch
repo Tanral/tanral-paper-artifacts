@@ -1,0 +1,264 @@
+diff --git a/src/datasets/features/features.py b/src/datasets/features/features.py
+index 6a0da6401..c45a7351b 100644
+--- a/src/datasets/features/features.py
++++ b/src/datasets/features/features.py
+@@ -18,11 +18,11 @@ import copy
+ import json
+ import re
+ import sys
+-from collections.abc import Iterable
++from collections.abc import Iterable, Mapping
+ from dataclasses import InitVar, _asdict_inner, dataclass, field, fields
+-from functools import reduce
++from functools import reduce, wraps
+ from operator import mul
+-from typing import Any, ClassVar, Dict, List, Optional
++from typing import Any, Callable, ClassVar, Dict, List, Optional
+ from typing import Sequence as Sequence_
+ from typing import Tuple, Union
+ 
+@@ -1178,24 +1178,150 @@ def list_of_np_array_to_pyarrow_listarray(l_arr: List[np.ndarray], type: pa.Data
+         return pa.array([], type=type)
+ 
+ 
+-def require_decoding(feature: FeatureType, ignore_decode_attribute: bool = False) -> bool:
++def _custom_decoding_decision(feature: FeatureType, custom_criteria: Any) -> Optional[bool]:
++    """Return the decision of ``custom_criteria`` for ``feature``, or ``None`` if it doesn't apply.
++
++    ``custom_criteria`` can be a callable taking a feature and returning a boolean (or ``None`` to
++    fall back to the default logic), or a mapping that associates feature type names (e.g. ``"Image"``),
++    dtypes or feature ids to a boolean (or to a callable taking the feature and returning a boolean).
++    """
++    if custom_criteria is None:
++        return None
++    if callable(custom_criteria):
++        decision = custom_criteria(feature)
++        return None if decision is None else bool(decision)
++    if isinstance(custom_criteria, Mapping):
++        keys = [type(feature).__name__]
++        for attribute in ("dtype", "id"):
++            value = getattr(feature, attribute, None)
++            if isinstance(value, str):
++                keys.append(value)
++        for key in keys:
++            if key in custom_criteria:
++                decision = custom_criteria[key]
++                if callable(decision):
++                    decision = decision(feature)
++                return None if decision is None else bool(decision)
++        return None
++    raise TypeError(f"custom_criteria must be a callable or a mapping, but got {type(custom_criteria).__name__}")
++
++
++def require_decoding(
++    feature: FeatureType, ignore_decode_attribute: bool = False, custom_criteria: Any = None
++) -> bool:
+     """Check if a (possibly nested) feature requires decoding.
+ 
+     Args:
+         feature (FeatureType): the feature type to be checked
+         ignore_decode_attribute (:obj:`bool`, default ``False``): Whether to ignore the current value
+             of the `decode` attribute of the decodable feature types.
++        custom_criteria (:obj:`Callable` or :obj:`Mapping`, optional): Custom decoding criteria, applied
++            to the leaf features (i.e. the features that are not nested dicts, lists or sequences) before
++            the default logic. A callable is called with the feature and must return a boolean, or ``None``
++            to fall back to the default logic. A mapping associates feature type names (e.g. ``"Image"``),
++            dtypes or feature ids to a boolean, or to a callable taking the feature and returning a boolean.
+     Returns:
+         :obj:`bool`
+     """
+-    if isinstance(feature, dict):
+-        return any(require_decoding(f) for f in feature.values())
++    if isinstance(feature, Mapping):
++        return any(require_decoding(f, custom_criteria=custom_criteria) for f in feature.values())
+     elif isinstance(feature, (list, tuple)):
+-        return require_decoding(feature[0])
++        return require_decoding(feature[0], custom_criteria=custom_criteria)
+     elif isinstance(feature, Sequence):
+-        return require_decoding(feature.feature)
+-    else:
+-        return hasattr(feature, "decode_example") and (feature.decode if not ignore_decode_attribute else True)
++        return require_decoding(feature.feature, custom_criteria=custom_criteria)
++    decision = _custom_decoding_decision(feature, custom_criteria)
++    if decision is not None:
++        return decision
++    return hasattr(feature, "decode_example") and (feature.decode if not ignore_decode_attribute else True)
++
++
++def _requires_decoding_for_column(column_name: str, feature: FeatureType, custom_criteria: Any) -> bool:
++    """Check if a column requires decoding, honoring column-specific custom criteria if any."""
++    if isinstance(custom_criteria, Mapping) and column_name in custom_criteria:
++        decision = custom_criteria[column_name]
++        if callable(decision):
++            decision = decision(feature)
++        if decision is not None:
++            return bool(decision)
++    return require_decoding(feature, custom_criteria=custom_criteria)
++
++
++def keep_features_dicts_synced(func: Callable) -> Callable:
++    """
++    Wrapper to keep the secondary dictionary, which tracks whether keys are decodable, of the :class:`datasets.Features` object
++    in sync with the main dictionary.
++    """
++
++    @wraps(func)
++    def wrapper(*args, **kwargs):
++        if args:
++            self: "Features" = args[0]
++            args = args[1:]
++        else:
++            self: "Features" = kwargs.pop("self")
++        out = func(self, *args, **kwargs)
++        assert hasattr(self, "_column_requires_decoding")
++        custom_criteria = getattr(self, "_custom_decoding_criteria", None)
++        self._column_requires_decoding = {
++            col: _requires_decoding_for_column(col, feature, custom_criteria) for col, feature in self.items()
++        }
++        return out
++
++    wrapper._decorator_name_ = "_keep_dicts_synced"
++    return wrapper
++
++
++def _is_serialized_features(obj: Any) -> bool:
++    """Check if ``obj`` is a features dictionary serialized with :meth:`Features.to_dict`."""
++    if isinstance(obj, Mapping):
++        if "_type" in obj:
++            return True
++        return bool(obj) and all(_is_serialized_features(value) for value in obj.values())
++    return False
++
++
++def _deserialize_features_mapping(obj: Mapping) -> Mapping:
++    """Convert a serialized features dictionary into a :class:`Features` object, if needed."""
++    return Features.from_dict(obj) if _is_serialized_features(obj) else obj
++
++
++def _features_update_items(arg: Any) -> List[Tuple[str, FeatureType]]:
++    """Normalize the inputs accepted by :meth:`Features.update` into a list of key-value pairs."""
++    if isinstance(arg, (str, bytes, bytearray)):
++        arg = json.loads(arg)
++        if isinstance(arg, Mapping):
++            arg = [arg]
++        if not isinstance(arg, list) or not all(isinstance(item, Mapping) for item in arg):
++            raise ValueError(
++                "Features.update() expects a JSON object or a JSON array of objects holding serialized features"
++            )
++    if isinstance(arg, Mapping):
++        return list(_deserialize_features_mapping(arg).items())
++    if isinstance(arg, Iterable):
++        items = list(arg)
++        if items and all(isinstance(item, Mapping) for item in items):
++            merged: Dict[str, FeatureType] = {}
++            for item in items:
++                merged.update(_deserialize_features_mapping(item))
++            return list(merged.items())
++        return items
++    raise TypeError(
++        "Features.update() argument must be a mapping, an iterable of key-value pairs, a JSON string/bytes "
++        f"or a batch of mappings, but got {type(arg).__name__}"
++    )
++
++
++def _looks_like_custom_criteria(value: Any) -> bool:
++    """Check if ``value`` is a custom decoding criteria rather than a feature type."""
++    if callable(value):
++        return True
++    if isinstance(value, Mapping):
++        return all(isinstance(v, (bool, type(None))) or callable(v) for v in value.values())
++    return False
++
++
++def _rebuild_features(features_dict: Dict[str, FeatureType], custom_criteria: Any) -> "Features":
++    return Features(features_dict, custom_criteria=custom_criteria)
+ 
+ 
+ class Features(dict):
+@@ -1232,31 +1358,69 @@ class Features(dict):
+     """
+ 
+     def __init__(self, *args, **kwargs):
++        custom_criteria = kwargs.pop("custom_criteria", None)
++        if len(args) == 2 and _looks_like_custom_criteria(args[1]):
++            args, custom_criteria = args[:1], args[1]
+         super().__init__(*args, **kwargs)
++        self._custom_decoding_criteria = custom_criteria
+         self._column_requires_decoding: Dict[str, bool] = {
+-            col: require_decoding(feature) for col, feature in self.items()
++            col: _requires_decoding_for_column(col, feature, custom_criteria) for col, feature in self.items()
+         }
+ 
+-    def __setitem__(self, column_name: str, feature: FeatureType):
+-        super().__setitem__(column_name, feature)
+-        self._column_requires_decoding[column_name] = require_decoding(feature)
++    @property
++    def custom_decoding_criteria(self):
++        """Custom criteria used to decide whether a column requires decoding.
+ 
+-    def __delitem__(self, column_name: str):
+-        super().__delitem__(column_name)
+-        del self._column_requires_decoding[column_name]
++        It can be a callable taking a feature and returning a boolean (or ``None`` to fall back to the
++        default logic), or a mapping from feature type names, dtypes or feature ids to booleans (or to
++        callables taking a feature and returning a boolean).
++        """
++        return getattr(self, "_custom_decoding_criteria", None)
+ 
+-    def update(self, iterable, **kwds):
+-        if hasattr(iterable, "keys"):
+-            for key in iterable.keys():
+-                self[key] = iterable[key]
+-        else:
+-            for key, value in iterable:
+-                self[key] = value
+-        for key in kwds:
+-            self[key] = kwds[key]
++    @custom_decoding_criteria.setter
++    def custom_decoding_criteria(self, custom_criteria):
++        self._custom_decoding_criteria = custom_criteria
++        self._column_requires_decoding = {
++            col: require_decoding(feature, custom_criteria=custom_criteria) for col, feature in self.items()
++        }
++
++    __setitem__ = keep_features_dicts_synced(dict.__setitem__)
++    __delitem__ = keep_features_dicts_synced(dict.__delitem__)
++    setdefault = keep_features_dicts_synced(dict.setdefault)
++    pop = keep_features_dicts_synced(dict.pop)
++    popitem = keep_features_dicts_synced(dict.popitem)
++    clear = keep_features_dicts_synced(dict.clear)
++
++    @keep_features_dicts_synced
++    def update(self, *args, **kwargs):
++        """Update the features with the key-value pairs of the given argument and keyword arguments.
++
++        In addition to the inputs accepted by :meth:`dict.update`, this method accepts:
++
++        - a JSON string or bytes object holding serialized features (as returned by :meth:`Features.to_dict`),
++        - a batch of mappings, which are merged in order.
++
++        Args:
++            *args: at most one of a mapping, an iterable of key-value pairs, a batch of mappings or a
++                JSON string/bytes object holding serialized features.
++            **kwargs: additional key-value pairs to add to the features.
++
++        Example::
++
++            >>> from datasets import Features, Value
++            >>> features = Features({"foo": Value("int32")})
++            >>> features.update('{"bar": {"_type": "Value", "dtype": "string", "id": null}}')
++            >>> features.update([{"baz": Value("bool")}, {"qux": Value("int64")}])
++        """
++        if len(args) > 1:
++            raise TypeError(f"update expected at most 1 argument, got {len(args)}")
++        items = _features_update_items(args[0]) if args else []
++        items.extend(kwargs.items())
++        for key, value in items:
++            self[key] = value
+ 
+     def __reduce__(self):
+-        return Features, (dict(self),)
++        return _rebuild_features, (dict(self), self.custom_decoding_criteria)
+ 
+     @property
+     def type(self):

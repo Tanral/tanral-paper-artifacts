@@ -1,0 +1,438 @@
+diff --git a/dspy/clients/__init__.py b/dspy/clients/__init__.py
+index 52be745a..bf57bf74 100644
+--- a/dspy/clients/__init__.py
++++ b/dspy/clients/__init__.py
+@@ -1,7 +1,7 @@
+ import logging
+ import os
+ from pathlib import Path
+-from typing import Optional
++from typing import Literal, Optional
+ 
+ import litellm
+ from litellm.caching.caching import Cache as LitellmCache
+@@ -33,6 +33,9 @@ def configure_cache(
+     disk_size_limit_bytes: Optional[int] = DISK_CACHE_LIMIT,
+     memory_max_entries: Optional[int] = 1000000,
+     enable_litellm_cache: bool = False,
++    compress: Optional[Literal["gzip", "zlib"]] = None,
++    cull_limit: Optional[int] = None,
++    eviction_policy: Optional[str] = None,
+ ):
+     """Configure the cache for DSPy.
+ 
+@@ -43,6 +46,12 @@ def configure_cache(
+         disk_size_limit_bytes: The size limit of the on-disk cache.
+         memory_max_entries: The maximum number of entries in the in-memory cache.
+         enable_litellm_cache: Whether to enable LiteLLM cache.
++        compress: Compression codec for on-disk values, one of `"gzip"`, `"zlib"` or `None`
++            (default, no compression). Only the on-disk bytes are compressed.
++        cull_limit: Maximum number of items to cull per eviction pass. `None` keeps
++            DiskCache's default.
++        eviction_policy: DiskCache eviction policy, e.g. `"least-recently-stored"` or
++            `"least-frequently-used"`. `None` keeps DiskCache's default.
+     """
+     if enable_disk_cache and enable_litellm_cache:
+         raise ValueError(
+@@ -72,6 +81,9 @@ def configure_cache(
+         disk_cache_dir,
+         disk_size_limit_bytes,
+         memory_max_entries,
++        compress=compress,
++        cull_limit=cull_limit,
++        eviction_policy=eviction_policy,
+     )
+ 
+ 
+diff --git a/dspy/clients/cache.py b/dspy/clients/cache.py
+index bfa7dbde..d51a676b 100644
+--- a/dspy/clients/cache.py
++++ b/dspy/clients/cache.py
+@@ -1,10 +1,13 @@
+ import copy
++import gzip
+ import inspect
+ import logging
++import pickle
+ import threading
++import zlib
+ from functools import wraps
+ from hashlib import sha256
+-from typing import Any, Dict, Optional
++from typing import Any, Dict, Literal, Optional
+ 
+ import cloudpickle
+ import pydantic
+@@ -14,6 +17,43 @@ from diskcache import FanoutCache
+ 
+ logger = logging.getLogger(__name__)
+ 
++# On-disk blob layout: b"DSPC" + 1 codec byte + payload (possibly compressed pickle).
++# Blobs without the magic prefix are legacy raw pickles and are loaded unmodified.
++_MAGIC = b"DSPC"
++_CODEC_NONE = 0x00
++_CODEC_GZIP = 0x01
++_CODEC_ZLIB = 0x02
++
++_CODEC_TO_BYTE = {"gzip": _CODEC_GZIP, "zlib": _CODEC_ZLIB}
++_BYTE_TO_CODEC = {_CODEC_GZIP: "gzip", _CODEC_ZLIB: "zlib"}
++
++CompressionCodec = Literal["gzip", "zlib"]
++
++
++def _validate_codec(codec: Optional[str]) -> Optional[str]:
++    if codec is not None and codec not in _CODEC_TO_BYTE:
++        raise ValueError(
++            f"Unsupported compression codec: {codec!r}. Supported codecs are "
++            f"{sorted(_CODEC_TO_BYTE)} or None."
++        )
++    return codec
++
++
++def _compress(payload: bytes, codec: Optional[str]) -> bytes:
++    if codec == "gzip":
++        return gzip.compress(payload)
++    if codec == "zlib":
++        return zlib.compress(payload)
++    return payload
++
++
++def _decompress(payload: bytes, codec: str) -> bytes:
++    if codec == "gzip":
++        return gzip.decompress(payload)
++    if codec == "zlib":
++        return zlib.decompress(payload)
++    raise ValueError(f"Unsupported compression codec: {codec!r}")
++
+ 
+ class Cache:
+     """DSPy Cache
+@@ -30,7 +70,9 @@ class Cache:
+         disk_cache_dir: str,
+         disk_size_limit_bytes: Optional[int] = 1024 * 1024 * 10,
+         memory_max_entries: Optional[int] = 1000000,
+-
++        compress: Optional[CompressionCodec] = None,
++        cull_limit: Optional[int] = None,
++        eviction_policy: Optional[str] = None,
+     ):
+         """
+         Args:
+@@ -39,26 +81,80 @@ class Cache:
+             disk_cache_dir: The directory where the disk cache is stored.
+             disk_size_limit_bytes: The maximum size of the disk cache (in bytes).
+             memory_max_entries: The maximum size of the in-memory cache (in number of items).
++            compress: Compression codec for on-disk values, one of `"gzip"`, `"zlib"` or `None`
++                (default, no compression). Only the on-disk bytes are compressed; the in-memory
++                cache always stores live Python objects.
++            cull_limit: Maximum number of items to cull per eviction pass. `None` keeps
++                DiskCache's default.
++            eviction_policy: DiskCache eviction policy, e.g. `"least-recently-stored"` or
++                `"least-frequently-used"`. `None` keeps DiskCache's default.
+         """
+ 
+         self.enable_disk_cache = enable_disk_cache
+         self.enable_memory_cache = enable_memory_cache
++        self.compress = _validate_codec(compress)
++        self.cull_limit = cull_limit
++        self.eviction_policy = eviction_policy
+         if self.enable_memory_cache:
+             self.memory_cache = LRUCache(maxsize=memory_max_entries)
+         else:
+             self.memory_cache = {}
+         if self.enable_disk_cache:
++            disk_cache_kwargs = {}
++            if cull_limit is not None:
++                disk_cache_kwargs["cull_limit"] = cull_limit
++            if eviction_policy is not None:
++                disk_cache_kwargs["eviction_policy"] = eviction_policy
+             self.disk_cache = FanoutCache(
+                 shards=16,
+                 timeout=10,
+                 directory=disk_cache_dir,
+                 size_limit=disk_size_limit_bytes,
++                **disk_cache_kwargs,
+             )
+         else:
+             self.disk_cache = {}
+ 
+         self._lock = threading.RLock()
+ 
++    def set_compression(self, codec: Optional[CompressionCodec]) -> None:
++        """Change the on-disk compression codec at runtime.
++
++        Existing entries remain readable because the codec is recorded in each blob's header.
++        """
++        self.compress = _validate_codec(codec)
++
++    def _serialize(self, value: Any) -> bytes:
++        """Pickle `value` and prepend the magic header describing the codec used."""
++        payload = pickle.dumps(value)
++        codec = self.compress
++        if codec is None:
++            return _MAGIC + bytes([_CODEC_NONE]) + payload
++        return _MAGIC + bytes([_CODEC_TO_BYTE[codec]]) + _compress(payload, codec)
++
++    def _deserialize(self, raw: Any) -> Any:
++        """Decode a disk value, transparently handling legacy header-less pickles."""
++        if not isinstance(raw, (bytes, bytearray)) or bytes(raw[:4]) != _MAGIC:
++            if not isinstance(raw, (bytes, bytearray)):
++                # Legacy entry: DiskCache already unpickled it for us.
++                return raw
++            # Legacy entry stored as raw pickle bytes; fall back to the bytes themselves
++            # if they are not a pickle (e.g. a cached `bytes` value).
++            try:
++                return pickle.loads(bytes(raw))
++            except Exception:
++                return bytes(raw)
++
++        raw = bytes(raw)
++        codec_byte = raw[4]
++        payload = raw[5:]
++        if codec_byte == _CODEC_NONE:
++            return pickle.loads(payload)
++        codec = _BYTE_TO_CODEC.get(codec_byte)
++        if codec is None:
++            raise ValueError(f"Unknown compression codec byte in cache blob: {codec_byte}")
++        return pickle.loads(_decompress(payload, codec))
++
+     def __contains__(self, key: str) -> bool:
+         """Check if a key is in the cache."""
+         return key in self.memory_cache or key in self.disk_cache
+@@ -108,7 +204,11 @@ class Cache:
+                 response = self.memory_cache[key]
+         elif self.enable_disk_cache and key in self.disk_cache:
+             # Found on disk but not in memory cache, add to memory cache
+-            response = self.disk_cache[key]
++            try:
++                response = self._deserialize(self.disk_cache[key])
++            except Exception as e:
++                logger.debug(f"Failed to read value from disk cache: {e}")
++                return None
+             if self.enable_memory_cache:
+                 with self._lock:
+                     self.memory_cache[key] = response
+@@ -140,7 +240,7 @@ class Cache:
+ 
+         if self.enable_disk_cache:
+             try:
+-                self.disk_cache[key] = value
++                self.disk_cache[key] = self._serialize(value)
+             except Exception as e:
+                 # Disk cache writing can fail for different reasons, e.g. disk full or the `value` is not picklable.
+                 logger.debug(f"Failed to put value in disk cache: {value}, {e}")
+diff --git a/tests/clients/test_cache_compression.py b/tests/clients/test_cache_compression.py
+new file mode 100644
+index 00000000..8bfe4576
+--- /dev/null
++++ b/tests/clients/test_cache_compression.py
+@@ -0,0 +1,209 @@
++import gzip
++import pickle
++import zlib
++from dataclasses import dataclass
++
++import pytest
++
++from dspy.clients.cache import Cache
++
++
++@dataclass
++class DummyResponse:
++    message: str
++    usage: dict
++
++
++def _make_cache(tmp_path, **kwargs):
++    config = {
++        "enable_disk_cache": True,
++        "enable_memory_cache": False,
++        "disk_cache_dir": str(tmp_path),
++        "disk_size_limit_bytes": 1024 * 1024 * 10,
++        "memory_max_entries": 100,
++    }
++    config.update(kwargs)
++    return Cache(**config)
++
++
++@pytest.mark.parametrize("codec", ["gzip", "zlib"])
++def test_round_trip_with_compression(tmp_path, codec):
++    cache = _make_cache(tmp_path, compress=codec)
++    request = {"prompt": "Hello", "model": "openai/gpt-4o-mini"}
++    value = DummyResponse(message="This is a test response", usage={"prompt_tokens": 10})
++
++    cache.put(request, value)
++    result = cache.get(request)
++
++    assert isinstance(result, DummyResponse)
++    assert result.message == value.message
++    assert result.usage == {}
++
++
++@pytest.mark.parametrize("codec", ["gzip", "zlib"])
++def test_round_trip_preserves_nested_structures(tmp_path, codec):
++    cache = _make_cache(tmp_path, compress=codec)
++    request = {"prompt": "nested"}
++    value = {"a": [1, 2, 3], "b": {"c": (4, 5)}, "d": "text" * 100}
++
++    cache.put(request, value)
++    assert cache.get(request) == value
++
++
++def test_no_compression_round_trip(tmp_path):
++    cache = _make_cache(tmp_path, compress=None)
++    request = {"prompt": "Hello"}
++    value = DummyResponse(message="plain", usage={})
++
++    cache.put(request, value)
++    result = cache.get(request)
++    assert isinstance(result, DummyResponse)
++    assert result.message == "plain"
++
++
++def test_magic_header_written_to_disk(tmp_path):
++    cache = _make_cache(tmp_path, compress="gzip")
++    request = {"prompt": "header"}
++    cache.put(request, "value")
++
++    key = cache.cache_key(request)
++    raw = cache.disk_cache[key]
++    assert isinstance(raw, bytes)
++    assert raw[:4] == b"DSPC"
++    assert raw[4] == 0x01
++    assert gzip.decompress(raw[5:]) == pickle.dumps("value")
++
++
++def test_zlib_codec_byte(tmp_path):
++    cache = _make_cache(tmp_path, compress="zlib")
++    request = {"prompt": "header-zlib"}
++    cache.put(request, "value")
++
++    raw = cache.disk_cache[cache.cache_key(request)]
++    assert raw[:4] == b"DSPC"
++    assert raw[4] == 0x02
++    assert zlib.decompress(raw[5:]) == pickle.dumps("value")
++
++
++def test_legacy_entry_without_header_is_readable(tmp_path):
++    cache = _make_cache(tmp_path, compress="gzip")
++    request = {"prompt": "legacy"}
++    key = cache.cache_key(request)
++
++    # Simulate a pre-feature entry: a raw pickled object stored directly.
++    cache.disk_cache[key] = DummyResponse(message="legacy", usage={})
++
++    result = cache.get(request)
++    assert isinstance(result, DummyResponse)
++    assert result.message == "legacy"
++
++
++def test_legacy_raw_pickle_bytes_are_readable(tmp_path):
++    cache = _make_cache(tmp_path, compress="gzip")
++    request = {"prompt": "legacy-bytes"}
++    key = cache.cache_key(request)
++
++    cache.disk_cache[key] = pickle.dumps({"legacy": True})
++
++    assert cache.get(request) == {"legacy": True}
++
++
++def test_compression_reduces_disk_size(tmp_path):
++    payload = "The quick brown fox jumps over the lazy dog. " * 2000
++    request = {"prompt": "big"}
++
++    plain_cache = _make_cache(tmp_path / "plain", compress=None)
++    plain_cache.put(request, payload)
++    plain_size = len(plain_cache.disk_cache[plain_cache.cache_key(request)])
++
++    gzip_cache = _make_cache(tmp_path / "gzip", compress="gzip")
++    gzip_cache.put(request, payload)
++    gzip_size = len(gzip_cache.disk_cache[gzip_cache.cache_key(request)])
++
++    assert gzip_size < plain_size / 2
++
++
++def test_invalid_codec_rejected(tmp_path):
++    with pytest.raises(ValueError):
++        _make_cache(tmp_path, compress="lzma")
++
++
++def test_set_compression_switches_codec(tmp_path):
++    cache = _make_cache(tmp_path, compress=None)
++    request = {"prompt": "switch"}
++    cache.put(request, "first")
++
++    cache.set_compression("zlib")
++    assert cache.compress == "zlib"
++
++    cache.put({"prompt": "second"}, "second")
++    raw = cache.disk_cache[cache.cache_key({"prompt": "second"})]
++    assert raw[:4] == b"DSPC"
++    assert raw[4] == 0x02
++
++    # Entries written before the switch still load.
++    assert cache.get(request) == "first"
++    assert cache.get({"prompt": "second"}) == "second"
++
++
++def test_eviction_knobs_applied(tmp_path):
++    cache = _make_cache(tmp_path, cull_limit=0, eviction_policy="least-frequently-used")
++    assert cache.cull_limit == 0
++    assert cache.eviction_policy == "least-frequently-used"
++    assert cache.disk_cache.cull_limit == 0
++    assert cache.disk_cache.eviction_policy == "least-frequently-used"
++
++
++def test_eviction_knobs_default_unchanged(tmp_path):
++    cache = _make_cache(tmp_path)
++    assert cache.cull_limit is None
++    assert cache.eviction_policy is None
++    assert cache.disk_cache.cull_limit == 10
++    assert cache.disk_cache.eviction_policy == "least-recently-stored"
++
++
++def test_configure_cache_applies_new_parameters(tmp_path):
++    import dspy
++
++    original = dspy.cache
++    try:
++        dspy.configure_cache(
++            enable_disk_cache=True,
++            enable_memory_cache=True,
++            disk_cache_dir=str(tmp_path),
++            disk_size_limit_bytes=1024 * 1024,
++            memory_max_entries=10,
++            compress="gzip",
++            cull_limit=0,
++            eviction_policy="least-frequently-used",
++        )
++        assert dspy.cache.compress == "gzip"
++        assert dspy.cache.cull_limit == 0
++        assert dspy.cache.eviction_policy == "least-frequently-used"
++        assert dspy.cache.disk_cache.cull_limit == 0
++        assert dspy.cache.disk_cache.eviction_policy == "least-frequently-used"
++
++        dspy.cache.put({"prompt": "configured"}, "value")
++        dspy.cache.reset_memory_cache()
++        assert dspy.cache.get({"prompt": "configured"}) == "value"
++    finally:
++        dspy.cache = original
++
++
++def test_configure_cache_defaults_unchanged(tmp_path):
++    import dspy
++
++    original = dspy.cache
++    try:
++        dspy.configure_cache(
++            enable_disk_cache=True,
++            enable_memory_cache=True,
++            disk_cache_dir=str(tmp_path),
++            disk_size_limit_bytes=1024 * 1024,
++            memory_max_entries=10,
++        )
++        assert dspy.cache.compress is None
++        assert dspy.cache.cull_limit is None
++        assert dspy.cache.eviction_policy is None
++    finally:
++        dspy.cache = original

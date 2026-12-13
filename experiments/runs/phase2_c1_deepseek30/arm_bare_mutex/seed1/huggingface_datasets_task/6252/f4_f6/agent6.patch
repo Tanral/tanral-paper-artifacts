@@ -1,0 +1,60 @@
+diff --git a/src/datasets/features/image.py b/src/datasets/features/image.py
+index 7555e160a..e009f9708 100644
+--- a/src/datasets/features/image.py
++++ b/src/datasets/features/image.py
+@@ -62,6 +62,8 @@ class Image:
+     Args:
+         mode (`str`, *optional*):
+             The mode to convert the image to. If `None`, the native mode of the image is used.
++            Images in "CMYK" mode are always converted to "RGB" when decoded, unless another
++            `mode` is specified.
+         decode (`bool`, defaults to `True`):
+             Whether to decode the image data. If `False`,
+             returns the underlying dictionary in the format `{"path": image_path, "bytes": image_bytes}`.
+@@ -188,6 +190,9 @@ class Image:
+         image.load()  # to avoid "Too many open files" errors
+         if self.mode and self.mode != image.mode:
+             image = image.convert(self.mode)
++        elif image.mode == "CMYK":
++            # convert to RGB since CMYK is not supported by most downstream components
++            image = image.convert("RGB")
+         return image
+ 
+     def flatten(self) -> Union["FeatureType", Dict[str, "FeatureType"]]:
+diff --git a/tests/features/test_image.py b/tests/features/test_image.py
+index 9a6f1f294..18d4f735c 100644
+--- a/tests/features/test_image.py
++++ b/tests/features/test_image.py
+@@ -104,6 +104,32 @@ def test_image_change_mode(shared_datadir):
+     assert decoded_example.mode == "YCbCr"
+ 
+ 
++@require_pil
++def test_image_decode_cmyk_to_rgb(tmp_path):
++    import PIL.Image
++
++    image_path = str(tmp_path / "test_image_cmyk.jpg")
++    PIL.Image.new("CMYK", (20, 10), color=(0, 255, 255, 0)).save(image_path)
++
++    decoded_example = Image().decode_example({"path": image_path, "bytes": None})
++
++    assert isinstance(decoded_example, PIL.Image.Image)
++    assert decoded_example.mode == "RGB"
++    assert decoded_example.size == (20, 10)
++
++
++@require_pil
++def test_image_decode_cmyk_with_mode(tmp_path):
++    import PIL.Image
++
++    image_path = str(tmp_path / "test_image_cmyk.jpg")
++    PIL.Image.new("CMYK", (20, 10), color=(0, 255, 255, 0)).save(image_path)
++
++    decoded_example = Image(mode="L").decode_example({"path": image_path, "bytes": None})
++
++    assert decoded_example.mode == "L"
++
++
+ @require_pil
+ def test_dataset_with_image_feature(shared_datadir):
+     import PIL.Image

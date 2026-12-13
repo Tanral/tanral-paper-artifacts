@@ -1,0 +1,116 @@
+diff --git a/mux.go b/mux.go
+index 56fa4d2..240ae67 100644
+--- a/mux.go
++++ b/mux.go
+@@ -109,15 +109,7 @@ func (mx *Mux) Use(middlewares ...func(http.Handler) http.Handler) {
+ func (mx *Mux) Handle(pattern string, handler http.Handler) {
+ 	parts := strings.SplitN(pattern, " ", 2)
+ 	if len(parts) == 2 {
+-		methodStr := strings.ToUpper(parts[0])
+-		path := parts[1]
+-
+-		method, ok := methodMap[methodStr]
+-		if !ok {
+-			panic("chi: invalid HTTP method specified in pattern: " + methodStr)
+-		}
+-
+-		mx.handle(method, path, handler)
++		mx.Method(parts[0], parts[1], handler)
+ 		return
+ 	}
+ 
+@@ -127,6 +119,12 @@ func (mx *Mux) Handle(pattern string, handler http.Handler) {
+ // HandleFunc adds the route `pattern` that matches any http method to
+ // execute the `handlerFn` http.HandlerFunc.
+ func (mx *Mux) HandleFunc(pattern string, handlerFn http.HandlerFunc) {
++	parts := strings.SplitN(pattern, " ", 2)
++	if len(parts) == 2 {
++		mx.Method(parts[0], parts[1], handlerFn)
++		return
++	}
++
+ 	mx.handle(mALL, pattern, handlerFn)
+ }
+ 
+diff --git a/mux_test.go b/mux_test.go
+index 9190cb5..baa5837 100644
+--- a/mux_test.go
++++ b/mux_test.go
+@@ -669,6 +669,33 @@ func TestMuxHandlePatternValidation(t *testing.T) {
+ 			expectedBody:   "with-prefix POST",
+ 			expectedStatus: http.StatusOK,
+ 		},
++		{
++			name:           "Valid pattern with wildcard prefix",
++			pattern:        "GET /path/*",
++			shouldPanic:    false,
++			method:         "GET",
++			path:           "/path/nested/resource",
++			expectedBody:   "with-wildcard-prefix GET",
++			expectedStatus: http.StatusOK,
++		},
++		{
++			name:           "Valid pattern with wildcard prefix and trailing slash",
++			pattern:        "GET /path/*",
++			shouldPanic:    false,
++			method:         "GET",
++			path:           "/path/",
++			expectedBody:   "with-wildcard-prefix GET",
++			expectedStatus: http.StatusOK,
++		},
++		{
++			name:           "Valid pattern with wildcard prefix rejects other methods",
++			pattern:        "GET /path/*",
++			shouldPanic:    false,
++			method:         "POST",
++			path:           "/path/nested/resource",
++			expectedBody:   "",
++			expectedStatus: http.StatusMethodNotAllowed,
++		},
+ 		// Invalid patterns
+ 		{
+ 			name:        "Invalid pattern with no method",
+@@ -691,24 +718,32 @@ func TestMuxHandlePatternValidation(t *testing.T) {
+ 		t.Run(tc.name, func(t *testing.T) {
+ 			defer func() {
+ 				if r := recover(); r != nil && !tc.shouldPanic {
+-					t.Errorf("Unexpected panic for pattern %s", tc.pattern)
++					t.Errorf("Unexpected panic for pattern %s:\n%v", tc.pattern, r)
+ 				}
+ 			}()
+ 
+-			r := NewRouter()
+-			r.Handle(tc.pattern, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			r1 := NewRouter()
++			r1.Handle(tc.pattern, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 				w.Write([]byte(tc.expectedBody))
+ 			}))
+ 
++			// Test that HandleFunc also handles method patterns
++			r2 := NewRouter()
++			r2.HandleFunc(tc.pattern, func(w http.ResponseWriter, r *http.Request) {
++				w.Write([]byte(tc.expectedBody))
++			})
++
+ 			if !tc.shouldPanic {
+-				// Use testRequest for valid patterns
+-				ts := httptest.NewServer(r)
+-				defer ts.Close()
+-
+-				resp, body := testRequest(t, ts, tc.method, tc.path, nil)
+-				if body != tc.expectedBody || resp.StatusCode != tc.expectedStatus {
+-					t.Errorf("Expected status %d and body %s; got status %d and body %s for pattern %s",
+-						tc.expectedStatus, tc.expectedBody, resp.StatusCode, body, tc.pattern)
++				for _, r := range []Router{r1, r2} {
++					// Use testRequest for valid patterns
++					ts := httptest.NewServer(r)
++					defer ts.Close()
++
++					resp, body := testRequest(t, ts, tc.method, tc.path, nil)
++					if body != tc.expectedBody || resp.StatusCode != tc.expectedStatus {
++						t.Errorf("Expected status %d and body %s; got status %d and body %s for pattern %s",
++							tc.expectedStatus, tc.expectedBody, resp.StatusCode, body, tc.pattern)
++					}
+ 				}
+ 			}
+ 		})

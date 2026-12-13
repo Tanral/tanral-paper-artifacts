@@ -1,0 +1,122 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 000000000..48d296dc8
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,11 @@
++# Repository Notes
++
++- Monorepo: `llama-index-core` plus `llama-index-integrations/*` and `llama-index-packs/*`.
++- Core tests: `cd llama-index-core && python -m pytest tests/<path> -q`.
++- Some core tests (`tests/base/llms/test_types.py::test_document_block_from_*`,
++  `tests/schema/test_media_resource.py::test_mimetype_raw_data`) fetch remote
++  fixtures and fail in sandboxed/offline environments; that is pre-existing.
++- `ContentBlock` resolve helpers (`ImageBlock.resolve_image`,
++  `AudioBlock.resolve_audio`, `DocumentBlock.resolve_document`) live in
++  `llama-index-core/llama_index/core/base/llms/types.py` and raise `ValueError`
++  when the resolved buffer is zero bytes.
+diff --git a/llama-index-core/llama_index/core/base/llms/types.py b/llama-index-core/llama_index/core/base/llms/types.py
+index dedf4ad1e..15d0572e2 100644
+--- a/llama-index-core/llama_index/core/base/llms/types.py
++++ b/llama-index-core/llama_index/core/base/llms/types.py
+@@ -118,12 +118,18 @@ class ImageBlock(BaseModel):
+             as_base64 (bool): whether the resolved image should be returned as base64-encoded bytes
+ 
+         """
+-        return resolve_binary(
++        buffer = resolve_binary(
+             raw_bytes=self.image,
+             path=self.path,
+             url=str(self.url) if self.url else None,
+             as_base64=as_base64,
+         )
++        buffer.seek(0, 2)
++        size = buffer.tell()
++        buffer.seek(0)
++        if size == 0:
++            raise ValueError("resolve_image returned zero bytes")
++        return buffer
+ 
+ 
+ class AudioBlock(BaseModel):
+@@ -178,12 +184,18 @@ class AudioBlock(BaseModel):
+             as_base64 (bool): whether the resolved audio should be returned as base64-encoded bytes
+ 
+         """
+-        return resolve_binary(
++        buffer = resolve_binary(
+             raw_bytes=self.audio,
+             path=self.path,
+             url=str(self.url) if self.url else None,
+             as_base64=as_base64,
+         )
++        buffer.seek(0, 2)
++        size = buffer.tell()
++        buffer.seek(0)
++        if size == 0:
++            raise ValueError("resolve_audio returned zero bytes")
++        return buffer
+ 
+ class DocumentBlock(BaseModel):
+     block_type: Literal["document"] = "document"
+@@ -215,12 +227,18 @@ class DocumentBlock(BaseModel):
+         """
+         Resolve a document such that it is represented by a BufferIO object.
+         """
+-        return resolve_binary(
++        buffer = resolve_binary(
+             raw_bytes=self.data,
+             path=self.path,
+             url=str(self.url) if self.url else None,
+             as_base64=False,
+         )
++        buffer.seek(0, 2)
++        size = buffer.tell()
++        buffer.seek(0)
++        if size == 0:
++            raise ValueError("resolve_document returned zero bytes")
++        return buffer
+ 
+     def _get_b64_string(self, data_buffer: BytesIO) -> str:
+         """
+diff --git a/llama-index-core/tests/base/llms/test_types.py b/llama-index-core/tests/base/llms/test_types.py
+index 0eb7c6161..208404605 100644
+--- a/llama-index-core/tests/base/llms/test_types.py
++++ b/llama-index-core/tests/base/llms/test_types.py
+@@ -6,6 +6,7 @@ import pytest
+ import httpx
+ 
+ from llama_index.core.base.llms.types import (
++    AudioBlock,
+     ChatMessage,
+     ChatResponse,
+     CompletionResponse,
+@@ -184,6 +185,28 @@ def test_image_block_resolve_error():
+         b.resolve_image()
+ 
+ 
++def test_image_block_resolve_empty_bytes():
++    with pytest.raises(ValueError, match="resolve_image returned zero bytes"):
++        ImageBlock(image=b"").resolve_image()
++
++
++def test_audio_block_resolve_empty_bytes():
++    with pytest.raises(ValueError, match="resolve_audio returned zero bytes"):
++        AudioBlock(audio=b"").resolve_audio()
++
++
++def test_document_block_resolve_empty_bytes():
++    with pytest.raises(ValueError, match="resolve_document returned zero bytes"):
++        DocumentBlock(data=b"").resolve_document()
++
++
++def test_document_block_resolve_empty_path(tmp_path: Path):
++    empty_path = tmp_path / "empty.pdf"
++    empty_path.write_bytes(b"")
++    with pytest.raises(ValueError, match="resolve_document returned zero bytes"):
++        DocumentBlock(path=str(empty_path)).resolve_document()
++
++
+ def test_image_block_store_as_anyurl():
+     url_str = "http://example.com"
+     b = ImageBlock(url=url_str)

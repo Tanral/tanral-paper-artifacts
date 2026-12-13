@@ -1,0 +1,390 @@
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..7ac08d4 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -139,6 +139,60 @@ def iter_params_for_processing(
+     return sorted(declaration_order, key=sort_key)
+ 
+ 
++def _param_opt_string(param: Parameter) -> str:
++    """Get the option string used to refer to a parameter in error
++    messages. Long options are preferred as they are more descriptive.
++    """
++    for opt in param.opts:
++        if opt.startswith("--"):
++            return opt
++
++    if param.opts:
++        return param.opts[0]
++
++    return param.human_readable_name
++
++
++def _check_conflicts(ctx: Context, params: cabc.Sequence[Parameter]) -> None:
++    """Raise a :exc:`UsageError` if conflicting options were both given.
++
++    A conflict only counts when both options were explicitly provided, either
++    on the command line or through a prompt. Values coming from defaults,
++    ``default_map``, or environment variables never trigger a conflict.
++    """
++    if ctx.resilient_parsing:
++        return
++
++    explicit_sources = {ParameterSource.COMMANDLINE, ParameterSource.PROMPT}
++    by_name = {p.name: p for p in params if p.name is not None}
++
++    for param in params:
++        conflicts = param.conflicts_with
++
++        if not conflicts or param.name is None:
++            continue
++
++        if ctx.get_parameter_source(param.name) not in explicit_sources:
++            continue
++
++        for other_name in conflicts:
++            other = by_name.get(other_name)
++
++            if other is None or other is param:
++                continue
++
++            if ctx.get_parameter_source(other_name) in explicit_sources:
++                raise UsageError(
++                    _(
++                        "Option '{opt1}' cannot be used together with '{opt2}'."
++                    ).format(
++                        opt1=_param_opt_string(param),
++                        opt2=_param_opt_string(other),
++                    ),
++                    ctx=ctx,
++                )
++
++
+ class ParameterSource(enum.Enum):
+     """This is an :class:`~enum.Enum` that indicates the source of a
+     parameter's value.
+@@ -1207,6 +1261,7 @@ class Command:
+ 
+         ctx.args = args
+         ctx._opt_prefixes.update(parser._opt_prefixes)
++        _check_conflicts(ctx, self.get_params(ctx))
+         return args
+ 
+     def invoke(self, ctx: Context) -> t.Any:
+@@ -2073,6 +2128,10 @@ class Parameter:
+ 
+     param_type_name = "parameter"
+ 
++    #: Names of other parameters that cannot be used together with this
++    #: one. Only :class:`Option` uses this.
++    conflicts_with: cabc.Sequence[str] = ()
++
+     def __init__(
+         self,
+         param_decls: cabc.Sequence[str] | None = None,
+@@ -2506,8 +2565,16 @@ class Option(Parameter):
+                                context.
+     :param help: the help string.
+     :param hidden: hide this option from help outputs.
++    :param conflicts_with: a list of parameter names that cannot be used
++        together with this option. If any of them is also provided on the
++        command line or through a prompt, a :exc:`~click.UsageError` is
++        raised before the command is invoked. Defaults, ``default_map``
++        values, and environment variables do not trigger a conflict.
+     :param attrs: Other command arguments described in :class:`Parameter`.
+ 
++    .. versionchanged:: 8.3
++        Added the ``conflicts_with`` parameter.
++
+     .. versionchanged:: 8.2
+         ``envvar`` used with ``flag_value`` will always use the ``flag_value``,
+         previously it would use the value of the environment variable.
+@@ -2549,6 +2616,7 @@ class Option(Parameter):
+         show_choices: bool = True,
+         show_envvar: bool = False,
+         deprecated: bool | str = False,
++        conflicts_with: cabc.Sequence[str] | None = None,
+         **attrs: t.Any,
+     ) -> None:
+         if help:
+@@ -2559,6 +2627,15 @@ class Option(Parameter):
+             param_decls, type=type, multiple=multiple, deprecated=deprecated, **attrs
+         )
+ 
++        self.conflicts_with: list[str]
++
++        if conflicts_with is None:
++            self.conflicts_with = []
++        elif isinstance(conflicts_with, str):
++            self.conflicts_with = [conflicts_with]
++        else:
++            self.conflicts_with = list(conflicts_with)
++
+         if prompt is True:
+             if self.name is None:
+                 raise TypeError("'name' is required with 'prompt=True'.")
+@@ -2671,6 +2748,7 @@ class Option(Parameter):
+             flag_value=self.flag_value,
+             count=self.count,
+             hidden=self.hidden,
++            conflicts_with=self.conflicts_with,
+         )
+         return info_dict
+ 
+diff --git a/tests/test_info_dict.py b/tests/test_info_dict.py
+index 20fe68c..a62646f 100644
+--- a/tests/test_info_dict.py
++++ b/tests/test_info_dict.py
+@@ -25,6 +25,7 @@ HELP_OPTION = (
+         "flag_value": True,
+         "count": False,
+         "hidden": False,
++        "conflicts_with": [],
+     },
+ )
+ NAME_ARGUMENT = (
+@@ -61,6 +62,7 @@ NUMBER_OPTION = (
+         "flag_value": None,
+         "count": False,
+         "hidden": False,
++        "conflicts_with": [],
+     },
+ )
+ HELLO_COMMAND = (
+@@ -202,6 +204,7 @@ HELLO_GROUP = (
+                 "flag_value": True,
+                 "count": False,
+                 "hidden": False,
++                "conflicts_with": [],
+             },
+             id="Flag Option",
+         ),
+diff --git a/tests/test_option_conflicts.py b/tests/test_option_conflicts.py
+new file mode 100644
+index 0000000..72c1269
+--- /dev/null
++++ b/tests/test_option_conflicts.py
+@@ -0,0 +1,223 @@
++import pytest
++
++import click
++
++
++def test_conflicts_with_default_is_empty_list():
++    opt = click.Option(["--foo"])
++    assert opt.conflicts_with == []
++    assert opt.to_info_dict()["conflicts_with"] == []
++
++
++def test_conflicts_with_stored_as_list():
++    opt = click.Option(["--foo"], conflicts_with=("bar", "baz"))
++    assert opt.conflicts_with == ["bar", "baz"]
++    assert opt.to_info_dict()["conflicts_with"] == ["bar", "baz"]
++
++
++def test_conflicts_with_does_not_affect_arguments():
++    arg = click.Argument(["name"])
++    assert arg.conflicts_with == ()
++
++
++def test_no_conflict_when_only_one_given(runner):
++    @click.command()
++    @click.option("--json", "json_", is_flag=True, conflicts_with=["xml"])
++    @click.option("--xml", is_flag=True)
++    def cli(json_, xml):
++        click.echo(f"json={json_} xml={xml}")
++
++    result = runner.invoke(cli, ["--json"])
++    assert result.exit_code == 0
++    assert result.output == "json=True xml=False\n"
++
++    result = runner.invoke(cli, ["--xml"])
++    assert result.exit_code == 0
++    assert result.output == "json=False xml=True\n"
++
++
++def test_conflict_raises_usage_error(runner):
++    @click.command()
++    @click.option("--json", "json_", is_flag=True, conflicts_with=["xml"])
++    @click.option("--xml", is_flag=True)
++    def cli(json_, xml):
++        click.echo("should not run")
++
++    result = runner.invoke(cli, ["--json", "--xml"])
++    assert result.exit_code == 2
++    assert "Option '--json' cannot be used together with '--xml'." in result.output
++    assert "should not run" not in result.output
++
++
++def test_conflict_detected_regardless_of_order(runner):
++    @click.command()
++    @click.option("--json", "json_", is_flag=True, conflicts_with=["xml"])
++    @click.option("--xml", is_flag=True)
++    def cli(json_, xml):
++        click.echo("should not run")
++
++    result = runner.invoke(cli, ["--xml", "--json"])
++    assert result.exit_code == 2
++    assert "Option '--json' cannot be used together with '--xml'." in result.output
++
++
++def test_conflict_is_symmetric(runner):
++    @click.command()
++    @click.option("--json", "json_", is_flag=True, conflicts_with=["xml"])
++    @click.option("--xml", is_flag=True, conflicts_with=["json_"])
++    def cli(json_, xml):
++        click.echo("should not run")
++
++    result = runner.invoke(cli, ["--json", "--xml"])
++    assert result.exit_code == 2
++    assert "cannot be used together with" in result.output
++
++
++def test_multiple_conflicts(runner):
++    @click.command()
++    @click.option("--json", "json_", is_flag=True, conflicts_with=["xml", "yaml"])
++    @click.option("--xml", is_flag=True)
++    @click.option("--yaml", is_flag=True)
++    def cli(json_, xml, yaml):
++        click.echo("should not run")
++
++    result = runner.invoke(cli, ["--json", "--yaml"])
++    assert result.exit_code == 2
++    assert "Option '--json' cannot be used together with '--yaml'." in result.output
++
++
++def test_conflict_with_value_option(runner):
++    @click.command()
++    @click.option("--input-file", conflicts_with=["input_text"])
++    @click.option("--input-text", conflicts_with=["input_file"])
++    def process(input_file, input_text):
++        click.echo("should not run")
++
++    result = runner.invoke(process, ["--input-file", "a.txt", "--input-text", "hi"])
++    assert result.exit_code == 2
++    assert "cannot be used together with" in result.output
++
++
++def test_default_does_not_trigger_conflict(runner):
++    @click.command()
++    @click.option("--json", "json_", is_flag=True, default=True, conflicts_with=["xml"])
++    @click.option("--xml", is_flag=True)
++    def cli(json_, xml):
++        click.echo(f"json={json_} xml={xml}")
++
++    result = runner.invoke(cli, ["--xml"])
++    assert result.exit_code == 0
++    assert result.output == "json=True xml=True\n"
++
++
++def test_default_map_does_not_trigger_conflict(runner):
++    @click.command()
++    @click.option("--json", "json_", is_flag=True, conflicts_with=["xml"])
++    @click.option("--xml", is_flag=True)
++    def cli(json_, xml):
++        click.echo(f"json={json_} xml={xml}")
++
++    result = runner.invoke(cli, ["--xml"], default_map={"json_": True})
++    assert result.exit_code == 0
++    assert result.output == "json=True xml=True\n"
++
++
++def test_envvar_does_not_trigger_conflict(runner):
++    @click.command()
++    @click.option(
++        "--json", "json_", is_flag=True, envvar="JSON_OPT", conflicts_with=["xml"]
++    )
++    @click.option("--xml", is_flag=True)
++    def cli(json_, xml):
++        click.echo(f"json={json_} xml={xml}")
++
++    result = runner.invoke(cli, ["--xml"], env={"JSON_OPT": "1"})
++    assert result.exit_code == 0
++    assert result.output == "json=True xml=True\n"
++
++
++def test_prompt_triggers_conflict(runner):
++    @click.command()
++    @click.option("--json", "json_", is_flag=True, conflicts_with=["xml"])
++    @click.option("--xml", is_flag=True, prompt=True)
++    def cli(json_, xml):
++        click.echo("should not run")
++
++    result = runner.invoke(cli, ["--json"], input="y\n")
++    assert result.exit_code == 2
++    assert "Option '--json' cannot be used together with '--xml'." in result.output
++
++
++def test_unknown_conflict_name_is_ignored(runner):
++    @click.command()
++    @click.option("--json", "json_", is_flag=True, conflicts_with=["missing"])
++    def cli(json_):
++        click.echo(f"json={json_}")
++
++    result = runner.invoke(cli, ["--json"])
++    assert result.exit_code == 0
++    assert result.output == "json=True\n"
++
++
++def test_self_reference_is_ignored(runner):
++    @click.command()
++    @click.option("--json", "json_", is_flag=True, conflicts_with=["json_"])
++    def cli(json_):
++        click.echo(f"json={json_}")
++
++    result = runner.invoke(cli, ["--json"])
++    assert result.exit_code == 0
++    assert result.output == "json=True\n"
++
++
++def test_conflict_in_subcommand(runner):
++    @click.group()
++    def cli():
++        pass
++
++    @cli.command()
++    @click.option("--json", "json_", is_flag=True, conflicts_with=["xml"])
++    @click.option("--xml", is_flag=True)
++    def export(json_, xml):
++        click.echo("should not run")
++
++    result = runner.invoke(cli, ["export", "--json", "--xml"])
++    assert result.exit_code == 2
++    assert "Option '--json' cannot be used together with '--xml'." in result.output
++
++
++def test_conflict_short_option_message(runner):
++    @click.command()
++    @click.option("-j", "--json", "json_", is_flag=True, conflicts_with=["xml"])
++    @click.option("-x", "--xml", is_flag=True)
++    def cli(json_, xml):
++        click.echo("should not run")
++
++    result = runner.invoke(cli, ["-j", "-x"])
++    assert result.exit_code == 2
++    assert "Option '--json' cannot be used together with '--xml'." in result.output
++
++
++def test_conflict_does_not_break_help(runner):
++    @click.command()
++    @click.option("--json", "json_", is_flag=True, conflicts_with=["xml"])
++    @click.option("--xml", is_flag=True)
++    def cli(json_, xml):
++        pass
++
++    result = runner.invoke(cli, ["--help"])
++    assert result.exit_code == 0
++    assert "--json" in result.output
++
++
++@pytest.mark.parametrize("args", [["--json", "--xml"], ["--xml", "--json"]])
++def test_conflict_error_shows_usage(runner, args):
++    @click.command()
++    @click.option("--json", "json_", is_flag=True, conflicts_with=["xml"])
++    @click.option("--xml", is_flag=True)
++    def cli(json_, xml):
++        pass
++
++    result = runner.invoke(cli, args)
++    assert result.exit_code == 2
++    assert "Usage:" in result.output

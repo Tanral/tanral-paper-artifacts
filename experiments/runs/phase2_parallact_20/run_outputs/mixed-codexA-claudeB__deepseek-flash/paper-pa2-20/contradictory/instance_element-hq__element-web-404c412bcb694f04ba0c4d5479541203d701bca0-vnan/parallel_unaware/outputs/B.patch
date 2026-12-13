@@ -1,0 +1,52 @@
+diff --git a/src/MatrixClientPeg.ts b/src/MatrixClientPeg.ts
+index e6eb94924d..681d2481cb 100644
+--- a/src/MatrixClientPeg.ts
++++ b/src/MatrixClientPeg.ts
+@@ -242,9 +242,47 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+         MatrixClientBackedSettingsHandler.matrixClient = this.matrixClient;
+         MatrixClientBackedController.matrixClient = this.matrixClient;
+ 
++        // The browser may close the store at any time, for example when it needs to reclaim
++        // storage. If that happens, fall back to an in-memory store and restart the client so
++        // that the session keeps running until the next full reload. Guest sessions do not have
++        // persistent storage to lose, so leave them alone.
++        if (!this.matrixClient.isGuest()) {
++            // Capture the client and store we are assigning, so that a "closed" event from an
++            // old store (for example after a logout) cannot affect a replacement client.
++            const client = this.matrixClient;
++            // The Store interface does not expose the events emitted by its concrete
++            // implementations, so cast to the small event-emitting surface we need.
++            const store = client.store as unknown as {
++                on(event: "closed", listener: () => void): void;
++            };
++            store.on("closed", () => {
++                if (this.matrixClient === client) {
++                    this.onStoreClosed(opts);
++                }
++            });
++        }
++
+         return opts;
+     }
+ 
++    /**
++     * Called when the store used by the current client is closed unexpectedly. Restart the
++     * client using an in-memory store, accepting the loss of persistence in exchange for
++     * keeping the session available.
++     *
++     * @param opts - the options which were produced by {@link assign}.
++     */
++    private async onStoreClosed(opts: IStartClientOpts): Promise<void> {
++        logger.warn("MatrixClientPeg: store was closed; restarting with an in-memory store");
++
++        // Closing the client before swapping its store ensures that it does not keep trying to
++        // use the store which has just gone away.
++        this.matrixClient.stopClient();
++        this.matrixClient.store = new MemoryStore({ localStorage });
++        await this.matrixClient.store.startup();
++        await this.matrixClient.startClient(opts);
++    }
++
+     /**
+      * Attempt to initialize the crypto layer on a newly-created MatrixClient
+      */

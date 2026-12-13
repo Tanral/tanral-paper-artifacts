@@ -1,0 +1,313 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 0000000..8e3fd9a
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,8 @@
++# Repository Notes
++
++- `dirty_equals` validators live in `dirty_equals/_<category>.py` and subclass `DirtyEquals[T]` from `_base.py`.
++- Each validator must: call `super().__init__(*repr_args)` with the args used for `__repr__` (use
++  `plain_repr('*')` from `_utils.py` for wildcard defaults), implement `equals(self, other) -> bool`,
++  and be exported from `dirty_equals/__init__.py` (`__all__`).
++- Also update `docs/types/<category>.md` (`::: dirty_equals.X`) and `tests/mypy_checks.py` when adding a type.
++- Tests: `python -m pytest`; type check: `python tests/mypy_checks.py`.
+diff --git a/dirty_equals/__init__.py b/dirty_equals/__init__.py
+index ba8214e..57b16c5 100644
+--- a/dirty_equals/__init__.py
++++ b/dirty_equals/__init__.py
+@@ -18,7 +18,7 @@ from ._numeric import (
+     IsPositiveFloat,
+     IsPositiveInt,
+ )
+-from ._other import FunctionCheck, IsJson, IsUUID
++from ._other import FunctionCheck, IsEmail, IsHash, IsJson, IsUUID
+ from ._sequence import Contains, HasLen, IsList, IsListOrTuple, IsTuple
+ from ._strings import IsAnyStr, IsBytes, IsStr
+ 
+@@ -67,6 +67,8 @@ __all__ = (
+     'IsInstance',
+     # other
+     'FunctionCheck',
++    'IsEmail',
++    'IsHash',
+     'IsJson',
+     'IsUUID',
+     # strings
+diff --git a/dirty_equals/_other.py b/dirty_equals/_other.py
+index b2b8379..3dd7f2c 100644
+--- a/dirty_equals/_other.py
++++ b/dirty_equals/_other.py
+@@ -1,5 +1,7 @@
+ import json
+-from typing import Any, Callable, TypeVar, overload
++import re
++import string
++from typing import Any, Callable, Optional, TypeVar, overload
+ from uuid import UUID
+ 
+ from ._base import DirtyEquals
+@@ -145,3 +147,85 @@ class FunctionCheck(DirtyEquals[Any]):
+ 
+     def equals(self, other: Any) -> bool:
+         return self.func(other)
++
++
++HashTypes = Literal['md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha512']
++
++# length in characters of the hexadecimal digest produced by each algorithm
++_hash_lengths = {'md5': 32, 'sha1': 40, 'sha224': 56, 'sha256': 64, 'sha384': 96, 'sha512': 128}
++
++
++class IsHash(DirtyEquals[str]):
++    """
++    A class that checks if a value is a valid hash of a given algorithm, using a simple length and allowed
++    characters check.
++    """
++
++    def __init__(self, algorithm: HashTypes):
++        """
++        Args:
++            algorithm: The hash algorithm to check, must be specified.
++
++        ```py title="IsHash"
++        from dirty_equals import IsHash
++
++        assert 'f1e069787ece74531d112559945c6871' == IsHash('md5')
++        assert b'f1e069787ece74531d112559945c6871' == IsHash('md5')
++        assert 'F1E069787ECE74531D112559945C6871' == IsHash('md5')
++        assert 'f1e069787ece74531d112559945c6871' != IsHash('sha256')
++        assert '40bd001563085fc35165329ea1ff5c5ecbdbbeef' == IsHash('sha1')
++        assert 'a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3' == IsHash('sha256')
++        ```
++        """
++        key = algorithm.lower().replace('-', '') if isinstance(algorithm, str) else ''
++        if key not in _hash_lengths:
++            raise ValueError(f"Hash algorithm must be one of the following values: {', '.join(_hash_lengths)}")
++
++        self.algorithm = algorithm
++        self._length = _hash_lengths[key]
++        super().__init__(algorithm)
++
++    def equals(self, other: Any) -> bool:
++        if isinstance(other, str):
++            s = other
++        elif isinstance(other, (bytes, bytearray)):
++            s = other.decode()
++        else:
++            return False
++        return len(s) == self._length and all(c in string.hexdigits for c in s)
++
++
++_email_regex = re.compile(r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$')
++
++
++class IsEmail(DirtyEquals[str]):
++    """
++    A class that checks if a value is a valid email address, optionally checking the domain.
++    """
++
++    def __init__(self, domain: Optional[str] = None):
++        """
++        Args:
++            domain: The domain to check, if omitted, any domain is accepted.
++
++        ```py title="IsEmail"
++        from dirty_equals import IsEmail
++
++        assert 'foobar@example.com' == IsEmail
++        assert 'foobar@example.com' == IsEmail(domain='example.com')
++        assert 'foobar@example.com' != IsEmail(domain='other.com')
++        assert 'foobar@example.com' != IsEmail(domain='Example.com')
++        assert 'not an email' != IsEmail
++        ```
++        """
++        self.domain = domain
++        super().__init__(plain_repr('*') if domain is None else domain)
++
++    def equals(self, other: Any) -> bool:
++        if not isinstance(other, str):
++            return False
++        if not _email_regex.match(other):
++            return False
++        if self.domain is not None:
++            return other.rsplit('@', 1)[1] == self.domain
++        return True
+diff --git a/docs/types/other.md b/docs/types/other.md
+index 0a783c8..87d8452 100644
+--- a/docs/types/other.md
++++ b/docs/types/other.md
+@@ -8,6 +8,10 @@
+ 
+ ::: dirty_equals.IsUUID
+ 
++::: dirty_equals.IsHash
++
++::: dirty_equals.IsEmail
++
+ ::: dirty_equals.AnyThing
+ 
+ ::: dirty_equals.IsOneOf
+diff --git a/tests/mypy_checks.py b/tests/mypy_checks.py
+index a15a5c2..d0901ef 100644
+--- a/tests/mypy_checks.py
++++ b/tests/mypy_checks.py
+@@ -1,12 +1,14 @@
+ """
+ This module is run with mypy to check types can be used correctly externally.
+ """
+-from dirty_equals import HasName, HasRepr, IsStr
++from dirty_equals import HasName, HasRepr, IsEmail, IsHash, IsStr
+ 
+ assert 123 == HasName('int')
+ assert 123 == HasRepr('123')
+ assert 123 == HasName(IsStr(regex='i..'))
+ assert 123 == HasRepr(IsStr(regex=r'\d{3}'))
++assert 'f1e069787ece74531d112559945c6871' == IsHash('md5')
++assert 'foobar@example.com' == IsEmail(domain='example.com')
+ 
+ # type ignore is required (if it wasn't, there would be an error
+ assert 123 != HasName(123)  # type: ignore[arg-type]
+diff --git a/tests/test_other.py b/tests/test_other.py
+index 2fe20ca..d9c5d8a 100644
+--- a/tests/test_other.py
++++ b/tests/test_other.py
+@@ -1,8 +1,9 @@
+ import uuid
++from hashlib import md5, sha1, sha224, sha256, sha384, sha512
+ 
+ import pytest
+ 
+-from dirty_equals import FunctionCheck, IsJson, IsUUID
++from dirty_equals import FunctionCheck, IsEmail, IsHash, IsJson, IsUUID
+ 
+ 
+ @pytest.mark.parametrize(
+@@ -128,3 +129,127 @@ def test_equals_function_fail():
+ def test_json_both():
+     with pytest.raises(TypeError, match='IsJson requires either an argument or kwargs, not both'):
+         IsJson(1, a=2)
++
++
++@pytest.mark.parametrize(
++    'other,dirty',
++    [
++        ('f1e069787ece74531d112559945c6871', IsHash('md5')),
++        ('F1E069787ECE74531D112559945C6871', IsHash('md5')),
++        (b'f1e069787ece74531d112559945c6871', IsHash('md5')),
++        (b'f1e069787ECE74531d112559945c6871', IsHash('md5')),
++        (bytearray(b'f1e069787ece74531d112559945c6871'), IsHash('md5')),
++        ('40bd001563085fc35165329ea1ff5c5ecbdbbeef', IsHash('sha1')),
++        ('a665a45920422f9d417e4867eFDC4fb8a04a1f3fff1fa07e998e86f7f7a27ae3', IsHash('sha256')),
++        ('a665a45920422f9d417e4867eFDC4fb8a04a1f3fff1fa07e998e86f7f7a27ae3', IsHash('sha-256')),
++    ],
++)
++def test_is_hash_true(other, dirty):
++    assert other == dirty
++
++
++@pytest.mark.parametrize(
++    'other,dirty',
++    [
++        ('foobar', IsHash('md5')),
++        (b'\x81 UnicodeDecodeError', IsHash('md5')),
++        ([1, 2, 3], IsHash('sha1')),
++        (123, IsHash('md5')),
++        (None, IsHash('md5')),
++        ('f1e069787ece74531d112559945c6871', IsHash('sha1')),
++        ('f1e069787ece74531d112559945c6871', IsHash('sha256')),
++        ('f1e069787ece74531d112559945c687', IsHash('md5')),
++        ('f1e069787ece74531d112559945c6871d', IsHash('md5')),
++        ('f1e069787ece74531d112559945c687g', IsHash('md5')),
++        ('400bd001563085fc35165329ea1FF5c5ecbdbbeef', IsHash('sha1')),
++        ('a665a45920422g9d417e4867eFDC4fb8a04a1f3fff1fa07e998e86f7f7a27ae3', IsHash('sha256')),
++    ],
++)
++def test_is_hash_false(other, dirty):
++    assert other != dirty
++
++
++@pytest.mark.parametrize(
++    'hash_func,algorithm',
++    [
++        (md5, 'md5'),
++        (sha1, 'sha1'),
++        (sha224, 'sha224'),
++        (sha256, 'sha256'),
++        (sha384, 'sha384'),
++        (sha512, 'sha512'),
++    ],
++)
++def test_hashlib_hashes(hash_func, algorithm):
++    assert hash_func(b'dirty equals').hexdigest() == IsHash(algorithm)
++
++
++@pytest.mark.parametrize('algorithm', ['md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha512'])
++def test_is_hash_repr(algorithm):
++    is_hash = IsHash(algorithm)
++    with pytest.raises(AssertionError):
++        assert '123' == is_hash
++    assert str(is_hash) == f"IsHash('{algorithm}')"
++
++
++def test_is_hash_repr_preserves_case():
++    is_hash = IsHash('MD5')
++    with pytest.raises(AssertionError):
++        assert '123' == is_hash
++    assert str(is_hash) == "IsHash('MD5')"
++    assert 'f1e069787ece74531d112559945c6871' == is_hash
++
++
++def test_is_hash_wrong_algorithm():
++    with pytest.raises(ValueError, match='Hash algorithm must be one of the following values: md5, sha1'):
++        IsHash('ntlm')
++
++
++@pytest.mark.parametrize(
++    'other,dirty',
++    [
++        ('foobar@example.com', IsEmail),
++        ('foobar@example.com', IsEmail()),
++        ('foobar@example.com', IsEmail(domain='example.com')),
++        ('foo.bar+baz@sub.example.com', IsEmail),
++        ('foo.bar+baz@sub.example.com', IsEmail(domain='sub.example.com')),
++        ('a@b.co', IsEmail),
++    ],
++)
++def test_is_email_true(other, dirty):
++    assert other == dirty
++
++
++@pytest.mark.parametrize(
++    'other,dirty',
++    [
++        ('foobar', IsEmail),
++        ('foobar@', IsEmail),
++        ('@example.com', IsEmail),
++        ('foobar@example', IsEmail),
++        ('foobar@example.com', IsEmail(domain='other.com')),
++        ('foobar@example.com', IsEmail(domain='Example.com')),
++        ('foobar@sub.example.com', IsEmail(domain='example.com')),
++        ('foobar @example.com', IsEmail),
++        ('', IsEmail),
++        (123, IsEmail),
++        (None, IsEmail),
++        (b'foobar@example.com', IsEmail),
++    ],
++)
++def test_is_email_false(other, dirty):
++    assert other != dirty
++
++
++def test_is_email_repr():
++    is_email = IsEmail()
++    with pytest.raises(AssertionError):
++        assert 'foobar' == is_email
++    assert str(is_email) == 'IsEmail(*)'
++
++
++def test_is_email_domain_repr():
++    is_email = IsEmail(domain='example.com')
++    with pytest.raises(AssertionError):
++        assert 'foobar' == is_email
++    assert str(is_email) == "IsEmail('example.com')"

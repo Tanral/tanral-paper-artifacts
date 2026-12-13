@@ -1,0 +1,461 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 0000000..3297c75
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,25 @@
++# Repository notes
++
++## Project
++`tiktoken` — Rust BPE core (`src/lib.rs`) with a Python wrapper in `tiktoken/core.py`.
++Tests live in `tests/`; most of them download vocab files from
++`openaipublic.blob.core.windows.net`, which fails in sandboxed/offline environments
++(`requests.exceptions.ProxyError`). For offline testing, build a small `tiktoken.Encoding`
++directly from a hand-made `mergeable_ranks` dict (see `tests/test_positions.py` and
++`make_byte_encoding()` in `tests/test_encoding.py`).
++
++## `Encoding.encode` (tiktoken/core.py)
++Keyword-only params, in order: `transformers`, `allowed_special`, `disallowed_special`,
++`return_positions`, `chunk_size`. Body order matters:
++1. apply `transformers` to the whole text (once — never forward into chunk recursion),
++2. `chunk_size` split (forwards `return_positions`, not `transformers`),
++3. special-token normalization/validation,
++4. `return_positions` branch (`_encode_with_positions`),
++5. normal `_core_bpe.encode`.
++
++`_encode_with_positions` mirrors `decode_with_offsets`: it walks decoded token bytes and
++counts UTF-8 lead bytes to get character (not byte) indices, so positions stay correct for
++multibyte/astral characters and tokens that split a character.
++
++## Style
++No ruff/black config in the repo; keep lines <= 100 chars and match surrounding style.
+diff --git a/tests/test_chunking.py b/tests/test_chunking.py
+new file mode 100644
+index 0000000..288ae85
+--- /dev/null
++++ b/tests/test_chunking.py
+@@ -0,0 +1,92 @@
++import pytest
++
++import tiktoken
++
++PAT_STR = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
++
++
++def make_encoding() -> tiktoken.Encoding:
++    # A byte-level encoding without merges, so that encoding is independent of chunk boundaries.
++    return tiktoken.Encoding(
++        name="chunking_test",
++        pat_str=PAT_STR,
++        mergeable_ranks={bytes([i]): i for i in range(256)},
++        special_tokens={"<|endoftext|>": 256},
++    )
++
++
++def test_no_chunking_by_default():
++    enc = make_encoding()
++    assert enc.encode("hello world") == [104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100]
++
++
++def test_chunk_size_larger_than_text():
++    enc = make_encoding()
++    assert enc.encode("hello world", chunk_size=100) == [enc.encode("hello world")]
++
++
++def test_chunk_size_splits_text():
++    enc = make_encoding()
++    assert enc.encode("hello world", chunk_size=5) == [
++        [104, 101, 108, 108, 111],
++        [32, 119, 111, 114, 108],
++        [100],
++    ]
++
++
++def test_chunk_size_equal_to_text_length():
++    enc = make_encoding()
++    assert enc.encode("hello", chunk_size=5) == [[104, 101, 108, 108, 111]]
++
++
++def test_chunks_cover_whole_text():
++    enc = make_encoding()
++    text = "the quick brown fox jumps over the lazy dog" * 10
++    chunks = enc.encode(text, chunk_size=7)
++    assert len(chunks) == -(-len(text) // 7)
++    assert [token for chunk in chunks for token in chunk] == enc.encode(text)
++
++
++def test_empty_text():
++    enc = make_encoding()
++    assert enc.encode("", chunk_size=5) == []
++
++
++def test_invalid_chunk_size():
++    enc = make_encoding()
++    with pytest.raises(ValueError):
++        enc.encode("hello world", chunk_size=0)
++    with pytest.raises(ValueError):
++        enc.encode("hello world", chunk_size=-1)
++
++
++def test_chunking_with_special_tokens():
++    enc = make_encoding()
++    assert enc.encode("<|endoftext|>", allowed_special="all", chunk_size=100) == [[256]]
++    assert enc.encode("<|endoftext|>", allowed_special="all", chunk_size=5) == [
++        [60, 124, 101, 110, 100],
++        [111, 102, 116, 101, 120],
++        [116, 124, 62],
++    ]
++
++
++def test_chunking_respects_disallowed_special():
++    enc = make_encoding()
++    with pytest.raises(ValueError):
++        enc.encode("<|endoftext|>", chunk_size=100)
++    assert enc.encode("<|endoftext|>", disallowed_special=(), chunk_size=100) == [
++        [60, 124, 101, 110, 100, 111, 102, 116, 101, 120, 116, 124, 62]
++    ]
++
++
++def test_chunking_composes_with_transformers():
++    enc = make_encoding()
++    # Transformers are applied to the whole text before it is split into chunks.
++    assert enc.encode("HELLO WORLD", transformers=str.lower, chunk_size=5) == [
++        [104, 101, 108, 108, 111],
++        [32, 119, 111, 114, 108],
++        [100],
++    ]
++    assert enc.encode(
++        "HELLO WORLD", transformers=[str.lower, lambda s: s.replace(" ", "_")], chunk_size=5
++    ) == [[104, 101, 108, 108, 111], [95, 119, 111, 114, 108], [100]]
+diff --git a/tests/test_encoding.py b/tests/test_encoding.py
+index f33cf85..d1a1840 100644
+--- a/tests/test_encoding.py
++++ b/tests/test_encoding.py
+@@ -1,5 +1,6 @@
+ # Note that there are more actual tests, they're just not currently public :-)
+ 
++import string
+ from typing import Callable
+ 
+ import hypothesis
+@@ -254,3 +255,61 @@ def test_hyp_batch_roundtrip(make_enc: Callable[[], tiktoken.Encoding], batch):
+     assert encoded == [enc.encode(t) for t in batch]
+     decoded = enc.decode_batch(encoded)
+     assert decoded == batch
++
++
++# ====================
++# Transformers
++# ====================
++
++
++def make_byte_encoding() -> tiktoken.Encoding:
++    # A byte-level encoding without merges, so tests don't need to download an encoding.
++    return tiktoken.Encoding(
++        name="transformers_test",
++        pat_str=r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+""",
++        mergeable_ranks={bytes([i]): i for i in range(256)},
++        special_tokens={"<|endoftext|>": 256},
++    )
++
++
++def lowercase(text: str) -> str:
++    return text.lower()
++
++
++def remove_punctuation(text: str) -> str:
++    return text.translate(str.maketrans("", "", string.punctuation))
++
++
++def test_encode_transformers_single():
++    enc = make_byte_encoding()
++    assert enc.encode("Hello World", transformers=lowercase) == enc.encode("hello world")
++    assert enc.encode("Hello World", transformers=lowercase) != enc.encode("Hello World")
++
++
++def test_encode_transformers_chain():
++    enc = make_byte_encoding()
++    expected = enc.encode("hello world")
++    assert enc.encode("Hello, World!", transformers=[lowercase, remove_punctuation]) == expected
++    # Transformers are applied in order, each receiving the output of the previous one.
++    assert enc.encode("Hello, World!", transformers=[remove_punctuation, lowercase]) == expected
++    assert enc.encode("Hello, World!", transformers=(lowercase, remove_punctuation)) == expected
++
++
++def test_encode_transformers_empty_chain_is_noop():
++    enc = make_byte_encoding()
++    assert enc.encode("Hello World", transformers=[]) == enc.encode("Hello World")
++    assert enc.encode("Hello World", transformers=None) == enc.encode("Hello World")
++
++
++def test_encode_transformers_run_before_special_token_handling():
++    enc = make_byte_encoding()
++    # The transformer output is what gets checked for disallowed special tokens.
++    with pytest.raises(ValueError):
++        enc.encode("hello", transformers=lambda text: text + "<|endoftext|>")
++    assert enc.encode(
++        "hello", transformers=lambda text: text + "<|endoftext|>", disallowed_special=()
++    ) == enc.encode("hello<|endoftext|>", disallowed_special=())
++    # A transformer can also remove a special token before it is checked.
++    assert enc.encode(
++        "<|endoftext|>", transformers=lambda text: text.replace("<|endoftext|>", "")
++    ) == enc.encode("")
+diff --git a/tests/test_positions.py b/tests/test_positions.py
+new file mode 100644
+index 0000000..6ace235
+--- /dev/null
++++ b/tests/test_positions.py
+@@ -0,0 +1,122 @@
++from typing import Callable
++
++import hypothesis
++import hypothesis.strategies as st
++import pytest
++
++import tiktoken
++
++from .test_helpers import MAX_EXAMPLES
++
++PAT_STR = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
++
++
++def _make_tiny_encoding() -> tiktoken.Encoding:
++    """A small encoding that can be built without downloading any vocabulary files."""
++    mergeable_ranks = {bytes([i]): i for i in range(256)}
++    for i, piece in enumerate(
++        [b"he", b"hel", b"hell", b"hello", b" w", b" wo", b" wor", b" worl", b" world", b"lo"]
++    ):
++        mergeable_ranks[piece] = 256 + i
++    return tiktoken.Encoding(
++        name="tiny",
++        pat_str=PAT_STR,
++        mergeable_ranks=mergeable_ranks,
++        special_tokens={"<|endoftext|>": 1000},
++    )
++
++
++def _common_prefix_len(a: str, b: str) -> int:
++    i = 0
++    while i < len(a) and i < len(b) and a[i] == b[i]:
++        i += 1
++    return i
++
++
++def _positions_reference(enc: tiktoken.Encoding, tokens: list[int]) -> list[int]:
++    text = enc.decode(tokens, errors="strict")
++    return [_common_prefix_len(text, enc.decode(tokens[:i], errors="ignore")) for i in range(len(tokens))]
++
++
++def test_positions_basic():
++    enc = _make_tiny_encoding()
++
++    tokens, positions = enc.encode("hello world", return_positions=True)
++    assert tokens == enc.encode("hello world")
++    assert positions == [0, 5]
++
++    tokens, positions = enc.encode("helloqqqq", return_positions=True)
++    assert tokens == enc.encode("helloqqqq")
++    assert positions == [0, 5, 6, 7, 8]
++
++    assert enc.encode("", return_positions=True) == ([], [])
++
++
++def test_positions_default_unchanged():
++    enc = _make_tiny_encoding()
++    assert enc.encode("hello world") == [259, 264]
++    assert enc.encode("hello world", return_positions=False) == [259, 264]
++
++
++def test_positions_multibyte():
++    enc = _make_tiny_encoding()
++
++    text = "我非常渴望与人工智能一起工作"
++    tokens, positions = enc.encode(text, return_positions=True)
++    assert tokens == enc.encode(text)
++    # Every token starts inside the character it was split from
++    assert positions == [i // 3 for i in range(len(tokens))]
++    assert positions == _positions_reference(enc, tokens)
++
++
++def test_positions_special_tokens():
++    enc = _make_tiny_encoding()
++
++    text = "hello <|endoftext|> world"
++    tokens, positions = enc.encode(text, allowed_special="all", return_positions=True)
++    assert tokens == enc.encode(text, allowed_special="all")
++    assert positions == [0, 5, 6, 19]
++    assert enc.decode(tokens) == text
++
++
++def test_positions_disallowed_special_token():
++    enc = _make_tiny_encoding()
++    with pytest.raises(ValueError):
++        enc.encode("hello <|endoftext|>", return_positions=True)
++
++
++def test_positions_with_transformers():
++    enc = _make_tiny_encoding()
++
++    tokens, positions = enc.encode("HELLO WORLD", transformers=str.lower, return_positions=True)
++    assert tokens == enc.encode("hello world")
++    assert positions == [0, 5]
++
++
++def test_positions_with_chunk_size():
++    enc = _make_tiny_encoding()
++
++    chunks = enc.encode("hello world", chunk_size=5, return_positions=True)
++    assert chunks == [([259], [0]), ([263], [0]), ([100], [0])]
++    assert enc.encode("hello world", chunk_size=100, return_positions=True) == [([259, 264], [0, 5])]
++    assert enc.encode("", chunk_size=5, return_positions=True) == []
++
++
++def test_positions_with_chunk_size_and_transformers():
++    enc = _make_tiny_encoding()
++
++    chunks = enc.encode("HELLO WORLD", chunk_size=5, transformers=str.lower, return_positions=True)
++    assert chunks == [([259], [0]), ([263], [0]), ([100], [0])]
++
++
++@pytest.mark.parametrize("make_enc", [_make_tiny_encoding])
++@hypothesis.given(text=st.text())
++@hypothesis.settings(deadline=None, max_examples=MAX_EXAMPLES)
++def test_hyp_positions(make_enc: Callable[[], tiktoken.Encoding], text: str):
++    enc = make_enc()
++
++    tokens, positions = enc.encode(text, return_positions=True)
++    assert tokens == enc.encode(text)
++    assert len(positions) == len(tokens)
++    assert positions == _positions_reference(enc, tokens)
++    assert all(0 <= p < max(len(text), 1) for p in positions)
+diff --git a/tiktoken/core.py b/tiktoken/core.py
+index 6bc9736..68308bc 100644
+--- a/tiktoken/core.py
++++ b/tiktoken/core.py
+@@ -2,7 +2,7 @@ from __future__ import annotations
+ 
+ import functools
+ from concurrent.futures import ThreadPoolExecutor
+-from typing import TYPE_CHECKING, AbstractSet, Collection, Literal, NoReturn, Sequence
++from typing import TYPE_CHECKING, AbstractSet, Callable, Collection, Literal, NoReturn, Sequence
+ 
+ import regex
+ 
+@@ -80,9 +80,17 @@ class Encoding:
+         self,
+         text: str,
+         *,
++        transformers: Callable[[str], str] | Sequence[Callable[[str], str]] | None = None,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+-    ) -> list[int]:
++        return_positions: bool = False,
++        chunk_size: int | None = None,
++    ) -> (
++        list[int]
++        | tuple[list[int], list[int]]
++        | list[list[int]]
++        | list[tuple[list[int], list[int]]]
++    ):
+         """Encodes a string into tokens.
+ 
+         Special tokens are artificial tokens used to unlock capabilities from a model,
+@@ -97,6 +105,15 @@ class Encoding:
+         - Setting `allowed_special` to "all" will cause this function to treat all text
+           corresponding to special tokens to be encoded as special tokens.
+ 
++        The `transformers` parameter accepts a single function or a sequence of functions that
++        take a string and return a string. They are applied to the text, in order, before it is
++        encoded.
++
++        If `chunk_size` is set, the text is split into chunks of at most `chunk_size` characters
++        and each chunk is encoded independently. In that case a list of token lists is returned,
++        with one token list per chunk. This is useful for long documents that would otherwise
++        exceed the context limit of a downstream application.
++
+         ```
+         >>> enc.encode("hello world")
+         [31373, 995]
+@@ -108,8 +125,42 @@ class Encoding:
+         # Raises ValueError
+         >>> enc.encode("<|endoftext|>", disallowed_special=())
+         [27, 91, 437, 1659, 5239, 91, 29]
++        >>> enc.encode("Hello World", transformers=str.lower)
++        [31373, 995]
++        >>> enc.encode("hello world", chunk_size=100)
++        [[31373, 995]]
++        ```
++
++        Setting `return_positions` to True returns a tuple of the tokens and the character index
++        in `text` at which each token starts. This makes it possible to map tokens back to the
++        text they came from, e.g. for highlighting or token-to-text alignment. Positions are
++        relative to the text that is actually encoded, i.e. after any `transformers` have been
++        applied, and relative to the start of each chunk when `chunk_size` is set.
++
++        ```
++        >>> enc.encode("hello world", return_positions=True)
++        ([31373, 995], [0, 5])
+         ```
+         """
++        if transformers is not None:
++            if callable(transformers):
++                transformers = [transformers]
++            for transformer in transformers:
++                text = transformer(text)
++
++        if chunk_size is not None:
++            if chunk_size <= 0:
++                raise ValueError(f"chunk_size must be a positive integer, got {chunk_size}")
++            return [
++                self.encode(
++                    text[i : i + chunk_size],
++                    allowed_special=allowed_special,
++                    disallowed_special=disallowed_special,
++                    return_positions=return_positions,
++                )
++                for i in range(0, len(text), chunk_size)
++            ]
++
+         if allowed_special == "all":
+             allowed_special = self.special_tokens_set
+         if disallowed_special == "all":
+@@ -120,6 +171,9 @@ class Encoding:
+             if match := _special_token_regex(disallowed_special).search(text):
+                 raise_disallowed_special_token(match.group())
+ 
++        if return_positions:
++            return self._encode_with_positions(text, allowed_special)
++
+         try:
+             return self._core_bpe.encode(text, allowed_special)
+         except UnicodeEncodeError:
+@@ -400,6 +454,29 @@ class Encoding:
+     def _encode_bytes(self, text: bytes) -> list[int]:
+         return self._core_bpe._encode_bytes(text)
+ 
++    def _encode_with_positions(
++        self, text: str, allowed_special: AbstractSet[str]
++    ) -> tuple[list[int], list[int]]:
++        """Encodes a string into tokens and the character index at which each token starts.
++
++        Positions are indices into `text`, so they count unicode characters rather than bytes.
++        If a token starts in the middle of a multi-byte character, the position of the character
++        containing the token's first byte is used.
++        """
++        try:
++            tokens = self._core_bpe.encode(text, allowed_special)
++        except UnicodeEncodeError:
++            # See comment in encode
++            text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
++            tokens = self._core_bpe.encode(text, allowed_special)
++
++        positions = []
++        text_len = 0
++        for token_bytes in self.decode_tokens_bytes(tokens):
++            positions.append(max(0, text_len - (0x80 <= token_bytes[0] < 0xC0)))
++            text_len += sum(1 for c in token_bytes if not 0x80 <= c < 0xC0)
++        return tokens, positions
++
+     def __getstate__(self) -> object:
+         import tiktoken.registry
+ 

@@ -1,0 +1,114 @@
+diff --git a/lib/utils/roles_test.go b/lib/utils/roles_test.go
+index 342be720..c04cc66c 100644
+--- a/lib/utils/roles_test.go
++++ b/lib/utils/roles_test.go
+@@ -42,6 +42,25 @@ func (s *RolesTestSuite) TestParsing(c *check.C) {
+ 	c.Assert(roles[0].String(), check.Equals, "Auth")
+ }
+ 
++func (s *RolesTestSuite) TestParseRemoteProxy(c *check.C) {
++	for _, value := range []string{"RemoteProxy", "remoteproxy", "REMOTEPROXY"} {
++		roles, err := teleport.ParseRoles(value)
++		c.Assert(err, check.IsNil)
++		c.Assert(roles, check.DeepEquals, teleport.Roles{teleport.RoleRemoteProxy})
++		c.Assert(roles.Check(), check.IsNil)
++	}
++}
++
++func (s *RolesTestSuite) TestParseCanonicalSpellings(c *check.C) {
++	roles, err := teleport.ParseRoles("Trusted_cluster,trusted_cluster,AUTH")
++	c.Assert(err, check.IsNil)
++	c.Assert(roles, check.DeepEquals, teleport.Roles{
++		teleport.RoleTrustedCluster,
++		teleport.RoleTrustedCluster,
++		teleport.RoleAuth,
++	})
++}
++
+ func (s *RolesTestSuite) TestBadRoles(c *check.C) {
+ 	bad := teleport.Role("bad-role")
+ 	c.Assert(bad.Check(), check.ErrorMatches, "role bad-role is not registered")
+diff --git a/roles.go b/roles.go
+index bc03f6f3..67b8906a 100644
+--- a/roles.go
++++ b/roles.go
+@@ -57,6 +57,21 @@ const (
+ // this constant exists for backwards compatibility reasons, needed to upgrade to 2.3
+ const LegacyClusterTokenType Role = "Trustedcluster"
+ 
++// builtinRoles is the canonical list of built-in roles.
++var builtinRoles = []Role{
++	RoleAuth,
++	RoleWeb,
++	RoleNode,
++	RoleProxy,
++	RoleAdmin,
++	RoleProvisionToken,
++	RoleTrustedCluster,
++	LegacyClusterTokenType,
++	RoleSignup,
++	RoleNop,
++	RoleRemoteProxy,
++}
++
+ // NewRoles return a list of roles from slice of strings
+ func NewRoles(in []string) (Roles, error) {
+ 	var roles Roles
+@@ -74,8 +89,8 @@ func NewRoles(in []string) (Roles, error) {
+ // of roles, or an error if parsing failed
+ func ParseRoles(str string) (roles Roles, err error) {
+ 	for _, s := range strings.Split(str, ",") {
+-		r := Role(strings.Title(strings.ToLower(strings.TrimSpace(s))))
+-		if err = r.Check(); err != nil {
++		r, err := ParseRole(s)
++		if err != nil {
+ 			return nil, trace.Wrap(err)
+ 		}
+ 		roles = append(roles, r)
+@@ -83,6 +98,18 @@ func ParseRoles(str string) (roles Roles, err error) {
+ 	return roles, nil
+ }
+ 
++// ParseRole resolves a role name to its canonical Role value. Matching is
++// case-insensitive, and names that are not registered are rejected.
++func ParseRole(name string) (Role, error) {
++	name = strings.TrimSpace(name)
++	for _, role := range builtinRoles {
++		if strings.EqualFold(string(role), name) {
++			return role, nil
++		}
++	}
++	return "", trace.BadParameter("role %v is not registered", name)
++}
++
+ // Includes returns 'true' if a given list of roles includes a given role
+ func (roles Roles) Include(role Role) bool {
+ 	for _, r := range roles {
+@@ -132,8 +159,8 @@ func (roles Roles) String() string {
+ 
+ // Set sets the value of the role from string, used to integrate with CLI tools
+ func (r *Role) Set(v string) error {
+-	val := Role(strings.Title(v))
+-	if err := val.Check(); err != nil {
++	val, err := ParseRole(v)
++	if err != nil {
+ 		return trace.Wrap(err)
+ 	}
+ 	*r = val
+@@ -155,12 +182,10 @@ func (r *Role) String() string {
+ // Check checks if this a a valid role value, returns nil
+ // if it's ok, false otherwise
+ func (r *Role) Check() error {
+-	switch *r {
+-	case RoleAuth, RoleWeb, RoleNode,
+-		RoleAdmin, RoleProvisionToken,
+-		RoleTrustedCluster, LegacyClusterTokenType,
+-		RoleSignup, RoleProxy, RoleNop:
+-		return nil
++	for _, role := range builtinRoles {
++		if *r == role {
++			return nil
++		}
+ 	}
+ 	return trace.BadParameter("role %v is not registered", *r)
+ }

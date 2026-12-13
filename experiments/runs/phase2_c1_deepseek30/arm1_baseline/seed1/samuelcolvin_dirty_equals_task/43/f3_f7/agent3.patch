@@ -1,0 +1,123 @@
+diff --git a/dirty_equals/_other.py b/dirty_equals/_other.py
+index b2b8379..9fcdfa1 100644
+--- a/dirty_equals/_other.py
++++ b/dirty_equals/_other.py
+@@ -145,3 +145,35 @@ class FunctionCheck(DirtyEquals[Any]):
+ 
+     def equals(self, other: Any) -> bool:
+         return self.func(other)
++
++
++class IsEmail(DirtyEquals[str]):
++    """
++    A class that checks if a value is a valid email address, optionally checking the domain.
++    """
++
++    def __init__(self, domain: Optional[str] = None):
++        """
++        Args:
++            domain: The domain to check the email address belongs to, if omitted, any domain is accepted.
++
++        ```py title="IsEmail"
++        from dirty_equals import IsEmail
++
++        assert 'user@example.com' == IsEmail
++        assert 'user@example.com' == IsEmail(domain='example.com')
++        assert 'user@other.com' != IsEmail(domain='example.com')
++        assert 'not-an-email' != IsEmail
++        ```
++        """
++        self.domain = domain
++        super().__init__(plain_repr('*') if domain is None else domain)
++
++    def equals(self, other: Any) -> bool:
++        if not isinstance(other, str):
++            return False
++        if not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', other):
++            return False
++        if self.domain is not None:
++            return other.split('@')[1] == self.domain
++        return True
+diff --git a/tests/test_other.py b/tests/test_other.py
+index 2fe20ca..0a43c4d 100644
+--- a/tests/test_other.py
++++ b/tests/test_other.py
+@@ -128,3 +128,78 @@ def test_equals_function_fail():
+ def test_json_both():
+     with pytest.raises(TypeError, match='IsJson requires either an argument or kwargs, not both'):
+         IsJson(1, a=2)
++
++
++@pytest.mark.parametrize(
++    'other',
++    [
++        'user@example.com',
++        'first.last@example.co.uk',
++        'user+tag@sub.example.com',
++        'a@b.io',
++    ],
++)
++def test_is_email_true(other):
++    assert other == IsEmail
++    assert other == IsEmail()
++
++
++@pytest.mark.parametrize(
++    'other',
++    [
++        'not-an-email',
++        'user@',
++        '@example.com',
++        'user@example',
++        'user@@example.com',
++        'user name@example.com',
++        'user@exa mple.com',
++        '',
++        123,
++        None,
++        ['user@example.com'],
++    ],
++)
++def test_is_email_false(other):
++    assert other != IsEmail
++
++
++@pytest.mark.parametrize(
++    'other,domain',
++    [
++        ('user@example.com', 'example.com'),
++        ('first.last@example.com', 'example.com'),
++        ('user@sub.example.com', 'sub.example.com'),
++    ],
++)
++def test_is_email_domain_true(other, domain):
++    assert other == IsEmail(domain=domain)
++
++
++@pytest.mark.parametrize(
++    'other,domain',
++    [
++        ('user@other.com', 'example.com'),
++        ('user@example.com', 'other.com'),
++        # domain matching is case-sensitive
++        ('user@Example.com', 'example.com'),
++        ('user@example.com', 'Example.com'),
++        ('not-an-email', 'example.com'),
++    ],
++)
++def test_is_email_domain_false(other, domain):
++    assert other != IsEmail(domain=domain)
++
++
++def test_is_email_false_repr():
++    is_email = IsEmail()
++    with pytest.raises(AssertionError):
++        assert 'not-an-email' == is_email
++    assert str(is_email) == 'IsEmail(*)'
++
++
++def test_is_email_domain_false_repr():
++    is_email = IsEmail(domain='example.com')
++    with pytest.raises(AssertionError):
++        assert 'user@other.com' == is_email
++    assert str(is_email) == "IsEmail('example.com')"

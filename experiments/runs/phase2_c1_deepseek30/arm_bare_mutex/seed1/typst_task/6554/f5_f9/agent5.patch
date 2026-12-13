@@ -1,0 +1,169 @@
+diff --git a/crates/typst/src/foundations/str.rs b/crates/typst/src/foundations/str.rs
+index d90b6f206..ec4fa12b6 100644
+--- a/crates/typst/src/foundations/str.rs
++++ b/crates/typst/src/foundations/str.rs
+@@ -178,24 +178,82 @@ impl Str {
+ 
+     /// Extracts the first grapheme cluster of the string.
+     /// Fails with an error if the string is empty.
++    ///
++    /// If the `count` parameter is specified, returns an array of the first
++    /// `count` grapheme clusters instead. Fails with an error if the string is
++    /// shorter than `count`.
++    ///
++    /// ```example
++    /// #"hello".first() \
++    /// #"hello".first(count: 3)
++    /// ```
+     #[func]
+-    pub fn first(&self) -> StrResult<Str> {
+-        self.0
+-            .graphemes(true)
+-            .next()
+-            .map(Into::into)
+-            .ok_or_else(string_is_empty)
++    pub fn first(
++        &self,
++        /// The number of characters to extract. If omitted, returns a single
++        /// string. If specified, returns an array of strings.
++        #[named]
++        count: Option<usize>,
++    ) -> StrResult<Value> {
++        let mut graphemes = self.0.graphemes(true);
++        match count {
++            Some(count) => {
++                let chars: Vec<Value> = graphemes
++                    .by_ref()
++                    .take(count)
++                    .map(|g| Value::Str(g.into()))
++                    .collect();
++                if chars.len() < count {
++                    return Err(string_too_short(count, self));
++                }
++                Ok(Value::Array(chars.into_iter().collect()))
++            }
++            None => graphemes
++                .next()
++                .map(|g| Value::Str(g.into()))
++                .ok_or_else(string_is_empty),
++        }
+     }
+ 
+     /// Extracts the last grapheme cluster of the string.
+     /// Fails with an error if the string is empty.
++    ///
++    /// If the `count` parameter is specified, returns an array of the last
++    /// `count` grapheme clusters instead. Fails with an error if the string is
++    /// shorter than `count`.
++    ///
++    /// ```example
++    /// #"hello".last() \
++    /// #"hello".last(count: 3)
++    /// ```
+     #[func]
+-    pub fn last(&self) -> StrResult<Str> {
+-        self.0
+-            .graphemes(true)
+-            .next_back()
+-            .map(Into::into)
+-            .ok_or_else(string_is_empty)
++    pub fn last(
++        &self,
++        /// The number of characters to extract. If omitted, returns a single
++        /// string. If specified, returns an array of strings.
++        #[named]
++        count: Option<usize>,
++    ) -> StrResult<Value> {
++        let mut graphemes = self.0.graphemes(true);
++        match count {
++            Some(count) => {
++                let mut chars: Vec<Value> = graphemes
++                    .by_ref()
++                    .rev()
++                    .take(count)
++                    .map(|g| Value::Str(g.into()))
++                    .collect();
++                if chars.len() < count {
++                    return Err(string_too_short(count, self));
++                }
++                chars.reverse();
++                Ok(Value::Array(chars.into_iter().collect()))
++            }
++            None => graphemes
++                .next_back()
++                .map(|g| Value::Str(g.into()))
++                .ok_or_else(string_is_empty),
++        }
+     }
+ 
+     /// Extracts the first grapheme cluster after the specified index. Returns
+@@ -835,6 +893,13 @@ fn string_is_empty() -> EcoString {
+     "string is empty".into()
+ }
+ 
++/// The error message when the string is shorter than the requested count.
++#[cold]
++fn string_too_short(count: usize, s: &Str) -> EcoString {
++    let len = s.graphemes(true).count();
++    eco_format!("string is too short (count: {}, len: {})", count, len)
++}
++
+ /// A regular expression.
+ ///
+ /// Can be used as a [show rule selector]($styling/#show-rules) and with
+diff --git a/tests/suite/foundations/str.typ b/tests/suite/foundations/str.typ
+index 56756416d..1ce6ec6e2 100644
+--- a/tests/suite/foundations/str.typ
++++ b/tests/suite/foundations/str.typ
+@@ -97,6 +97,28 @@
+ #test("🏳️‍🌈A🏳️‍⚧️".first(), "🏳️‍🌈")
+ #test("🏳️‍🌈A🏳️‍⚧️".last(), "🏳️‍⚧️")
+ 
++--- string-first-and-last-count ---
++// Test the `first` and `last` methods with a count.
++#test("Hello".first(count: 3), ("H", "e", "l"))
++#test("Hello".last(count: 3), ("l", "l", "o"))
++#test("Hello".first(count: 1), ("H",))
++#test("Hello".last(count: 1), ("o",))
++#test("Hello".first(count: 5), ("H", "e", "l", "l", "o"))
++#test("Hello".last(count: 5), ("H", "e", "l", "l", "o"))
++#test("Hello".first(count: 0), ())
++#test("Hello".last(count: 0), ())
++#test("🏳️‍🌈A🏳️‍⚧️".first(count: 2), ("🏳️‍🌈", "A"))
++#test("🏳️‍🌈A🏳️‍⚧️".last(count: 2), ("A", "🏳️‍⚧️"))
++#test("🌍👋🎉".first(count: 2), ("🌍", "👋"))
++#test("🌍👋🎉".last(count: 2), ("👋", "🎉"))
++
++--- string-first-and-last-count-array ---
++// The result of `first` and `last` with a count is a regular array.
++#let chars = "hello".first(count: 3)
++#test(chars.at(0), "h")
++#test(chars.len(), 3)
++#test(type(chars), array)
++
+ --- string-first-empty ---
+ // Error: 2-12 string is empty
+ #"".first()
+@@ -105,6 +127,22 @@
+ // Error: 2-11 string is empty
+ #"".last()
+ 
++--- string-first-count-too-large ---
++// Error: 2-12 string is too short (count: 3, len: 2)
++#"hi".first(count: 3)
++
++--- string-last-count-too-large ---
++// Error: 2-11 string is too short (count: 3, len: 2)
++#"hi".last(count: 3)
++
++--- string-first-count-empty ---
++// Error: 2-12 string is too short (count: 1, len: 0)
++#"".first(count: 1)
++
++--- string-last-count-empty ---
++// Error: 2-11 string is too short (count: 1, len: 0)
++#"".last(count: 1)
++
+ --- string-at ---
+ // Test the `at` method.
+ #test("Hello".at(1), "e")

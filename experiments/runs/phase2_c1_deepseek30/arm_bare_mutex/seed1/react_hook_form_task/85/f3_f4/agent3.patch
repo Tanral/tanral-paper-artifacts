@@ -1,0 +1,382 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..d6e12be9
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,12 @@
++# Repository Notes
++
++- react-hook-form monorepo; source in `src/`, tests in `src/__tests__/`.
++- Run tests: `npx jest --config ./scripts/jest/jest.config.js <path>`.
++- Type check: `npx tsc --noEmit`.
++- Public API changes require regenerating the API report:
++  `npx rollup --bundleConfigAsCjs -c ./scripts/rollup/rollup.esm.config.js && npx api-extractor run --local`
++  (updates `reports/api-extractor.md.api.md`).
++- Known pre-existing flaky failures in the full suite (unrelated to most changes):
++  `FormProvider › should report errors correctly with useFieldArray Controller`,
++  `useFieldArray › with resolver › should update error when array is changed`,
++  and occasionally `useController`/`register` tests. Re-run individually to confirm.
+diff --git a/reports/api-extractor.md.api.md b/reports/api-extractor.md.api.md
+index 5eb98699..f95c0825 100644
+--- a/reports/api-extractor.md.api.md
++++ b/reports/api-extractor.md.api.md
+@@ -43,6 +43,8 @@ export type Control<TFieldValues extends FieldValues = FieldValues, TContext = a
+         mount: boolean;
+         action: boolean;
+         watch: boolean;
++        isDebouncingValues: boolean;
++        hasResolvedInitialDefaults: boolean;
+     };
+     _reset: UseFormReset<TFieldValues>;
+     _options: UseFormProps<TFieldValues, TContext>;
+@@ -685,6 +687,8 @@ export type UseFormProps<TFieldValues extends FieldValues = FieldValues, TContex
+     values: TFieldValues;
+     errors: FieldErrors<TFieldValues>;
+     resetOptions: Parameters<UseFormReset<TFieldValues>>[1];
++    debounceValuesMs: number;
++    onDefaultValuesResolved: () => void;
+     resolver: Resolver<TFieldValues, TContext>;
+     context: TContext;
+     shouldFocusError: boolean;
+@@ -870,7 +874,7 @@ export type WatchObserver<TFieldValues extends FieldValues> = (value: DeepPartia
+ 
+ // Warnings were encountered during analysis:
+ //
+-// src/types/form.ts:445:3 - (ae-forgotten-export) The symbol "Subscription" needs to be exported by the entry point index.d.ts
++// src/types/form.ts:447:3 - (ae-forgotten-export) The symbol "Subscription" needs to be exported by the entry point index.d.ts
+ 
+ // (No @packageDocumentation comment for this package)
+ 
+diff --git a/src/__tests__/useForm.test.tsx b/src/__tests__/useForm.test.tsx
+index ac26da8b..11d0b737 100644
+--- a/src/__tests__/useForm.test.tsx
++++ b/src/__tests__/useForm.test.tsx
+@@ -2075,6 +2075,66 @@ describe('useForm', () => {
+     });
+   });
+ 
++  it('should call onDefaultValuesResolved once for sync defaultValues', () => {
++    const onDefaultValuesResolved = jest.fn();
++
++    const { rerender } = renderHook(() =>
++      useForm<{ test: string }>({
++        defaultValues: { test: 'test' },
++        onDefaultValuesResolved,
++      }),
++    );
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++
++    rerender();
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++  });
++
++  it('should call onDefaultValuesResolved once for async defaultValues', async () => {
++    const onDefaultValuesResolved = jest.fn();
++
++    const { result } = renderHook(() =>
++      useForm<{ test: string }>({
++        defaultValues: async () => {
++          await sleep(100);
++
++          return { test: 'test' };
++        },
++        onDefaultValuesResolved,
++      }),
++    );
++
++    expect(onDefaultValuesResolved).not.toHaveBeenCalled();
++
++    await waitFor(() => {
++      expect(result.current.getValues()).toEqual({ test: 'test' });
++    });
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++  });
++
++  it('should not call onDefaultValuesResolved when values prop updates', () => {
++    const onDefaultValuesResolved = jest.fn();
++
++    const { rerender } = renderHook(
++      ({ values }: { values?: { test: string } }) =>
++        useForm<{ test: string }>({
++          defaultValues: { test: 'test' },
++          values,
++          onDefaultValuesResolved,
++        }),
++      { initialProps: {} as { values?: { test: string } } },
++    );
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++
++    rerender({ values: { test: 'updated' } });
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++  });
++
+   it('should update async form values', async () => {
+     type FormValues = {
+       test: string;
+@@ -2259,6 +2319,136 @@ describe('useForm', () => {
+     });
+   });
+ 
++  it('should debounce values updates when debounceValuesMs is set', async () => {
++    type FormValues = {
++      test: string;
++    };
++
++    let control: Control<FormValues>;
++
++    function App() {
++      const [values, setValues] = React.useState<FormValues>({ test: 'a' });
++
++      const { register, control: formControl } = useForm<FormValues>({
++        values,
++        debounceValuesMs: 100,
++      });
++
++      control = formControl;
++
++      return (
++        <form>
++          <button type="button" onClick={() => setValues({ test: 'b' })}>
++            b
++          </button>
++          <button type="button" onClick={() => setValues({ test: 'c' })}>
++            c
++          </button>
++          <input {...register('test')} />
++        </form>
++      );
++    }
++
++    render(<App />);
++
++    const resetSpy = jest.fn(control!._reset);
++    control!._reset = resetSpy;
++
++    fireEvent.click(screen.getByRole('button', { name: 'b' }));
++    fireEvent.click(screen.getByRole('button', { name: 'c' }));
++
++    expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual(
++      'a',
++    );
++    expect(resetSpy).not.toHaveBeenCalled();
++
++    await act(async () => {
++      jest.advanceTimersByTime(100);
++    });
++
++    expect(resetSpy).toHaveBeenCalledTimes(1);
++    expect(resetSpy.mock.calls[0][0]).toEqual({ test: 'c' });
++
++    await waitFor(() => {
++      expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual(
++        'c',
++      );
++    });
++  });
++
++  it('should reset values immediately when debounceValuesMs is not set', async () => {
++    type FormValues = {
++      test: string;
++    };
++
++    function App() {
++      const [values, setValues] = React.useState<FormValues>({ test: 'a' });
++
++      const { register } = useForm<FormValues>({ values });
++
++      return (
++        <form>
++          <button type="button" onClick={() => setValues({ test: 'b' })}>
++            b
++          </button>
++          <input {...register('test')} />
++        </form>
++      );
++    }
++
++    render(<App />);
++
++    fireEvent.click(screen.getByRole('button', { name: 'b' }));
++
++    await waitFor(() => {
++      expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual(
++        'b',
++      );
++    });
++  });
++
++  it('should clear pending debounced values reset on unmount', async () => {
++    type FormValues = {
++      test: string;
++    };
++
++    let control: Control<FormValues>;
++
++    function App() {
++      const [values, setValues] = React.useState<FormValues>({ test: 'a' });
++
++      const { register, control: formControl } = useForm<FormValues>({
++        values,
++        debounceValuesMs: 100,
++      });
++
++      control = formControl;
++
++      return (
++        <form>
++          <button type="button" onClick={() => setValues({ test: 'b' })}>
++            b
++          </button>
++          <input {...register('test')} />
++        </form>
++      );
++    }
++
++    const { unmount } = render(<App />);
++
++    const resetSpy = jest.fn(control!._reset);
++    control!._reset = resetSpy;
++
++    fireEvent.click(screen.getByRole('button', { name: 'b' }));
++    unmount();
++
++    await act(async () => {
++      jest.advanceTimersByTime(100);
++    });
++
++    expect(resetSpy).not.toHaveBeenCalled();
++  });
++
+   it('should disable the entire form inputs', async () => {
+     function App() {
+       const { register } = useForm({
+diff --git a/src/logic/createFormControl.ts b/src/logic/createFormControl.ts
+index fb589b9a..a091a8b0 100644
+--- a/src/logic/createFormControl.ts
++++ b/src/logic/createFormControl.ts
+@@ -129,6 +129,8 @@ export function createFormControl<
+     action: false,
+     mount: false,
+     watch: false,
++    isDebouncingValues: false,
++    hasResolvedInitialDefaults: false,
+   };
+   let _names: Names = {
+     mount: new Set(),
+@@ -1389,6 +1391,16 @@ export function createFormControl<
+     };
+   };
+ 
++  const _resolveInitialDefaults = () => {
++    if (!_state.hasResolvedInitialDefaults) {
++      _state.hasResolvedInitialDefaults = true;
++
++      if (isFunction(_options.onDefaultValuesResolved)) {
++        _options.onDefaultValuesResolved();
++      }
++    }
++  };
++
+   const _resetDefaultValues = () =>
+     isFunction(_options.defaultValues) &&
+     _options.defaultValues().then((values: TFieldValues) => {
+@@ -1396,6 +1408,7 @@ export function createFormControl<
+       _subjects.state.next({
+         isLoading: false,
+       });
++      _resolveInitialDefaults();
+     });
+ 
+   return {
+diff --git a/src/types/form.ts b/src/types/form.ts
+index c25c1387..523a053f 100644
+--- a/src/types/form.ts
++++ b/src/types/form.ts
+@@ -116,6 +116,8 @@ export type UseFormProps<
+   values: TFieldValues;
+   errors: FieldErrors<TFieldValues>;
+   resetOptions: Parameters<UseFormReset<TFieldValues>>[1];
++  debounceValuesMs: number;
++  onDefaultValuesResolved: () => void;
+   resolver: Resolver<TFieldValues, TContext>;
+   context: TContext;
+   shouldFocusError: boolean;
+@@ -777,6 +779,8 @@ export type Control<
+     mount: boolean;
+     action: boolean;
+     watch: boolean;
++    isDebouncingValues: boolean;
++    hasResolvedInitialDefaults: boolean;
+   };
+   _reset: UseFormReset<TFieldValues>;
+   _options: UseFormProps<TFieldValues, TContext>;
+diff --git a/src/useForm.ts b/src/useForm.ts
+index 27cc6f29..bf371226 100644
+--- a/src/useForm.ts
++++ b/src/useForm.ts
+@@ -54,6 +54,9 @@ export function useForm<
+     UseFormReturn<TFieldValues, TContext, TTransformedValues> | undefined
+   >();
+   const _values = React.useRef<typeof props.values>();
++  const _debounceValuesTimer = React.useRef<ReturnType<
++    typeof setTimeout
++  > | null>(null);
+   const [formState, updateFormState] = React.useState<FormState<TFieldValues>>({
+     isDirty: false,
+     isValidating: false,
+@@ -119,13 +122,46 @@ export function useForm<
+ 
+   React.useEffect(() => {
+     if (props.values && !deepEqual(props.values, _values.current)) {
+-      control._reset(props.values, control._options.resetOptions);
+-      _values.current = props.values;
+-      updateFormState((state) => ({ ...state }));
++      if (props.debounceValuesMs && props.debounceValuesMs > 0) {
++        if (_debounceValuesTimer.current) {
++          clearTimeout(_debounceValuesTimer.current);
++        }
++
++        control._state.isDebouncingValues = true;
++
++        _debounceValuesTimer.current = setTimeout(() => {
++          control._state.isDebouncingValues = false;
++          control._reset(props.values, control._options.resetOptions);
++          _values.current = props.values;
++          updateFormState((state) => ({ ...state }));
++          _debounceValuesTimer.current = null;
++        }, props.debounceValuesMs);
++      } else {
++        control._reset(props.values, control._options.resetOptions);
++        _values.current = props.values;
++        updateFormState((state) => ({ ...state }));
++      }
+     } else {
+       control._resetDefaultValues();
++
++      if (
++        !isFunction(props.defaultValues) &&
++        !control._state.hasResolvedInitialDefaults
++      ) {
++        control._state.hasResolvedInitialDefaults = true;
++        isFunction(props.onDefaultValuesResolved) &&
++          props.onDefaultValuesResolved();
++      }
+     }
+-  }, [props.values, control]);
++
++    return () => {
++      if (_debounceValuesTimer.current) {
++        clearTimeout(_debounceValuesTimer.current);
++        _debounceValuesTimer.current = null;
++        control._state.isDebouncingValues = false;
++      }
++    };
++  }, [props.values, props.debounceValuesMs, control]);
+ 
+   React.useEffect(() => {
+     if (props.errors) {

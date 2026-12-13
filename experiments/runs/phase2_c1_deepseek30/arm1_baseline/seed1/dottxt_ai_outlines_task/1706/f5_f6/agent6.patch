@@ -1,0 +1,550 @@
+diff --git a/outlines/backends/xgrammar.py b/outlines/backends/xgrammar.py
+index fcb1672d..4d4c9641 100644
+--- a/outlines/backends/xgrammar.py
++++ b/outlines/backends/xgrammar.py
+@@ -1,6 +1,6 @@
+ """Backend class for XGrammar."""
+ 
+-from typing import TYPE_CHECKING
++from typing import TYPE_CHECKING, Callable, Optional
+ 
+ from outlines.backends.base import BaseBackend
+ from outlines.models import SteerableModel
+@@ -9,6 +9,7 @@ from outlines.processors.base_logits_processor import (
+     OutlinesLogitsProcessor,
+     TensorType
+ )
++from outlines.processors.tensor_adapters import TensorAdapter
+ 
+ if TYPE_CHECKING:
+     from xgrammar.contrib.hf import LogitsProcessor
+@@ -22,20 +23,40 @@ class XGrammarLogitsProcessor(OutlinesLogitsProcessor):
+ 
+     """
+ 
+-    def __init__(self, compiled_grammar: str):
++    def __init__(
++        self,
++        compiled_grammar: str,
++        tensor_library_name: str = "torch",
++        custom_adapter: Optional[TensorAdapter] = None,
++    ):
+         """
+         Parameters
+         ----------
+         compiled_grammar: str
+             The compiled grammar to use to create the logits processor.
++        tensor_library_name: str
++            The name of the tensor library used by the model. Possible values
++            are "jax", "mlx", "numpy", "tensorflow", "torch" and "custom".
++        custom_adapter: Optional[TensorAdapter]
++            A custom tensor adapter to use to manipulate the tensors. It must
++            be provided when `tensor_library_name` is "custom" and must be
++            `None` otherwise.
+ 
+         """
++        if tensor_library_name == "custom" and custom_adapter is None:
++            raise ValueError("custom_adapter must be provided")
++        if tensor_library_name != "custom" and custom_adapter is not None:
++            raise ValueError(
++                "custom_adapter should only be provided when "
++                "tensor_library_name is 'custom'"
++            )
++
+         import xgrammar as xgr
+ 
+         self.xgr = xgr
+         self.compiled_grammar = compiled_grammar
+         self.xgrammar_logits_processor = None
+-        super().__init__("torch")
++        super().__init__(tensor_library_name, custom_adapter)
+ 
+     def reset(self):
+         """Reset the logits processor for a new generation."""
+@@ -79,7 +100,11 @@ class XGrammarBackend(BaseBackend):
+         self.grammar_compiler = xgr.GrammarCompiler(tokenizer_info)
+ 
+     def get_json_schema_logits_processor(
+-        self, json_schema: str
++        self,
++        json_schema: str,
++        tensor_library_name: str = "torch",
++        custom_adapter: Optional[TensorAdapter] = None,
++        validate_grammar: Optional[Callable[[str], None]] = None,
+     ) -> "LogitsProcessor":
+         """Create a logits processor from a JSON schema.
+ 
+@@ -87,6 +112,15 @@ class XGrammarBackend(BaseBackend):
+         ----------
+         json_schema: str
+             The JSON schema to create a logits processor from.
++        tensor_library_name: str
++            The name of the tensor library used by the model.
++        custom_adapter: Optional[TensorAdapter]
++            A custom tensor adapter, required when `tensor_library_name` is
++            "custom".
++        validate_grammar: Optional[Callable[[str], None]]
++            An optional callable used to validate the grammar before it is
++            compiled. It receives the raw grammar string and should raise an
++            exception if the grammar is invalid.
+ 
+         Returns
+         -------
+@@ -94,18 +128,37 @@ class XGrammarBackend(BaseBackend):
+             The logits processor to use to constrain the generation.
+ 
+         """
++        if validate_grammar is not None:
++            validate_grammar(json_schema)
+         compiled_grammar = self.grammar_compiler.compile_json_schema(
+             json_schema
+         )
+-        return XGrammarLogitsProcessor(compiled_grammar)
++        return XGrammarLogitsProcessor(
++            compiled_grammar, tensor_library_name, custom_adapter
++        )
+ 
+-    def get_regex_logits_processor(self, regex: str) -> "LogitsProcessor":
++    def get_regex_logits_processor(
++        self,
++        regex: str,
++        tensor_library_name: str = "torch",
++        custom_adapter: Optional[TensorAdapter] = None,
++        validate_grammar: Optional[Callable[[str], None]] = None,
++    ) -> "LogitsProcessor":
+         """Create a logits processor from a regex.
+ 
+         Parameters
+         ----------
+         regex: str
+             The regex to create a logits processor from.
++        tensor_library_name: str
++            The name of the tensor library used by the model.
++        custom_adapter: Optional[TensorAdapter]
++            A custom tensor adapter, required when `tensor_library_name` is
++            "custom".
++        validate_grammar: Optional[Callable[[str], None]]
++            An optional callable used to validate the grammar before it is
++            compiled. It receives the raw grammar string and should raise an
++            exception if the grammar is invalid.
+ 
+         Returns
+         -------
+@@ -113,16 +166,35 @@ class XGrammarBackend(BaseBackend):
+             The logits processor to use to constrain the generation.
+ 
+         """
++        if validate_grammar is not None:
++            validate_grammar(regex)
+         compiled_grammar = self.grammar_compiler.compile_regex(regex)
+-        return XGrammarLogitsProcessor(compiled_grammar)
++        return XGrammarLogitsProcessor(
++            compiled_grammar, tensor_library_name, custom_adapter
++        )
+ 
+-    def get_cfg_logits_processor(self, grammar: str) -> "LogitsProcessor":
++    def get_cfg_logits_processor(
++        self,
++        grammar: str,
++        tensor_library_name: str = "torch",
++        custom_adapter: Optional[TensorAdapter] = None,
++        validate_grammar: Optional[Callable[[str], None]] = None,
++    ) -> "LogitsProcessor":
+         """Create a logits processor from a context-free grammar.
+ 
+         Parameters
+         ----------
+         grammar: str
+             The context-free grammar to create a logits processor from.
++        tensor_library_name: str
++            The name of the tensor library used by the model.
++        custom_adapter: Optional[TensorAdapter]
++            A custom tensor adapter, required when `tensor_library_name` is
++            "custom".
++        validate_grammar: Optional[Callable[[str], None]]
++            An optional callable used to validate the grammar before it is
++            compiled. It receives the raw grammar string and should raise an
++            exception if the grammar is invalid.
+ 
+         Returns
+         -------
+@@ -130,5 +202,9 @@ class XGrammarBackend(BaseBackend):
+             The logits processor to use to constrain the generation.
+ 
+         """
++        if validate_grammar is not None:
++            validate_grammar(grammar)
+         compiled_grammar = self.grammar_compiler.compile_grammar(grammar)
+-        return XGrammarLogitsProcessor(compiled_grammar)
++        return XGrammarLogitsProcessor(
++            compiled_grammar, tensor_library_name, custom_adapter
++        )
+diff --git a/outlines/processors/base_logits_processor.py b/outlines/processors/base_logits_processor.py
+index 9b4e4fe5..fdeaba8b 100644
+--- a/outlines/processors/base_logits_processor.py
++++ b/outlines/processors/base_logits_processor.py
+@@ -1,9 +1,10 @@
+ """Base class for logits processors."""
+ 
+ from abc import abstractmethod
+-from typing import TypeVar
++from typing import Optional, TypeVar
+ 
+ from outlines.processors.tensor_adapters import (
++    TensorAdapter,
+     TensorAdapterImplementation,
+     tensor_adapters,
+ )
+@@ -22,15 +23,36 @@ class OutlinesLogitsProcessor:
+     """
+     tensor_adapter: TensorAdapterImplementation
+ 
+-    def __init__(self, tensor_library_name: str):
++    def __init__(
++        self,
++        tensor_library_name: str,
++        custom_adapter: Optional[TensorAdapter] = None,
++    ):
+         """
+         Parameters
+         ----------
+         tensor_library_name
+             The name of the library to use to manipulate tensors. Possible
+-            values are "jax", "mlx", "numpy", "tensorflow" and "torch". You
+-            must choose the library that your model is using.
++            values are "jax", "mlx", "numpy", "tensorflow", "torch" and
++            "custom". You must choose the library that your model is using.
++        custom_adapter
++            A custom tensor adapter to use instead of the built-in adapters.
++            It must be provided when `tensor_library_name` is "custom" and
++            must be `None` otherwise.
++
+         """
++        if tensor_library_name == "custom":
++            if custom_adapter is None:
++                raise ValueError("custom_adapter must be provided")
++            self.tensor_adapter = custom_adapter
++            return
++
++        if custom_adapter is not None:
++            raise ValueError(
++                "custom_adapter should only be provided when "
++                "tensor_library_name is 'custom'"
++            )
++
+         # Temporary fix as torch raises a warning that can cause can an error
+         # with python 3.12.
+         if tensor_library_name == "torch":
+diff --git a/outlines/processors/tensor_adapters/__init__.py b/outlines/processors/tensor_adapters/__init__.py
+index 8e3afe7f..2b7458af 100644
+--- a/outlines/processors/tensor_adapters/__init__.py
++++ b/outlines/processors/tensor_adapters/__init__.py
+@@ -2,6 +2,7 @@
+ 
+ from typing import Union
+ 
++from .base import TensorAdapter
+ from .jax import JAXTensorAdapter
+ from .mlx import MLXTensorAdapter
+ from .numpy import NumpyTensorAdapter
+@@ -23,4 +24,5 @@ TensorAdapterImplementation = Union[
+     NumpyTensorAdapter,
+     TensorFlowTensorAdapter,
+     TorchTensorAdapter,
++    TensorAdapter,
+ ]
+diff --git a/tests/backends/test_xgrammar.py b/tests/backends/test_xgrammar.py
+index 1133b9f0..782025dc 100644
+--- a/tests/backends/test_xgrammar.py
++++ b/tests/backends/test_xgrammar.py
+@@ -5,6 +5,7 @@ import transformers
+ from xgrammar import GrammarCompiler
+ 
+ from outlines.backends.xgrammar import XGrammarLogitsProcessor
++from outlines.processors.tensor_adapters import TorchTensorAdapter
+ 
+ import outlines
+ from outlines.backends.xgrammar import XGrammarBackend
+@@ -93,3 +94,282 @@ def test_xgrammar_backend_invalid_model(model_llamacpp):
+         match="The xgrammar backend only supports Transformers models",
+     ):
+         XGrammarBackend(model_llamacpp)
++
++
++class RecordingGrammarCompiler:
++    """Wrap a real `GrammarCompiler` and record the compilation calls.
++
++    This lets the tests assert that a grammar is (or is not) compiled without
++    having to download a model or mock the code under test.
++
++    """
++
++    def __init__(self, grammar_compiler):
++        self.grammar_compiler = grammar_compiler
++        self.calls = []
++
++    def compile_json_schema(self, json_schema):
++        self.calls.append(("json_schema", json_schema))
++        return self.grammar_compiler.compile_json_schema(json_schema)
++
++    def compile_regex(self, regex):
++        self.calls.append(("regex", regex))
++        return self.grammar_compiler.compile_regex(regex)
++
++    def compile_grammar(self, grammar):
++        self.calls.append(("grammar", grammar))
++        return self.grammar_compiler.compile_grammar(grammar)
++
++
++@pytest.fixture
++def backend_offline():
++    """An `XGrammarBackend` backed by a real compiler and a synthetic vocab.
++
++    Building the backend from a model requires downloading one, so we build the
++    compiler directly from a small vocabulary instead. The backend methods only
++    rely on `grammar_compiler`, so this exercises the real compilation path.
++
++    """
++    import xgrammar as xgr
++
++    vocab = [chr(i) for i in range(32, 127)] + ["\n", "\t"]
++    tokenizer_info = xgr.TokenizerInfo(vocab, vocab_size=len(vocab))
++
++    backend = XGrammarBackend.__new__(XGrammarBackend)
++    backend.grammar_compiler = RecordingGrammarCompiler(
++        xgr.GrammarCompiler(tokenizer_info)
++    )
++    return backend
++
++
++GRAMMAR_METHODS = [
++    ("get_json_schema_logits_processor", "json_schema", "json_schema"),
++    ("get_regex_logits_processor", "regex", "regex"),
++    ("get_cfg_logits_processor", "cfg", "grammar"),
++]
++
++
++@pytest.mark.parametrize("method_name,grammar_fixture,compile_kind", GRAMMAR_METHODS)
++def test_validate_grammar_is_called_with_the_grammar(
++    backend_offline, request, method_name, grammar_fixture, compile_kind
++):
++    grammar = request.getfixturevalue(grammar_fixture)
++    received = []
++
++    def validate_grammar(value):
++        received.append(value)
++
++    processor = getattr(backend_offline, method_name)(
++        grammar, validate_grammar=validate_grammar
++    )
++
++    assert received == [grammar]
++    assert isinstance(processor, XGrammarLogitsProcessor)
++    assert backend_offline.grammar_compiler.calls == [(compile_kind, grammar)]
++
++
++@pytest.mark.parametrize("method_name,grammar_fixture,compile_kind", GRAMMAR_METHODS)
++def test_validate_grammar_runs_before_compilation(
++    backend_offline, request, method_name, grammar_fixture, compile_kind
++):
++    grammar = request.getfixturevalue(grammar_fixture)
++    events = []
++
++    def validate_grammar(value):
++        events.append(("validate", value))
++
++    original_compile = getattr(
++        backend_offline.grammar_compiler, f"compile_{compile_kind}"
++    )
++
++    def recording_compile(value):
++        events.append(("compile", value))
++        return original_compile(value)
++
++    setattr(
++        backend_offline.grammar_compiler, f"compile_{compile_kind}", recording_compile
++    )
++
++    getattr(backend_offline, method_name)(grammar, validate_grammar=validate_grammar)
++
++    assert events == [("validate", grammar), ("compile", grammar)]
++
++
++@pytest.mark.parametrize("method_name,grammar_fixture,compile_kind", GRAMMAR_METHODS)
++def test_validate_grammar_exception_propagates(
++    backend_offline, request, method_name, grammar_fixture, compile_kind
++):
++    grammar = request.getfixturevalue(grammar_fixture)
++
++    class CustomValidationError(Exception):
++        pass
++
++    def validate_grammar(value):
++        raise CustomValidationError(f"invalid grammar: {value}")
++
++    with pytest.raises(CustomValidationError, match="invalid grammar"):
++        getattr(backend_offline, method_name)(
++            grammar, validate_grammar=validate_grammar
++        )
++
++    # Compilation must not happen when validation fails
++    assert backend_offline.grammar_compiler.calls == []
++
++
++@pytest.mark.parametrize("method_name,grammar_fixture,compile_kind", GRAMMAR_METHODS)
++def test_validate_grammar_defaults_to_no_validation(
++    backend_offline, request, method_name, grammar_fixture, compile_kind
++):
++    grammar = request.getfixturevalue(grammar_fixture)
++
++    processor = getattr(backend_offline, method_name)(grammar)
++
++    assert isinstance(processor, XGrammarLogitsProcessor)
++    assert backend_offline.grammar_compiler.calls == [(compile_kind, grammar)]
++
++
++@pytest.mark.parametrize("method_name,grammar_fixture,compile_kind", GRAMMAR_METHODS)
++def test_validate_grammar_accepts_none_explicitly(
++    backend_offline, request, method_name, grammar_fixture, compile_kind
++):
++    grammar = request.getfixturevalue(grammar_fixture)
++
++    processor = getattr(backend_offline, method_name)(
++        grammar, validate_grammar=None
++    )
++
++    assert isinstance(processor, XGrammarLogitsProcessor)
++    assert backend_offline.grammar_compiler.calls == [(compile_kind, grammar)]
++
++
++@pytest.mark.parametrize("method_name,grammar_fixture,compile_kind", GRAMMAR_METHODS)
++def test_validate_grammar_is_the_second_positional_parameter(
++    backend_offline, request, method_name, grammar_fixture, compile_kind
++):
++    """`validate_grammar` must follow the grammar argument, as documented."""
++    grammar = request.getfixturevalue(grammar_fixture)
++    received = []
++
++    def validate_grammar(value):
++        received.append(value)
++
++    processor = getattr(backend_offline, method_name)(grammar, validate_grammar)
++
++    assert received == [grammar]
++    assert isinstance(processor, XGrammarLogitsProcessor)
++    assert backend_offline.grammar_compiler.calls == [(compile_kind, grammar)]
++
++
++def test_validate_grammar_does_not_alter_the_grammar(backend_offline, json_schema):
++    """The validator receives the grammar as-is and cannot mutate it."""
++    received = []
++
++    def validate_grammar(value):
++        received.append(value)
++
++    backend_offline.get_json_schema_logits_processor(
++        json_schema, validate_grammar=validate_grammar
++    )
++
++    assert received[0] is json_schema
++    assert backend_offline.grammar_compiler.calls == [("json_schema", json_schema)]
++
++
++class CustomTensorAdapter(TorchTensorAdapter):
++    """A minimal custom tensor adapter used to test adapter injection."""
++
++    library_name = "custom"
++
++
++@pytest.fixture
++def custom_adapter():
++    return CustomTensorAdapter()
++
++
++@pytest.fixture
++def compiled_grammar(backend_offline, regex):
++    return backend_offline.grammar_compiler.compile_regex(regex)
++
++
++def test_xgrammar_logits_processor_custom_adapter(compiled_grammar, custom_adapter):
++    processor = XGrammarLogitsProcessor(
++        compiled_grammar,
++        tensor_library_name="custom",
++        custom_adapter=custom_adapter,
++    )
++
++    assert processor.tensor_adapter is custom_adapter
++
++
++def test_xgrammar_logits_processor_custom_adapter_required(compiled_grammar):
++    with pytest.raises(ValueError, match="custom_adapter must be provided"):
++        XGrammarLogitsProcessor(compiled_grammar, tensor_library_name="custom")
++
++
++def test_xgrammar_logits_processor_custom_adapter_only_for_custom(
++    compiled_grammar, custom_adapter
++):
++    with pytest.raises(
++        ValueError, match="custom_adapter should only be provided"
++    ):
++        XGrammarLogitsProcessor(
++            compiled_grammar,
++            tensor_library_name="torch",
++            custom_adapter=custom_adapter,
++        )
++
++
++def test_xgrammar_logits_processor_default_tensor_library(compiled_grammar):
++    processor = XGrammarLogitsProcessor(compiled_grammar)
++
++    assert processor.tensor_adapter.library_name == "torch"
++
++
++@pytest.mark.parametrize("method_name,grammar_fixture,compile_kind", GRAMMAR_METHODS)
++def test_backend_forwards_custom_adapter(
++    backend_offline, request, method_name, grammar_fixture, compile_kind, custom_adapter
++):
++    grammar = request.getfixturevalue(grammar_fixture)
++
++    processor = getattr(backend_offline, method_name)(
++        grammar,
++        tensor_library_name="custom",
++        custom_adapter=custom_adapter,
++    )
++
++    assert isinstance(processor, XGrammarLogitsProcessor)
++    assert processor.tensor_adapter is custom_adapter
++
++
++@pytest.mark.parametrize("method_name,grammar_fixture,compile_kind", GRAMMAR_METHODS)
++def test_backend_forwards_tensor_library_name(
++    backend_offline, request, method_name, grammar_fixture, compile_kind
++):
++    grammar = request.getfixturevalue(grammar_fixture)
++
++    processor = getattr(backend_offline, method_name)(
++        grammar, tensor_library_name="torch"
++    )
++
++    assert processor.tensor_adapter.library_name == "torch"
++
++
++@pytest.mark.parametrize("method_name,grammar_fixture,compile_kind", GRAMMAR_METHODS)
++def test_backend_validate_grammar_and_custom_adapter_together(
++    backend_offline, request, method_name, grammar_fixture, compile_kind, custom_adapter
++):
++    grammar = request.getfixturevalue(grammar_fixture)
++    received = []
++
++    def validate_grammar(value):
++        received.append(value)
++
++    processor = getattr(backend_offline, method_name)(
++        grammar,
++        validate_grammar=validate_grammar,
++        tensor_library_name="custom",
++        custom_adapter=custom_adapter,
++    )
++
++    assert received == [grammar]
++    assert processor.tensor_adapter is custom_adapter

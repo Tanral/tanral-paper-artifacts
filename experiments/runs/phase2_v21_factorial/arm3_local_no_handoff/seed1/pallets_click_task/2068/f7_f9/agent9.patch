@@ -1,0 +1,454 @@
+diff --git a/CHANGES.rst b/CHANGES.rst
+index 2db769f..009de0b 100644
+--- a/CHANGES.rst
++++ b/CHANGES.rst
+@@ -62,6 +62,15 @@ Unreleased
+ -   Contexts created during shell completion are closed properly, fixing
+     ``ResourceWarning``s when using ``click.File``. :issue:`2644` :pr:`2800`
+     :pr:`2767`
++-   Add ``escape_shell`` parameter to ``click.edit()``. When enabled, the
++    filename and editor command are escaped with ``shlex.quote`` before being
++    passed to the shell, preventing command injection from special characters
++    in user-provided values.
++-   Add ``isolate_env`` parameter to ``click.edit()``. When enabled, the editor
++    process is launched with a filtered environment that excludes variables
++    commonly holding sensitive data such as tokens, passwords, and API keys,
++    while keeping the variables an editor needs to run. A custom ``env`` is
++    never filtered.
+ 
+ 
+ Version 8.1.8
+diff --git a/src/click/_termui_impl.py b/src/click/_termui_impl.py
+index 7b97bfb..2bc5b42 100644
+--- a/src/click/_termui_impl.py
++++ b/src/click/_termui_impl.py
+@@ -10,6 +10,7 @@ import collections.abc as cabc
+ import contextlib
+ import math
+ import os
++import re
+ import sys
+ import time
+ import typing as t
+@@ -478,6 +479,91 @@ def _nullpager(
+         stream.write(text)
+ 
+ 
++#: Environment variables that are always kept when the editor environment is
++#: isolated, as editors need them to start and to render correctly.
++_ISOLATED_ENV_ALLOWED = frozenset(
++    {
++        "PATH",
++        "HOME",
++        "USER",
++        "LOGNAME",
++        "SHELL",
++        "TERM",
++        "TERMINFO",
++        "TERMINFO_DIRS",
++        "COLORTERM",
++        "DISPLAY",
++        "WAYLAND_DISPLAY",
++        "XAUTHORITY",
++        "LANG",
++        "LANGUAGE",
++        "TZ",
++        "TMPDIR",
++        "TEMP",
++        "TMP",
++        "PWD",
++        "OLDPWD",
++        "XDG_RUNTIME_DIR",
++        "XDG_SESSION_TYPE",
++        "XDG_SESSION_ID",
++        "XDG_SESSION_DESKTOP",
++        "XDG_CURRENT_DESKTOP",
++        "XDG_CONFIG_HOME",
++        "XDG_DATA_HOME",
++        "XDG_CACHE_HOME",
++        "SSH_AUTH_SOCK",
++        "SYSTEMROOT",
++        "WINDIR",
++        "COMSPEC",
++        "PATHEXT",
++        "USERPROFILE",
++        "APPDATA",
++        "LOCALAPPDATA",
++        "HOMEDRIVE",
++        "HOMEPATH",
++        "PROGRAMDATA",
++        "PROGRAMFILES",
++        "PROGRAMFILES(X86)",
++        "COMMONPROGRAMFILES",
++        "NUMBER_OF_PROCESSORS",
++        "PROCESSOR_ARCHITECTURE",
++        "OS",
++    }
++)
++
++#: Environment variables that are always dropped when the editor environment
++#: is isolated, even if they would otherwise be kept.
++_ISOLATED_ENV_DENIED = frozenset(
++    {
++        "SSH_ASKPASS",
++        "GPG_AGENT_INFO",
++        "GNUPGHOME",
++        "KRB5CCNAME",
++        "AWS_SESSION_TOKEN",
++        "GOOGLE_APPLICATION_CREDENTIALS",
++        "AZURE_CLIENT_SECRET",
++        "DOCKER_CONFIG",
++        "KUBECONFIG",
++        "NETRC",
++        "PGPASSFILE",
++        "MYSQL_PWD",
++        "COMP_LINE",
++        "COMP_POINT",
++    }
++)
++
++#: Heuristic for environment variable names that commonly hold credentials.
++_ISOLATED_ENV_SENSITIVE_RE = re.compile(
++    r"(?:^|_)(?:"
++    r"TOKEN|TOKENS|SECRET|SECRETS|PASSWORD|PASSWD|PASSPHRASE|PWD|"
++    r"API_?KEY|APIKEY|ACCESS_?KEY|PRIVATE_?KEY|SECRET_?KEY|"
++    r"CREDENTIALS?|AUTH|AUTHORIZATION|BEARER|SESSION|COOKIE|"
++    r"CERT|CERTIFICATE|SIGNATURE|SALT|HASH"
++    r")(?:_|$)",
++    re.IGNORECASE,
++)
++
++
+ class Editor:
+     def __init__(
+         self,
+@@ -485,11 +571,15 @@ class Editor:
+         env: cabc.Mapping[str, str] | None = None,
+         require_save: bool = True,
+         extension: str = ".txt",
++        escape_shell: bool = False,
++        isolate_env: bool = False,
+     ) -> None:
+         self.editor = editor
+         self.env = env
+         self.require_save = require_save
+         self.extension = extension
++        self.escape_shell = escape_shell
++        self.isolate_env = isolate_env
+ 
+     def get_editor(self) -> str:
+         if self.editor is not None:
+@@ -505,6 +595,25 @@ class Editor:
+                 return editor
+         return "vi"
+ 
++    def get_isolated_env(self) -> dict[str, str]:
++        """Build an environment for the editor that excludes variables which
++        commonly hold sensitive data, while keeping the ones an editor needs
++        to run and display correctly.
++        """
++        env: dict[str, str] = {}
++
++        for key, value in os.environ.items():
++            if key in _ISOLATED_ENV_ALLOWED:
++                env[key] = value
++            elif key in _ISOLATED_ENV_DENIED:
++                continue
++            elif _ISOLATED_ENV_SENSITIVE_RE.search(key):
++                continue
++            else:
++                env[key] = value
++
++        return env
++
+     def edit_file(self, filename: str) -> None:
+         import subprocess
+ 
+@@ -512,11 +621,26 @@ class Editor:
+         environ: dict[str, str] | None = None
+ 
+         if self.env:
++            # A custom environment is forwarded as-is, it is never filtered.
+             environ = os.environ.copy()
+             environ.update(self.env)
++        elif self.isolate_env:
++            environ = self.get_isolated_env()
++
++        if self.escape_shell:
++            import shlex
++
++            try:
++                editor = " ".join(shlex.quote(part) for part in shlex.split(editor))
++            except ValueError:
++                editor = shlex.quote(editor)
++
++            cmd = f"{editor} {shlex.quote(filename)}"
++        else:
++            cmd = f'{editor} "{filename}"'
+ 
+         try:
+-            c = subprocess.Popen(f'{editor} "{filename}"', env=environ, shell=True)
++            c = subprocess.Popen(cmd, env=environ, shell=True)
+             exit_code = c.wait()
+             if exit_code != 0:
+                 raise ClickException(
+diff --git a/src/click/termui.py b/src/click/termui.py
+index e14e670..e4075c0 100644
+--- a/src/click/termui.py
++++ b/src/click/termui.py
+@@ -650,6 +650,8 @@ def edit(
+     require_save: bool = True,
+     extension: str = ".txt",
+     filename: str | None = None,
++    escape_shell: bool = False,
++    isolate_env: bool = False,
+ ) -> t.AnyStr | None:
+     r"""Edits the given text in the defined editor.  If an editor is given
+     (should be the full path to the executable but the regular operating
+@@ -677,10 +679,32 @@ def edit(
+     :param filename: if provided it will edit this file instead of the
+                      provided text contents.  It will not use a temporary
+                      file as an indirection in that case.
++    :param escape_shell: if enabled, the filename and editor command are
++                         escaped with :func:`shlex.quote` before being passed
++                         to the shell, preventing command injection from
++                         special characters in user-provided values.
++    :param isolate_env: if enabled, the editor process is launched with a
++                        filtered environment that excludes variables commonly
++                        holding sensitive data such as tokens, passwords, and
++                        API keys, while keeping the variables an editor needs
++                        to run. A custom ``env`` is never filtered.
++
++    .. versionchanged:: 8.2
++        Added the ``escape_shell`` parameter.
++
++    .. versionchanged:: 8.2
++        Added the ``isolate_env`` parameter.
+     """
+     from ._termui_impl import Editor
+ 
+-    ed = Editor(editor=editor, env=env, require_save=require_save, extension=extension)
++    ed = Editor(
++        editor=editor,
++        env=env,
++        require_save=require_save,
++        extension=extension,
++        escape_shell=escape_shell,
++        isolate_env=isolate_env,
++    )
+ 
+     if filename is None:
+         return ed.edit(text)
+diff --git a/tests/test_termui.py b/tests/test_termui.py
+index 8fdfe8d..05229d8 100644
+--- a/tests/test_termui.py
++++ b/tests/test_termui.py
+@@ -1,3 +1,4 @@
++import os
+ import platform
+ import time
+ 
+@@ -380,6 +381,203 @@ def test_fast_edit(runner):
+     assert result == "aTest\nbTest\n"
+ 
+ 
++@pytest.mark.skipif(platform.system() == "Windows", reason="No sh on Windows.")
++def test_edit_escape_shell(runner, tmp_path):
++    # A filename with shell metacharacters must be treated literally.
++    target = tmp_path / "file.txt; echo injected"
++    target.write_text("content")
++    out = tmp_path / "out"
++    script = tmp_path / "editor.sh"
++    script.write_text('#!/bin/sh\nprintf "%s" "$1" > "$OUT"\n')
++    script.chmod(0o755)
++
++    click.edit(
++        editor=str(script),
++        filename=str(target),
++        env={"OUT": str(out)},
++        escape_shell=True,
++    )
++
++    assert out.read_text() == str(target)
++    assert not (tmp_path / "injected").exists()
++
++
++@pytest.mark.skipif(platform.system() == "Windows", reason="No sh on Windows.")
++def test_edit_escape_shell_prevents_injection(runner, tmp_path):
++    marker = tmp_path / "pwned"
++    filename = f"{tmp_path}/file.txt; touch {marker}"
++
++    click.edit(editor="true", filename=filename, escape_shell=True)
++
++    assert not marker.exists()
++
++
++def test_edit_escape_shell_quotes_command(monkeypatch):
++    calls = []
++
++    class FakePopen:
++        def __init__(self, cmd, env=None, shell=False):
++            calls.append(cmd)
++
++        def wait(self):
++            return 0
++
++    import subprocess
++
++    monkeypatch.setattr(subprocess, "Popen", FakePopen)
++
++    ed = click._termui_impl.Editor(editor="vim", escape_shell=True)
++    ed.edit_file("file.txt; rm -rf /")
++
++    assert calls == ["vim 'file.txt; rm -rf /'"]
++
++
++def test_edit_escape_shell_keeps_editor_args(monkeypatch):
++    calls = []
++
++    class FakePopen:
++        def __init__(self, cmd, env=None, shell=False):
++            calls.append(cmd)
++
++        def wait(self):
++            return 0
++
++    import subprocess
++
++    monkeypatch.setattr(subprocess, "Popen", FakePopen)
++
++    ed = click._termui_impl.Editor(editor="sed -i~ 's/$/Test/'", escape_shell=True)
++    ed.edit_file("file.txt")
++
++    # Each editor token is quoted individually; the result is equivalent.
++    assert calls == ["sed '-i~' 's/$/Test/' file.txt"]
++
++
++def test_edit_no_escape_shell_by_default(monkeypatch):
++    calls = []
++
++    class FakePopen:
++        def __init__(self, cmd, env=None, shell=False):
++            calls.append(cmd)
++
++        def wait(self):
++            return 0
++
++    import subprocess
++
++    monkeypatch.setattr(subprocess, "Popen", FakePopen)
++
++    ed = click._termui_impl.Editor(editor="vim")
++    ed.edit_file("file.txt")
++
++    assert calls == ['vim "file.txt"']
++
++
++class RecordingPopen:
++    def __init__(self, cmd, env=None, shell=False):
++        self.cmd = cmd
++        self.env = env
++        RecordingPopen.calls.append(self)
++
++    def wait(self):
++        return 0
++
++    calls = []
++
++
++@pytest.fixture
++def recording_popen(monkeypatch):
++    import subprocess
++
++    RecordingPopen.calls = []
++    monkeypatch.setattr(subprocess, "Popen", RecordingPopen)
++    return RecordingPopen
++
++
++def test_edit_isolate_env_filters_sensitive(monkeypatch, recording_popen):
++    monkeypatch.setenv("PATH", "/usr/bin")
++    monkeypatch.setenv("HOME", "/home/user")
++    monkeypatch.setenv("TERM", "xterm")
++    monkeypatch.setenv("DISPLAY", ":0")
++    monkeypatch.setenv("GITHUB_TOKEN", "secret")
++    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret")
++    monkeypatch.setenv("DATABASE_PASSWORD", "secret")
++    monkeypatch.setenv("MY_API_KEY", "secret")
++    monkeypatch.setenv("SOME_CREDENTIALS", "secret")
++    monkeypatch.setenv("HARMLESS_VAR", "value")
++
++    ed = click._termui_impl.Editor(editor="vim", isolate_env=True)
++    ed.edit_file("file.txt")
++
++    env = recording_popen.calls[0].env
++    assert env["PATH"] == "/usr/bin"
++    assert env["HOME"] == "/home/user"
++    assert env["TERM"] == "xterm"
++    assert env["DISPLAY"] == ":0"
++    assert env["HARMLESS_VAR"] == "value"
++    assert "GITHUB_TOKEN" not in env
++    assert "AWS_SECRET_ACCESS_KEY" not in env
++    assert "DATABASE_PASSWORD" not in env
++    assert "MY_API_KEY" not in env
++    assert "SOME_CREDENTIALS" not in env
++
++
++def test_edit_isolate_env_does_not_mutate_os_environ(monkeypatch, recording_popen):
++    monkeypatch.setenv("GITHUB_TOKEN", "secret")
++    before = dict(os.environ)
++
++    ed = click._termui_impl.Editor(editor="vim", isolate_env=True)
++    ed.edit_file("file.txt")
++
++    assert dict(os.environ) == before
++    assert "GITHUB_TOKEN" not in recording_popen.calls[0].env
++
++
++def test_edit_no_isolate_env_by_default(monkeypatch, recording_popen):
++    monkeypatch.setenv("GITHUB_TOKEN", "secret")
++
++    ed = click._termui_impl.Editor(editor="vim")
++    ed.edit_file("file.txt")
++
++    # No env is passed, so the editor inherits the full parent environment.
++    assert recording_popen.calls[0].env is None
++
++
++def test_edit_custom_env_is_not_filtered(monkeypatch, recording_popen):
++    monkeypatch.setenv("GITHUB_TOKEN", "parent-secret")
++
++    ed = click._termui_impl.Editor(
++        editor="vim", env={"GITHUB_TOKEN": "custom"}, isolate_env=True
++    )
++    ed.edit_file("file.txt")
++
++    env = recording_popen.calls[0].env
++    assert env["GITHUB_TOKEN"] == "custom"
++
++
++def test_edit_isolate_env_through_public_api(monkeypatch, recording_popen):
++    monkeypatch.setenv("GITHUB_TOKEN", "secret")
++    monkeypatch.setenv("PATH", "/usr/bin")
++
++    click.edit(editor="vim", filename="file.txt", isolate_env=True)
++
++    env = recording_popen.calls[0].env
++    assert "GITHUB_TOKEN" not in env
++    assert env["PATH"] == "/usr/bin"
++
++
++def test_edit_isolate_env_with_escape_shell(monkeypatch, recording_popen):
++    monkeypatch.setenv("GITHUB_TOKEN", "secret")
++
++    click.edit(
++        editor="vim", filename="file.txt; rm -rf /", isolate_env=True, escape_shell=True
++    )
++
++    call = recording_popen.calls[0]
++    assert call.cmd == "vim 'file.txt; rm -rf /'"
++    assert "GITHUB_TOKEN" not in call.env
++
++
+ @pytest.mark.parametrize(
+     ("prompt_required", "required", "args", "expect"),
+     [

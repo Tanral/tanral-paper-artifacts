@@ -1,0 +1,161 @@
+diff --git a/src/jinja2/loaders.py b/src/jinja2/loaders.py
+index d7d9bd04..4507660c 100644
+--- a/src/jinja2/loaders.py
++++ b/src/jinja2/loaders.py
+@@ -187,30 +187,57 @@ class FileSystemLoader(BaseLoader):
+         self.searchpath = [os.fspath(p) for p in searchpath]
+         self.encoding = encoding
+         self.followlinks = followlinks
++        self._path_cache: t.Dict[str, t.Optional[str]] = {}
++
++    def _load(
++        self, f: t.BinaryIO, filename: str
++    ) -> t.Tuple[str, str, t.Callable[[], bool]]:
++        try:
++            contents = f.read().decode(self.encoding)
++        finally:
++            f.close()
++
++        mtime = os.path.getmtime(filename)
++
++        def uptodate() -> bool:
++            try:
++                return os.path.getmtime(filename) == mtime
++            except OSError:
++                return False
++
++        return contents, filename, uptodate
+ 
+     def get_source(
+         self, environment: "Environment", template: str
+     ) -> t.Tuple[str, str, t.Callable[[], bool]]:
++        if template in self._path_cache:
++            filename = self._path_cache[template]
++
++            if filename is None:
++                raise TemplateNotFound(template)
++
++            f = open_if_exists(filename)
++
++            if f is not None:
++                return self._load(f, filename)
++
++            # The cached file no longer exists, resolve it again.
++            del self._path_cache[template]
++
+         pieces = split_template_path(template)
++
+         for searchpath in self.searchpath:
+             filename = os.path.join(searchpath, *pieces)
+             f = open_if_exists(filename)
++
+             if f is None:
+                 continue
+-            try:
+-                contents = f.read().decode(self.encoding)
+-            finally:
+-                f.close()
+-
+-            mtime = os.path.getmtime(filename)
+ 
+-            def uptodate() -> bool:
+-                try:
+-                    return os.path.getmtime(filename) == mtime
+-                except OSError:
+-                    return False
++            rv = self._load(f, filename)
++            self._path_cache[template] = filename
++            return rv
+ 
+-            return contents, filename, uptodate
++        self._path_cache[template] = None
+         raise TemplateNotFound(template)
+ 
+     def list_templates(self) -> t.List[str]:
+diff --git a/tests/test_loader.py b/tests/test_loader.py
+index b300c8f2..01474f5e 100644
+--- a/tests/test_loader.py
++++ b/tests/test_loader.py
+@@ -171,6 +171,82 @@ class TestFileSystemLoader:
+         t = e.get_template("mojibake.txt")
+         assert t.render() == expect
+ 
++    def test_path_cache_stores_found_path(self):
++        loader = loaders.FileSystemLoader(self.searchpath)
++        env = Environment(loader=loader)
++        source, filename, _ = loader.get_source(env, "test.html")
++        assert source.strip() == "BAR"
++        assert loader._path_cache["test.html"] == filename
++
++    def test_path_cache_stores_missing_template(self):
++        loader = loaders.FileSystemLoader(self.searchpath)
++        env = Environment(loader=loader)
++        pytest.raises(TemplateNotFound, loader.get_source, env, "missing.html")
++        assert "missing.html" in loader._path_cache
++        assert loader._path_cache["missing.html"] is None
++
++    def test_path_cache_hit_skips_search(self, monkeypatch):
++        loader = loaders.FileSystemLoader(self.searchpath)
++        env = Environment(loader=loader)
++        loader.get_source(env, "test.html")
++        calls = []
++        real_open_if_exists = loaders.open_if_exists
++
++        def open_if_exists(filename, mode="rb"):
++            calls.append(filename)
++            return real_open_if_exists(filename, mode)
++
++        monkeypatch.setattr(loaders, "open_if_exists", open_if_exists)
++        source, filename, _ = loader.get_source(env, "test.html")
++        assert source.strip() == "BAR"
++        assert calls == [filename]
++
++    def test_path_cache_negative_hit_skips_search(self, monkeypatch):
++        loader = loaders.FileSystemLoader(self.searchpath)
++        env = Environment(loader=loader)
++        pytest.raises(TemplateNotFound, loader.get_source, env, "missing.html")
++
++        def open_if_exists(filename, mode="rb"):
++            raise AssertionError("should not touch the filesystem")
++
++        monkeypatch.setattr(loaders, "open_if_exists", open_if_exists)
++        pytest.raises(TemplateNotFound, loader.get_source, env, "missing.html")
++
++    def test_path_cache_invalidates_deleted_file(self, tmp_path):
++        (tmp_path / "page.html").write_text("one")
++        loader = loaders.FileSystemLoader(tmp_path)
++        env = Environment(loader=loader)
++        assert loader.get_source(env, "page.html")[0] == "one"
++        (tmp_path / "page.html").unlink()
++        pytest.raises(TemplateNotFound, loader.get_source, env, "page.html")
++        assert loader._path_cache["page.html"] is None
++
++    def test_path_cache_falls_back_to_next_searchpath(self, tmp_path):
++        first = tmp_path / "first"
++        second = tmp_path / "second"
++        first.mkdir()
++        second.mkdir()
++        (first / "page.html").write_text("first")
++        (second / "page.html").write_text("second")
++        loader = loaders.FileSystemLoader([first, second])
++        env = Environment(loader=loader)
++        source, filename, _ = loader.get_source(env, "page.html")
++        assert source == "first"
++        assert filename == str(first / "page.html")
++        (first / "page.html").unlink()
++        source, filename, _ = loader.get_source(env, "page.html")
++        assert source == "second"
++        assert filename == str(second / "page.html")
++        assert loader._path_cache["page.html"] == filename
++
++    def test_path_cache_is_per_instance(self):
++        loader1 = loaders.FileSystemLoader(self.searchpath)
++        loader2 = loaders.FileSystemLoader(self.searchpath)
++        env = Environment(loader=loader1)
++        loader1.get_source(env, "test.html")
++        assert "test.html" in loader1._path_cache
++        assert loader2._path_cache == {}
++
+ 
+ class TestModuleLoader:
+     archive = None

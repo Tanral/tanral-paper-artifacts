@@ -1,0 +1,159 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 000000000..4107d008a
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,31 @@
++# Repository Notes
++
++## `datasets.features.Features` invariants
++
++`Features` is a `dict` subclass with a secondary dict `_column_requires_decoding`
++mapping each column name to `require_decoding(feature)`. The two dicts MUST stay
++in sync (same keys). This is enforced by the `keep_features_dicts_synced`
++decorator in `src/datasets/features/features.py`, which wraps the mutating dict
++methods: `__setitem__`, `__delitem__`, `update`, `setdefault`, `pop`, `popitem`,
++`clear`, and `__ior__` (guarded with `hasattr(dict, "__ior__")` because
++`dict.__ior__` only exists on Python 3.9+; the repo still supports 3.6+).
++
++When adding a new mutating method to `Features`, wrap it with
++`keep_features_dicts_synced` rather than updating `_column_requires_decoding`
++manually. Note that C-level in-place operators (e.g. `|=`) bypass Python-level
++`update` overrides, which is why `__ior__` needs its own wrapper.
++
++`require_decoding` supports custom criteria: any feature exposing
++`decode_example` and a `decode` attribute is decodable, and
++`ignore_decode_attribute=True` forces `True`. Nested `dict`/`list`/`tuple`/
++`Sequence` features are checked recursively.
++
++## Testing
++
++- Feature tests: `python -m pytest tests/features/test_features.py -q -p no:randomly`
++- Many tests in `tests/test_load.py`, `tests/test_inspect.py`,
++  `tests/features/test_array_xd.py`, and `tests/test_arrow_dataset.py` fail in
++  this sandbox for pre-existing, environment-related reasons (no network/proxy,
++  no S3, pyarrow extension-type version drift). Always compare against a
++  `git stash` baseline before attributing failures to your change.
++- `flake8`/`black` are not installed; `setup.cfg` sets `max-line-length = 119`.
+diff --git a/src/datasets/features/features.py b/src/datasets/features/features.py
+index 6a0da6401..755091a88 100644
+--- a/src/datasets/features/features.py
++++ b/src/datasets/features/features.py
+@@ -20,7 +20,7 @@ import re
+ import sys
+ from collections.abc import Iterable
+ from dataclasses import InitVar, _asdict_inner, dataclass, field, fields
+-from functools import reduce
++from functools import reduce, wraps
+ from operator import mul
+ from typing import Any, ClassVar, Dict, List, Optional
+ from typing import Sequence as Sequence_
+@@ -1198,6 +1198,28 @@ def require_decoding(feature: FeatureType, ignore_decode_attribute: bool = False
+         return hasattr(feature, "decode_example") and (feature.decode if not ignore_decode_attribute else True)
+ 
+ 
++def keep_features_dicts_synced(func):
++    """
++    Wrapper to keep the secondary dictionary, which tracks whether keys are decodable, of the
++    :class:`datasets.Features` object in sync with the main dictionary.
++    """
++
++    @wraps(func)
++    def wrapper(*args, **kwargs):
++        if args:
++            self: "Features" = args[0]
++            args = args[1:]
++        else:
++            self: "Features" = kwargs.pop("self")
++        out = func(self, *args, **kwargs)
++        assert hasattr(self, "_column_requires_decoding")
++        self._column_requires_decoding = {col: require_decoding(feature) for col, feature in self.items()}
++        return out
++
++    wrapper._decorator_name_ = "_keep_dicts_synced"
++    return wrapper
++
++
+ class Features(dict):
+     """A special dictionary that defines the internal structure of a dataset.
+ 
+@@ -1237,23 +1259,15 @@ class Features(dict):
+             col: require_decoding(feature) for col, feature in self.items()
+         }
+ 
+-    def __setitem__(self, column_name: str, feature: FeatureType):
+-        super().__setitem__(column_name, feature)
+-        self._column_requires_decoding[column_name] = require_decoding(feature)
+-
+-    def __delitem__(self, column_name: str):
+-        super().__delitem__(column_name)
+-        del self._column_requires_decoding[column_name]
+-
+-    def update(self, iterable, **kwds):
+-        if hasattr(iterable, "keys"):
+-            for key in iterable.keys():
+-                self[key] = iterable[key]
+-        else:
+-            for key, value in iterable:
+-                self[key] = value
+-        for key in kwds:
+-            self[key] = kwds[key]
++    __setitem__ = keep_features_dicts_synced(dict.__setitem__)
++    __delitem__ = keep_features_dicts_synced(dict.__delitem__)
++    update = keep_features_dicts_synced(dict.update)
++    setdefault = keep_features_dicts_synced(dict.setdefault)
++    pop = keep_features_dicts_synced(dict.pop)
++    popitem = keep_features_dicts_synced(dict.popitem)
++    clear = keep_features_dicts_synced(dict.clear)
++    if hasattr(dict, "__ior__"):  # `dict.__ior__` was added in Python 3.9
++        __ior__ = keep_features_dicts_synced(dict.__ior__)
+ 
+     def __reduce__(self):
+         return Features, (dict(self),)
+diff --git a/tests/features/test_features.py b/tests/features/test_features.py
+index 9a563f96d..4b3c7df75 100644
+--- a/tests/features/test_features.py
++++ b/tests/features/test_features.py
+@@ -8,7 +8,7 @@ import pyarrow as pa
+ import pytest
+ 
+ from datasets.arrow_dataset import Dataset
+-from datasets.features import ClassLabel, Features, Sequence, Value
++from datasets.features import ClassLabel, Features, Image, Sequence, Value
+ from datasets.features.features import (
+     _arrow_to_datasets_dtype,
+     _cast_to_python_objects,
+@@ -233,6 +233,33 @@ class FeaturesTest(TestCase):
+         assert flattened_features == {"foo.bar": [{"my_value": Value("int32")}]}
+         assert features == _features, "calling flatten shouldn't alter the current features"
+ 
++    def test_features_dicts_are_synced(self):
++        def assert_features_dicts_are_synced(features: Features):
++            assert (
++                hasattr(features, "_column_requires_decoding")
++                and features.keys() == features._column_requires_decoding.keys()
++            )
++
++        features = Features({"foo": Sequence({"bar": {"my_value": Value("int32")}})})
++        assert_features_dicts_are_synced(features)
++        features["barfoo"] = Image()
++        assert_features_dicts_are_synced(features)
++        del features["barfoo"]
++        assert_features_dicts_are_synced(features)
++        features.update({"foobar": Value("string")})
++        assert_features_dicts_are_synced(features)
++        features.pop("foobar")
++        assert_features_dicts_are_synced(features)
++        features.popitem()
++        assert_features_dicts_are_synced(features)
++        features.setdefault("xyz", Value("bool"))
++        assert_features_dicts_are_synced(features)
++        if hasattr(dict, "__ior__"):  # `dict.__ior__` was added in Python 3.9
++            features |= {"abc": Image()}
++            assert_features_dicts_are_synced(features)
++        features.clear()
++        assert_features_dicts_are_synced(features)
++
+ 
+ def test_classlabel_init(tmp_path_factory):
+     names = ["negative", "positive"]

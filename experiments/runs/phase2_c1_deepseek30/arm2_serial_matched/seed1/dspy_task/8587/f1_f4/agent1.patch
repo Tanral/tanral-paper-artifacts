@@ -1,0 +1,128 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..041a4225
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,18 @@
++# Repository Notes
++
++## Layout
++- `dspy/` — library source. Streaming lives in `dspy/streaming/`:
++  - `messages.py` — `StreamResponse` / `StatusMessage` dataclasses.
++  - `streaming_listener.py` — `StreamListener` (per-field token capture, adapter-specific start/end identifiers).
++  - `streamify.py` — wraps programs to emit streaming chunks.
++- `tests/streaming/test_streaming.py` — streaming tests (uses `pytest.mark.anyio`, `lm_for_test` fixture).
++
++## Conventions
++- `StreamResponse` carries `predict_name`, `signature_field_name`, `chunk`, and `is_last_chunk`
++  (`True` only on the final emitted chunk of a field, including cache-hit/single-chunk responses).
++- `StreamListener.stream_end` is the internal end-of-stream state; it is reset when `allow_reuse=True`.
++
++## Commands
++- Tests: `python -m pytest tests/streaming -q -p no:randomly`
++- Lint/format: `ruff check dspy/streaming tests/streaming` and `ruff format --check ...`
++  (note: `tests/streaming/test_streaming.py` is not fully ruff-formatted upstream; avoid unrelated reformatting).
+diff --git a/dspy/streaming/messages.py b/dspy/streaming/messages.py
+index 9a73f19b..4170a0a4 100644
+--- a/dspy/streaming/messages.py
++++ b/dspy/streaming/messages.py
+@@ -14,6 +14,7 @@ class StreamResponse:
+     predict_name: str
+     signature_field_name: str
+     chunk: str
++    is_last_chunk: bool
+ 
+ 
+ @dataclass
+diff --git a/dspy/streaming/streaming_listener.py b/dspy/streaming/streaming_listener.py
+index 98fd4aca..851a7919 100644
+--- a/dspy/streaming/streaming_listener.py
++++ b/dspy/streaming/streaming_listener.py
+@@ -166,7 +166,12 @@ class StreamListener:
+                 token = token.rstrip()  # Remove the trailing \n\n
+ 
+             if token:
+-                return StreamResponse(self.predict_name, self.signature_field_name, token)
++                return StreamResponse(
++                    self.predict_name,
++                    self.signature_field_name,
++                    token,
++                    is_last_chunk=self.stream_end,
++                )
+ 
+     def flush(self) -> str:
+         """Flush all tokens in the field end queue.
+diff --git a/tests/streaming/test_streaming.py b/tests/streaming/test_streaming.py
+index fe67bd6d..5d107656 100644
+--- a/tests/streaming/test_streaming.py
++++ b/tests/streaming/test_streaming.py
+@@ -225,9 +225,11 @@ async def test_stream_listener_json_adapter(lm_for_test):
+ 
+     assert all_chunks[0].predict_name == "predict1"
+     assert all_chunks[0].signature_field_name == "answer"
++    assert all_chunks[0].is_last_chunk is False
+ 
+     assert all_chunks[-1].predict_name == "predict2"
+     assert all_chunks[-1].signature_field_name == "judgement"
++    assert all_chunks[-1].is_last_chunk is True
+ 
+ 
+ @pytest.mark.anyio
+@@ -292,9 +294,11 @@ def test_sync_streaming(lm_for_test):
+ 
+     assert all_chunks[0].predict_name == "predict1"
+     assert all_chunks[0].signature_field_name == "answer"
++    assert all_chunks[0].is_last_chunk is False
+ 
+     assert all_chunks[-1].predict_name == "predict2"
+     assert all_chunks[-1].signature_field_name == "judgement"
++    assert all_chunks[-1].is_last_chunk is True
+ 
+ 
+ def test_sync_status_streaming():
+@@ -411,6 +415,7 @@ async def test_stream_listener_returns_correct_chunk_chat_adapter():
+         assert all_chunks[3].chunk == " the"
+         assert all_chunks[4].chunk == " other"
+         assert all_chunks[5].chunk == " side of the dinner plate!"
++        assert all_chunks[5].is_last_chunk is True
+ 
+         # Start processing the second listened field.
+         assert all_chunks[6].predict_name == "predict2"
+@@ -421,6 +426,8 @@ async def test_stream_listener_returns_correct_chunk_chat_adapter():
+         assert all_chunks[9].chunk == " humorous"
+         assert all_chunks[10].chunk == " and"
+         assert all_chunks[11].chunk == " plays"
++        assert all_chunks[11].is_last_chunk is False
++        assert all_chunks[-1].is_last_chunk is True
+ 
+ 
+ @pytest.mark.anyio
+@@ -579,6 +586,7 @@ async def test_stream_listener_returns_correct_chunk_chat_adapter_untokenized_st
+         assert all_chunks[0].predict_name == "predict1"
+         assert all_chunks[0].signature_field_name == "answer"
+         assert all_chunks[0].chunk == "To get to the other side."
++        assert all_chunks[0].is_last_chunk is True
+ 
+         assert all_chunks[1].predict_name == "predict2"
+         assert all_chunks[1].signature_field_name == "judgement"
+@@ -586,6 +594,7 @@ async def test_stream_listener_returns_correct_chunk_chat_adapter_untokenized_st
+             "The answer provides the standard punchline for this classic joke format, adapted to the specific location "
+             "mentioned in the question. It is the expected and appropriate response."
+         )
++        assert all_chunks[1].is_last_chunk is True
+ 
+ 
+ @pytest.mark.anyio
+@@ -646,10 +655,12 @@ async def test_stream_listener_returns_correct_chunk_json_adapter_untokenized_st
+         assert all_chunks[0].predict_name == "predict1"
+         assert all_chunks[0].signature_field_name == "answer"
+         assert all_chunks[0].chunk == "To get to the other side... of the cutting board!"
++        assert all_chunks[0].is_last_chunk is True
+ 
+         assert all_chunks[1].predict_name == "predict2"
+         assert all_chunks[1].signature_field_name == "judgement"
+         assert all_chunks[1].chunk == "The answer provides a humorous and relevant punchline to the classic joke setup."
++        assert all_chunks[1].is_last_chunk is True
+ 
+ 
+ @pytest.mark.anyio

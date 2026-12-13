@@ -1,0 +1,330 @@
+diff --git a/CHANGES.rst b/CHANGES.rst
+index 2db769f..0393f79 100644
+--- a/CHANGES.rst
++++ b/CHANGES.rst
+@@ -62,6 +62,10 @@ Unreleased
+ -   Contexts created during shell completion are closed properly, fixing
+     ``ResourceWarning``s when using ``click.File``. :issue:`2644` :pr:`2800`
+     :pr:`2767`
++-   Add ``isolate_env`` parameter to ``click.edit()``. When enabled, the editor
++    process is launched with a filtered environment that excludes variables
++    which may contain sensitive data, such as tokens, passwords, and API keys.
++    A custom ``env`` passed to ``click.edit()`` is never filtered.
+ 
+ 
+ Version 8.1.8
+diff --git a/docs/utils.rst b/docs/utils.rst
+index 995c171..711da8d 100644
+--- a/docs/utils.rst
++++ b/docs/utils.rst
+@@ -217,6 +217,18 @@ Example usage::
+     import click
+     click.edit(filename='/etc/passwd')
+ 
++By default, the editor inherits the full environment of the parent process.
++Pass ``isolate_env=True`` to launch the editor with a filtered environment
++that excludes variables which may contain sensitive data, such as tokens,
++passwords, and API keys. Essential variables such as ``PATH``, ``HOME``,
++``TERM``, and ``DISPLAY`` are preserved. Any ``env`` passed explicitly is
++never filtered.
++
++Example usage::
++
++    import click
++    click.edit('text', isolate_env=True)
++
+ 
+ Launching Applications
+ ----------------------
+diff --git a/src/click/_termui_impl.py b/src/click/_termui_impl.py
+index 7b97bfb..fc3dc4e 100644
+--- a/src/click/_termui_impl.py
++++ b/src/click/_termui_impl.py
+@@ -478,6 +478,102 @@ def _nullpager(
+         stream.write(text)
+ 
+ 
++# Environment variables that are kept when isolating the editor environment.
++# These are needed for editors to start and render correctly.
++_EDITOR_ENV_KEEP = frozenset(
++    {
++        "APPDATA",
++        "COLORTERM",
++        "COMSPEC",
++        "DISPLAY",
++        "EDITOR",
++        "HOME",
++        "HOMEDRIVE",
++        "HOMEPATH",
++        "LANG",
++        "LANGUAGE",
++        "LOCALAPPDATA",
++        "LOGNAME",
++        "NUMBER_OF_PROCESSORS",
++        "OS",
++        "PATHEXT",
++        "PATH",
++        "PROCESSOR_ARCHITECTURE",
++        "PROGRAMDATA",
++        "PROGRAMFILES",
++        "PWD",
++        "SHELL",
++        "SYSTEMROOT",
++        "TEMP",
++        "TERM",
++        "TERM_PROGRAM",
++        "TMP",
++        "TMPDIR",
++        "TZ",
++        "USER",
++        "USERPROFILE",
++        "VISUAL",
++        "WAYLAND_DISPLAY",
++        "WINDIR",
++        "XAUTHORITY",
++    }
++)
++
++# Environment variable name prefixes that are kept when isolating.
++_EDITOR_ENV_KEEP_PREFIXES = ("LC_", "XDG_")
++
++# Substrings that indicate an environment variable may hold sensitive data.
++_SENSITIVE_ENV_PATTERNS = (
++    "ACCESS_KEY",
++    "API_KEY",
++    "APIKEY",
++    "AUTH",
++    "BEARER",
++    "CERT",
++    "CONNECTION_STRING",
++    "COOKIE",
++    "CREDENTIAL",
++    "DATABASE_URL",
++    "DSN",
++    "PASSWORD",
++    "PASSWD",
++    "PRIVATE_KEY",
++    "SALT",
++    "SECRET",
++    "SESSION",
++    "SIGNATURE",
++    "TOKEN",
++)
++
++# Suffixes that indicate an environment variable may hold sensitive data.
++_SENSITIVE_ENV_SUFFIXES = ("_HASH", "_KEY", "_PASS", "_PWD", "_SALT")
++
++
++def _is_sensitive_env_var(name: str) -> bool:
++    """Check whether an environment variable name looks sensitive."""
++    upper = name.upper()
++
++    if upper in _EDITOR_ENV_KEEP or upper.startswith(_EDITOR_ENV_KEEP_PREFIXES):
++        return False
++
++    if any(pattern in upper for pattern in _SENSITIVE_ENV_PATTERNS):
++        return True
++
++    return upper.endswith(_SENSITIVE_ENV_SUFFIXES)
++
++
++def _get_isolated_env(
++    environ: cabc.Mapping[str, str] | None = None,
++) -> dict[str, str]:
++    """Return a copy of the environment without potentially sensitive values."""
++    if environ is None:
++        environ = os.environ
++
++    return {
++        key: value for key, value in environ.items() if not _is_sensitive_env_var(key)
++    }
++
++
+ class Editor:
+     def __init__(
+         self,
+@@ -485,11 +581,13 @@ class Editor:
+         env: cabc.Mapping[str, str] | None = None,
+         require_save: bool = True,
+         extension: str = ".txt",
++        isolate_env: bool = False,
+     ) -> None:
+         self.editor = editor
+         self.env = env
+         self.require_save = require_save
+         self.extension = extension
++        self.isolate_env = isolate_env
+ 
+     def get_editor(self) -> str:
+         if self.editor is not None:
+@@ -511,8 +609,15 @@ class Editor:
+         editor = self.get_editor()
+         environ: dict[str, str] | None = None
+ 
++        if self.isolate_env:
++            environ = _get_isolated_env()
++
+         if self.env:
+-            environ = os.environ.copy()
++            if environ is None:
++                environ = os.environ.copy()
++
++            # A custom environment is passed through as-is, it is never
++            # filtered even when isolation is enabled.
+             environ.update(self.env)
+ 
+         try:
+diff --git a/src/click/termui.py b/src/click/termui.py
+index e14e670..7e38fb6 100644
+--- a/src/click/termui.py
++++ b/src/click/termui.py
+@@ -650,6 +650,7 @@ def edit(
+     require_save: bool = True,
+     extension: str = ".txt",
+     filename: str | None = None,
++    isolate_env: bool = False,
+ ) -> t.AnyStr | None:
+     r"""Edits the given text in the defined editor.  If an editor is given
+     (should be the full path to the executable but the regular operating
+@@ -668,7 +669,8 @@ def edit(
+     :param text: the text to edit.
+     :param editor: optionally the editor to use.  Defaults to automatic
+                    detection.
+-    :param env: environment variables to forward to the editor.
++    :param env: environment variables to forward to the editor.  These are
++                never filtered, even when ``isolate_env`` is enabled.
+     :param require_save: if this is true, then not saving in the editor
+                          will make the return value become `None`.
+     :param extension: the extension to tell the editor about.  This defaults
+@@ -677,10 +679,25 @@ def edit(
+     :param filename: if provided it will edit this file instead of the
+                      provided text contents.  It will not use a temporary
+                      file as an indirection in that case.
++    :param isolate_env: if this is true, the editor process is launched with
++                        a filtered environment that excludes variables which
++                        may contain sensitive data, such as tokens, passwords,
++                        and API keys.  Essential variables needed by editors,
++                        such as ``PATH``, ``HOME``, ``TERM``, and ``DISPLAY``,
++                        are preserved.
++
++    .. versionchanged:: 8.2
++        Added the ``isolate_env`` parameter.
+     """
+     from ._termui_impl import Editor
+ 
+-    ed = Editor(editor=editor, env=env, require_save=require_save, extension=extension)
++    ed = Editor(
++        editor=editor,
++        env=env,
++        require_save=require_save,
++        extension=extension,
++        isolate_env=isolate_env,
++    )
+ 
+     if filename is None:
+         return ed.edit(text)
+diff --git a/tests/test_termui.py b/tests/test_termui.py
+index 8fdfe8d..a04a251 100644
+--- a/tests/test_termui.py
++++ b/tests/test_termui.py
+@@ -380,6 +380,100 @@ def test_fast_edit(runner):
+     assert result == "aTest\nbTest\n"
+ 
+ 
++@pytest.mark.skipif(WIN, reason="Uses a POSIX shell to dump the environment.")
++def test_edit_isolate_env(tmp_path, monkeypatch):
++    out = tmp_path / "env.txt"
++    monkeypatch.setenv("CLICK_TEST_API_TOKEN", "secret-token")
++    monkeypatch.setenv("CLICK_TEST_DB_PASSWORD", "hunter2")
++    monkeypatch.setenv("CLICK_TEST_PLAIN", "plain-value")
++
++    click.edit(
++        "a\n",
++        editor=f"sh -c 'env > {out}'",
++        isolate_env=True,
++        require_save=False,
++    )
++
++    env = dict(
++        line.split("=", 1) for line in out.read_text().splitlines() if "=" in line
++    )
++    assert "CLICK_TEST_API_TOKEN" not in env
++    assert "CLICK_TEST_DB_PASSWORD" not in env
++    assert env["CLICK_TEST_PLAIN"] == "plain-value"
++    assert "PATH" in env
++
++
++@pytest.mark.skipif(WIN, reason="Uses a POSIX shell to dump the environment.")
++def test_edit_no_isolate_env(tmp_path, monkeypatch):
++    out = tmp_path / "env.txt"
++    monkeypatch.setenv("CLICK_TEST_API_TOKEN", "secret-token")
++
++    click.edit(
++        "a\n",
++        editor=f"sh -c 'env > {out}'",
++        require_save=False,
++    )
++
++    env = dict(
++        line.split("=", 1) for line in out.read_text().splitlines() if "=" in line
++    )
++    assert env["CLICK_TEST_API_TOKEN"] == "secret-token"
++
++
++@pytest.mark.skipif(WIN, reason="Uses a POSIX shell to dump the environment.")
++def test_edit_isolate_env_custom_env_not_filtered(tmp_path, monkeypatch):
++    out = tmp_path / "env.txt"
++    monkeypatch.setenv("CLICK_TEST_API_TOKEN", "secret-token")
++
++    click.edit(
++        "a\n",
++        editor=f"sh -c 'env > {out}'",
++        env={"CLICK_TEST_CUSTOM_TOKEN": "custom-token"},
++        isolate_env=True,
++        require_save=False,
++    )
++
++    env = dict(
++        line.split("=", 1) for line in out.read_text().splitlines() if "=" in line
++    )
++    assert env["CLICK_TEST_CUSTOM_TOKEN"] == "custom-token"
++    assert "CLICK_TEST_API_TOKEN" not in env
++
++
++@pytest.mark.parametrize(
++    ("name", "sensitive"),
++    [
++        ("PATH", False),
++        ("HOME", False),
++        ("TERM", False),
++        ("DISPLAY", False),
++        ("LC_ALL", False),
++        ("XDG_CONFIG_HOME", False),
++        ("GITHUB_TOKEN", True),
++        ("AWS_SECRET_ACCESS_KEY", True),
++        ("DATABASE_PASSWORD", True),
++        ("MY_API_KEY", True),
++        ("SSH_AUTH_SOCK", True),
++        ("SOME_CREDENTIALS", True),
++        ("APP_SESSION_ID", True),
++        ("CUSTOM_PASS", True),
++    ],
++)
++def test_is_sensitive_env_var(name, sensitive):
++    assert click._termui_impl._is_sensitive_env_var(name) is sensitive
++
++
++def test_get_isolated_env(monkeypatch):
++    monkeypatch.setenv("CLICK_TEST_API_TOKEN", "secret-token")
++    monkeypatch.setenv("CLICK_TEST_PLAIN", "plain-value")
++
++    env = click._termui_impl._get_isolated_env()
++
++    assert "CLICK_TEST_API_TOKEN" not in env
++    assert env["CLICK_TEST_PLAIN"] == "plain-value"
++    assert "PATH" in env
++
++
+ @pytest.mark.parametrize(
+     ("prompt_required", "required", "args", "expect"),
+     [

@@ -1,0 +1,557 @@
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..b7515cc 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -12,6 +12,7 @@ from collections import Counter
+ from contextlib import AbstractContextManager
+ from contextlib import contextmanager
+ from contextlib import ExitStack
++from datetime import datetime
+ from functools import update_wrapper
+ from gettext import gettext as _
+ from gettext import ngettext
+@@ -235,6 +236,12 @@ class Context:
+         value is not set, it defaults to the value from the parent
+         context. ``Command.show_default`` overrides this default for the
+         specific command.
++    :param track_changes: Record the history of option values on this
++        context. See :meth:`get_option_history`. Defaults to the value
++        from the command's ``track_changes`` attribute.
++
++    .. versionchanged:: 8.2
++        Added the ``track_changes`` parameter.
+ 
+     .. versionchanged:: 8.2
+         The ``protected_args`` attribute is deprecated and will be removed in
+@@ -287,6 +294,7 @@ class Context:
+         token_normalize_func: t.Callable[[str], str] | None = None,
+         color: bool | None = None,
+         show_default: bool | None = None,
++        track_changes: bool | None = None,
+     ) -> None:
+         #: the parent context or `None` if none exists.
+         self.parent = parent
+@@ -434,6 +442,20 @@ class Context:
+         #: Show option default values when formatting help text.
+         self.show_default: bool | None = show_default
+ 
++        if track_changes is None:
++            track_changes = getattr(command, "track_changes", False)
++
++        #: Indicates if the history of option values is recorded. See
++        #: :meth:`get_option_history`.
++        #:
++        #: .. versionadded:: 8.2
++        self._track_changes: bool = track_changes
++
++        #: Map of parameter names to the recorded history of their values.
++        #:
++        #: .. versionadded:: 8.2
++        self._option_history: dict[str, list[types.OptionHistoryEntry]] = {}
++
+         self._close_callbacks: list[t.Callable[[], t.Any]] = []
+         self._depth = 0
+         self._parameter_source: dict[str, ParameterSource] = {}
+@@ -839,6 +861,71 @@ class Context:
+         """
+         return self._parameter_source.get(name)
+ 
++    def _resolve_option_name(self, name: str) -> str | None:
++        """Resolve a parameter name or option flag to a parameter name.
++
++        :meta private:
++        """
++        for param in self.command.get_params(self):
++            if param.name == name:
++                return name
++
++            if name in param.opts or name in param.secondary_opts:
++                return param.name
++
++        return None
++
++    def record_option_history(
++        self, name: str, value: t.Any, source: ParameterSource
++    ) -> None:
++        """Record a change of an option's value if tracking is enabled.
++
++        :param name: The name of the parameter.
++        :param value: The new value of the parameter.
++        :param source: A member of :class:`~click.core.ParameterSource`.
++
++        .. versionadded:: 8.2
++        """
++        if not self._track_changes:
++            return
++
++        history = self._option_history.setdefault(name, [])
++        entry: types.OptionHistoryEntry = {
++            "value": value,
++            "source": source,
++            "timestamp": datetime.now().timestamp(),
++        }
++
++        if history:
++            entry["previous"] = history[-1]["value"]
++
++        history.append(entry)
++
++    def get_option_history(self, name: str) -> list[types.OptionHistoryEntry] | None:
++        """Get the recorded history of an option's values.
++
++        Each entry is a dict with the ``value`` that was set, the
++        ``source`` it came from, a ``timestamp``, and the ``previous``
++        value if the option had already been set.
++
++        :param name: The parameter name, such as ``"count"``, or one of
++            its option flags, such as ``"--count"`` or ``"-c"``.
++        :return: ``None`` if tracking is disabled, otherwise the list of
++            recorded changes, which is empty if the option has no
++            history or does not exist.
++
++        .. versionadded:: 8.2
++        """
++        if not self._track_changes:
++            return None
++
++        resolved = self._resolve_option_name(name)
++
++        if resolved is None:
++            return []
++
++        return list(self._option_history.get(resolved, []))
++
+ 
+ class Command:
+     """Commands are the basic building block of command line interfaces in
+@@ -867,6 +954,11 @@ class Command:
+                         indicating that the command is deprecated and highlights
+                         its deprecation in --help. The message can be customized
+                         by using a string as the value.
++    :param track_changes: Record the history of option values on the
++                          context. See :meth:`Context.get_option_history`.
++
++    .. versionchanged:: 8.2
++        Added the ``track_changes`` parameter.
+ 
+     .. versionchanged:: 8.2
+         This is the base class for all commands, not ``BaseCommand``.
+@@ -916,6 +1008,7 @@ class Command:
+         no_args_is_help: bool = False,
+         hidden: bool = False,
+         deprecated: bool | str = False,
++        track_changes: bool = False,
+     ) -> None:
+         #: the name the command thinks it has.  Upon registering a command
+         #: on a :class:`Group` the group will default the command name
+@@ -946,6 +1039,12 @@ class Command:
+         self.hidden = hidden
+         self.deprecated = deprecated
+ 
++        #: Record the history of option values on the context. See
++        #: :meth:`Context.get_option_history`.
++        #:
++        #: .. versionadded:: 8.2
++        self.track_changes = track_changes
++
+     def to_info_dict(self, ctx: Context) -> dict[str, t.Any]:
+         return {
+             "name": self.name,
+@@ -1478,8 +1577,13 @@ class Group(Command):
+         all the commands. If ``invoke_without_command`` is enabled, the value
+         will be the value returned by the group's callback, or an empty list if
+         ``chain`` is enabled.
++    :param track_changes: Record the history of option values on the context.
++        See :meth:`Context.get_option_history`.
+     :param kwargs: Other arguments passed to :class:`Command`.
+ 
++    .. versionchanged:: 8.2
++        Added the ``track_changes`` parameter.
++
+     .. versionchanged:: 8.0
+         The ``commands`` argument can be a list of command objects.
+ 
+@@ -1521,9 +1625,10 @@ class Group(Command):
+         subcommand_metavar: str | None = None,
+         chain: bool = False,
+         result_callback: t.Callable[..., t.Any] | None = None,
++        track_changes: bool = False,
+         **kwargs: t.Any,
+     ) -> None:
+-        super().__init__(name, **kwargs)
++        super().__init__(name, track_changes=track_changes, **kwargs)
+ 
+         if commands is None:
+             commands = {}
+@@ -2420,6 +2525,8 @@ class Parameter:
+ 
+                 value = None
+ 
++        ctx.record_option_history(self.name, value, source)  # type: ignore
++
+         if self.expose_value:
+             ctx.params[self.name] = value  # type: ignore
+ 
+diff --git a/src/click/decorators.py b/src/click/decorators.py
+index 21f4c34..b237a11 100644
+--- a/src/click/decorators.py
++++ b/src/click/decorators.py
+@@ -144,6 +144,8 @@ def command(name: _AnyCallable) -> Command: ...
+ def command(
+     name: str | None,
+     cls: type[CmdType],
++    *,
++    track_changes: bool = False,
+     **attrs: t.Any,
+ ) -> t.Callable[[_AnyCallable], CmdType]: ...
+ 
+@@ -154,6 +156,7 @@ def command(
+     name: None = None,
+     *,
+     cls: type[CmdType],
++    track_changes: bool = False,
+     **attrs: t.Any,
+ ) -> t.Callable[[_AnyCallable], CmdType]: ...
+ 
+@@ -161,13 +164,19 @@ def command(
+ # variant: with optional string name, no cls argument provided.
+ @t.overload
+ def command(
+-    name: str | None = ..., cls: None = None, **attrs: t.Any
++    name: str | None = ...,
++    cls: None = None,
++    *,
++    track_changes: bool = False,
++    **attrs: t.Any,
+ ) -> t.Callable[[_AnyCallable], Command]: ...
+ 
+ 
+ def command(
+     name: str | _AnyCallable | None = None,
+     cls: type[CmdType] | None = None,
++    *,
++    track_changes: bool = False,
+     **attrs: t.Any,
+ ) -> Command | t.Callable[[_AnyCallable], Command | CmdType]:
+     r"""Creates a new :class:`Command` and uses the decorated function as
+@@ -190,6 +199,11 @@ def command(
+     :param name: The name of the command. Defaults to modifying the function's
+         name as described above.
+     :param cls: The command class to create. Defaults to :class:`Command`.
++    :param track_changes: Record the history of option values on the context.
++        See :meth:`Context.get_option_history`.
++
++    .. versionchanged:: 8.2
++        Added the ``track_changes`` parameter.
+ 
+     .. versionchanged:: 8.2
+         The suffixes ``_command``, ``_cmd``, ``_group``, and ``_grp`` are
+@@ -214,6 +228,8 @@ def command(
+     if cls is None:
+         cls = t.cast("type[CmdType]", Command)
+ 
++    attrs["track_changes"] = track_changes
++
+     def decorator(f: _AnyCallable) -> CmdType:
+         if isinstance(f, Command):
+             raise TypeError("Attempted to convert a callback into a command twice.")
+@@ -269,6 +285,8 @@ def group(name: _AnyCallable) -> Group: ...
+ def group(
+     name: str | None,
+     cls: type[GrpType],
++    *,
++    track_changes: bool = False,
+     **attrs: t.Any,
+ ) -> t.Callable[[_AnyCallable], GrpType]: ...
+ 
+@@ -279,6 +297,7 @@ def group(
+     name: None = None,
+     *,
+     cls: type[GrpType],
++    track_changes: bool = False,
+     **attrs: t.Any,
+ ) -> t.Callable[[_AnyCallable], GrpType]: ...
+ 
+@@ -286,19 +305,28 @@ def group(
+ # variant: with optional string name, no cls argument provided.
+ @t.overload
+ def group(
+-    name: str | None = ..., cls: None = None, **attrs: t.Any
++    name: str | None = ...,
++    cls: None = None,
++    *,
++    track_changes: bool = False,
++    **attrs: t.Any,
+ ) -> t.Callable[[_AnyCallable], Group]: ...
+ 
+ 
+ def group(
+     name: str | _AnyCallable | None = None,
+     cls: type[GrpType] | None = None,
++    *,
++    track_changes: bool = False,
+     **attrs: t.Any,
+ ) -> Group | t.Callable[[_AnyCallable], Group | GrpType]:
+     """Creates a new :class:`Group` with a function as callback.  This
+     works otherwise the same as :func:`command` just that the `cls`
+     parameter is set to :class:`Group`.
+ 
++    .. versionchanged:: 8.2
++        Added the ``track_changes`` parameter.
++
+     .. versionchanged:: 8.1
+         This decorator can be applied without parentheses.
+     """
+@@ -306,9 +334,9 @@ def group(
+         cls = t.cast("type[GrpType]", Group)
+ 
+     if callable(name):
+-        return command(cls=cls, **attrs)(name)
++        return command(cls=cls, track_changes=track_changes, **attrs)(name)
+ 
+-    return command(name, cls, **attrs)
++    return command(name, cls, track_changes=track_changes, **attrs)
+ 
+ 
+ def _param_memo(f: t.Callable[..., t.Any], param: Parameter) -> None:
+diff --git a/src/click/types.py b/src/click/types.py
+index 684cb3b..8e59a3e 100644
+--- a/src/click/types.py
++++ b/src/click/types.py
+@@ -22,6 +22,7 @@ if t.TYPE_CHECKING:
+ 
+     from .core import Context
+     from .core import Parameter
++    from .core import ParameterSource
+     from .shell_completion import CompletionItem
+ 
+ ParamTypeValue = t.TypeVar("ParamTypeValue")
+@@ -1163,3 +1164,26 @@ class OptionHelpExtra(t.TypedDict, total=False):
+     default: str
+     range: str
+     required: str
++
++
++class OptionHistoryEntry(t.TypedDict, total=False):
++    """A single recorded change of an option's value.
++
++    Returned in a list by :meth:`click.Context.get_option_history` when the
++    command was created with ``track_changes=True``.
++
++    .. versionadded:: 8.2
++    """
++
++    value: t.Any
++    """The value the option had after the change."""
++
++    source: ParameterSource
++    """Where the value came from, such as
++    :attr:`~click.core.ParameterSource.COMMANDLINE`."""
++
++    timestamp: float
++    """When the change happened, as a POSIX timestamp."""
++
++    previous: t.Any
++    """The value that was overridden, if there was a previous change."""
+diff --git a/tests/test_option_history.py b/tests/test_option_history.py
+new file mode 100644
+index 0000000..184e80e
+--- /dev/null
++++ b/tests/test_option_history.py
+@@ -0,0 +1,196 @@
++import click
++from click.core import ParameterSource
++
++
++def test_tracking_disabled_returns_none(runner):
++    @click.command()
++    @click.option("--count", type=int, default=1)
++    @click.pass_context
++    def cli(ctx, count):
++        return ctx.get_option_history("count")
++
++    rv = runner.invoke(cli, ["--count", "5"], standalone_mode=False)
++    assert rv.return_value is None
++
++
++def test_commandline_history(runner):
++    @click.command(track_changes=True)
++    @click.option("--count", type=int, default=1)
++    @click.pass_context
++    def cli(ctx, count):
++        return ctx.get_option_history("count")
++
++    rv = runner.invoke(cli, ["--count", "5"], standalone_mode=False)
++    history = rv.return_value
++    assert len(history) == 1
++    assert history[0]["value"] == 5
++    assert history[0]["source"] is ParameterSource.COMMANDLINE
++    assert isinstance(history[0]["timestamp"], float)
++
++
++def test_default_history(runner):
++    @click.command(track_changes=True)
++    @click.option("--count", type=int, default=1)
++    @click.pass_context
++    def cli(ctx, count):
++        return ctx.get_option_history("count")
++
++    rv = runner.invoke(cli, [], standalone_mode=False)
++    history = rv.return_value
++    assert len(history) == 1
++    assert history[0]["value"] == 1
++    assert history[0]["source"] is ParameterSource.DEFAULT
++
++
++def test_environment_history(runner):
++    @click.command(track_changes=True)
++    @click.option("--count", type=int, default=1, envvar="COUNT")
++    @click.pass_context
++    def cli(ctx, count):
++        return ctx.get_option_history("count")
++
++    rv = runner.invoke(cli, [], env={"COUNT": "7"}, standalone_mode=False)
++    history = rv.return_value
++    assert len(history) == 1
++    assert history[0]["value"] == 7
++    assert history[0]["source"] is ParameterSource.ENVIRONMENT
++
++
++def test_flag_name_resolution(runner):
++    @click.command(track_changes=True)
++    @click.option("-c", "--count", type=int, default=1)
++    @click.pass_context
++    def cli(ctx, count):
++        return (
++            ctx.get_option_history("count"),
++            ctx.get_option_history("--count"),
++            ctx.get_option_history("-c"),
++        )
++
++    rv = runner.invoke(cli, ["-c", "3"], standalone_mode=False)
++    by_name, by_long, by_short = rv.return_value
++    assert by_name == by_long == by_short
++    assert by_name[0]["value"] == 3
++
++
++def test_unknown_option_returns_empty_list(runner):
++    @click.command(track_changes=True)
++    @click.option("--count", type=int, default=1)
++    @click.pass_context
++    def cli(ctx, count):
++        return ctx.get_option_history("--nope")
++
++    rv = runner.invoke(cli, [], standalone_mode=False)
++    assert rv.return_value == []
++
++
++def test_group_and_subcommand_tracking(runner):
++    @click.group(track_changes=True)
++    @click.option("--verbose", is_flag=True)
++    @click.pass_context
++    def cli(ctx, verbose):
++        ctx.obj = {"group": ctx.get_option_history("verbose")}
++
++    @cli.command(track_changes=True)
++    @click.option("--output", default="stdout")
++    @click.pass_context
++    def subcommand(ctx, output):
++        return ctx.obj["group"], ctx.get_option_history("output")
++
++    rv = runner.invoke(cli, ["--verbose", "subcommand", "--output", "file"],
++                       standalone_mode=False)
++    group_history, sub_history = rv.return_value
++    assert group_history[0]["value"] is True
++    assert group_history[0]["source"] is ParameterSource.COMMANDLINE
++    assert sub_history[0]["value"] == "file"
++    assert sub_history[0]["source"] is ParameterSource.COMMANDLINE
++
++
++def test_subcommand_without_tracking_returns_none(runner):
++    @click.group(track_changes=True)
++    def cli():
++        pass
++
++    @cli.command()
++    @click.option("--output", default="stdout")
++    @click.pass_context
++    def subcommand(ctx, output):
++        return ctx.get_option_history("output")
++
++    rv = runner.invoke(cli, ["subcommand"], standalone_mode=False)
++    assert rv.return_value is None
++
++
++def test_constructor_parameters():
++    cmd = click.Command("cmd", track_changes=True)
++    assert cmd.track_changes is True
++    grp = click.Group("grp", track_changes=True)
++    assert grp.track_changes is True
++    assert click.Command("cmd").track_changes is False
++    assert click.Group("grp").track_changes is False
++
++
++def test_context_attributes(runner):
++    @click.command(track_changes=True)
++    @click.option("--count", type=int, default=1)
++    @click.pass_context
++    def cli(ctx, count):
++        return ctx._track_changes, ctx._option_history
++
++    rv = runner.invoke(cli, [], standalone_mode=False)
++    track_changes, history = rv.return_value
++    assert track_changes is True
++    assert "count" in history
++
++
++def test_previous_value_recorded(runner):
++    @click.command(track_changes=True)
++    @click.option("--count", type=int, default=1)
++    @click.pass_context
++    def cli(ctx, count):
++        ctx.record_option_history("count", 9, ParameterSource.DEFAULT_MAP)
++        return ctx.get_option_history("count")
++
++    rv = runner.invoke(cli, ["--count", "5"], standalone_mode=False)
++    history = rv.return_value
++    assert len(history) == 2
++    assert history[0]["value"] == 5
++    assert "previous" not in history[0]
++    assert history[1]["value"] == 9
++    assert history[1]["previous"] == 5
++    assert history[1]["source"] is ParameterSource.DEFAULT_MAP
++
++
++def test_history_is_a_copy(runner):
++    @click.command(track_changes=True)
++    @click.option("--count", type=int, default=1)
++    @click.pass_context
++    def cli(ctx, count):
++        history = ctx.get_option_history("count")
++        history.clear()
++        return ctx.get_option_history("count")
++
++    rv = runner.invoke(cli, [], standalone_mode=False)
++    assert len(rv.return_value) == 1
++
++
++def test_none_and_falsy_values(runner):
++    @click.command(track_changes=True)
++    @click.option("--name", default=None)
++    @click.option("--empty", default="")
++    @click.option("--flag", is_flag=True)
++    @click.option("--count", type=int, default=0)
++    @click.pass_context
++    def cli(ctx, name, empty, flag, count):
++        return {
++            key: ctx.get_option_history(key)
++            for key in ("name", "empty", "flag", "count")
++        }
++
++    rv = runner.invoke(cli, [], standalone_mode=False)
++    history = rv.return_value
++    assert history["name"][0]["value"] is None
++    assert history["empty"][0]["value"] == ""
++    assert history["flag"][0]["value"] is False
++    assert history["count"][0]["value"] == 0
++    assert all(len(entries) == 1 for entries in history.values())

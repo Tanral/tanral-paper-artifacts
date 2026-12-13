@@ -1,0 +1,89 @@
+diff --git a/db/db.go b/db/db.go
+index 7819bb60..bb8d5b67 100644
+--- a/db/db.go
++++ b/db/db.go
+@@ -6,6 +6,7 @@ import (
+ 	"embed"
+ 	"fmt"
+ 	"runtime"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/mattn/go-sqlite3"
+@@ -27,6 +28,20 @@ var embedMigrations embed.FS
+ 
+ const migrationsFolder = "migrations"
+ 
++var registerDriverOnce sync.Once
++
++// RegisterDriver ensures Navidrome's customized SQLite driver is registered.
++// It is safe to call multiple times and from multiple goroutines.
++func RegisterDriver() {
++	registerDriverOnce.Do(func() {
++		sql.Register(Driver+"_custom", &sqlite3.SQLiteDriver{
++			ConnectHook: func(conn *sqlite3.SQLiteConn) error {
++				return conn.RegisterFunc("SEEDEDRAND", hasher.HashFunc(), false)
++			},
++		})
++	})
++}
++
+ type DB interface {
+ 	ReadDB() *sql.DB
+ 	WriteDB() *sql.DB
+@@ -79,11 +94,7 @@ func (d *db) Restore(ctx context.Context, path string) error {
+ 
+ func Db() DB {
+ 	return singleton.GetInstance(func() *db {
+-		sql.Register(Driver+"_custom", &sqlite3.SQLiteDriver{
+-			ConnectHook: func(conn *sqlite3.SQLiteConn) error {
+-				return conn.RegisterFunc("SEEDEDRAND", hasher.HashFunc(), false)
+-			},
+-		})
++		RegisterDriver()
+ 
+ 		Path = conf.Server.DbPath
+ 		if Path == ":memory:" {
+diff --git a/persistence/connection.go b/persistence/connection.go
+new file mode 100644
+index 00000000..8c1869b1
+--- /dev/null
++++ b/persistence/connection.go
+@@ -0,0 +1,37 @@
++package persistence
++
++import (
++	"database/sql"
++	"fmt"
++
++	"github.com/navidrome/navidrome/db"
++)
++
++// OpenConnection opens a new database connection to path and validates it.
++//
++// It is intended for short-lived maintenance and reporting tools that need a
++// connection independent of the application's singleton database. The caller
++// is responsible for closing the returned connection.
++func OpenConnection(path string) (*sql.DB, error) {
++	// Make sure the same customized SQLite driver used by the application is
++	// registered, regardless of whether the database singleton has been
++	// initialized yet.
++	db.RegisterDriver()
++
++	conn, err := sql.Open(db.Driver+"_custom", path)
++	if err != nil {
++		if conn != nil {
++			_ = conn.Close()
++		}
++		return nil, fmt.Errorf("error opening database %q: %w", path, err)
++	}
++
++	// sql.Open does not actually connect to the database, so validate the path
++	// eagerly. This catches invalid paths and unreadable/corrupted databases.
++	if err := conn.Ping(); err != nil {
++		_ = conn.Close()
++		return nil, fmt.Errorf("error validating database %q: %w", path, err)
++	}
++
++	return conn, nil
++}

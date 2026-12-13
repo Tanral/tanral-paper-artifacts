@@ -1,0 +1,311 @@
+diff --git a/tests/test_encoding.py b/tests/test_encoding.py
+index f33cf85..ab4eefb 100644
+--- a/tests/test_encoding.py
++++ b/tests/test_encoding.py
+@@ -254,3 +254,110 @@ def test_hyp_batch_roundtrip(make_enc: Callable[[], tiktoken.Encoding], batch):
+     assert encoded == [enc.encode(t) for t in batch]
+     decoded = enc.decode_batch(encoded)
+     assert decoded == batch
++
++
++# ====================
++# Chunked encoding
++# ====================
++
++
++def _chunks(text: str, chunk_size: int) -> list[str]:
++    return [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)]
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++def test_chunk_encode(make_enc: Callable[[], tiktoken.Encoding]):
++    enc = make_enc()
++    text = "hello world, this is a longer document that we want to chunk up"
++
++    for chunk_size in (1, 2, 5, 7, len(text), len(text) + 10):
++        expected = [enc.encode(chunk) for chunk in _chunks(text, chunk_size)]
++        assert enc.encode(text, chunk_size=chunk_size) == expected
++        assert enc.encode_ordinary(text, chunk_size=chunk_size) == [
++            enc.encode_ordinary(chunk) for chunk in _chunks(text, chunk_size)
++        ]
++
++    # Chunking must not change the tokens themselves, only how they are grouped.
++    assert [t for chunk in enc.encode(text, chunk_size=5) for t in chunk] == enc.encode(text)
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++def test_chunk_encode_empty_and_short(make_enc: Callable[[], tiktoken.Encoding]):
++    enc = make_enc()
++
++    # An empty text has no chunks at all.
++    assert enc.encode("", chunk_size=5) == []
++    assert enc.encode_ordinary("", chunk_size=5) == []
++
++    # Text shorter than the chunk size yields a single chunk.
++    assert enc.encode("hi", chunk_size=5) == [enc.encode("hi")]
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++def test_chunk_encode_special_tokens(make_enc: Callable[[], tiktoken.Encoding]):
++    enc = make_enc()
++    text = "hello <|endoftext|> world"
++
++    # Special token handling applies per chunk.
++    assert enc.encode(text, allowed_special="all", chunk_size=8) == [
++        enc.encode(chunk, allowed_special="all") for chunk in _chunks(text, 8)
++    ]
++    assert enc.encode(text, disallowed_special=(), chunk_size=8) == [
++        enc.encode(chunk, disallowed_special=()) for chunk in _chunks(text, 8)
++    ]
++
++    # A special token split across chunks is no longer a special token.
++    assert enc.encode("<|endoftext|>", allowed_special="all", chunk_size=5) == [
++        enc.encode(chunk, allowed_special="all") for chunk in _chunks("<|endoftext|>", 5)
++    ]
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++def test_chunk_encode_batch(make_enc: Callable[[], tiktoken.Encoding]):
++    enc = make_enc()
++    texts = ["hello world", "goodbye world", ""]
++
++    assert enc.encode_batch(texts, chunk_size=5) == [
++        enc.encode(text, chunk_size=5) for text in texts
++    ]
++    assert enc.encode_ordinary_batch(texts, chunk_size=5) == [
++        enc.encode_ordinary(text, chunk_size=5) for text in texts
++    ]
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++def test_chunk_encode_with_unstable(make_enc: Callable[[], tiktoken.Encoding]):
++    enc = make_enc()
++    text = "hello fanta"
++
++    chunked = enc.encode_with_unstable(text, chunk_size=5)
++    expected = [enc.encode_with_unstable(chunk) for chunk in _chunks(text, 5)]
++    assert len(chunked) == len(expected)
++    for (stable, completions), (exp_stable, exp_completions) in zip(chunked, expected):
++        assert stable == exp_stable
++        # Completion ordering is not deterministic, so compare as sets.
++        assert sorted(completions) == sorted(exp_completions)
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++def test_chunk_encode_invalid_chunk_size(make_enc: Callable[[], tiktoken.Encoding]):
++    enc = make_enc()
++
++    with pytest.raises(ValueError):
++        enc.encode("hello world", chunk_size=0)
++    with pytest.raises(ValueError):
++        enc.encode("hello world", chunk_size=-1)
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++@hypothesis.given(text=st.text(), chunk_size=st.integers(min_value=1, max_value=20))
++@hypothesis.settings(deadline=None, max_examples=MAX_EXAMPLES)
++def test_hyp_chunk_roundtrip(
++    make_enc: Callable[[], tiktoken.Encoding], text: str, chunk_size: int
++):
++    enc = make_enc()
++
++    chunks = enc.encode(text, chunk_size=chunk_size)
++    assert len(chunks) == len(_chunks(text, chunk_size))
++    assert enc.decode_batch(chunks) == _chunks(text, chunk_size)
++    assert "".join(enc.decode_batch(chunks)) == text
+diff --git a/tiktoken/core.py b/tiktoken/core.py
+index 6bc9736..78f4f7d 100644
+--- a/tiktoken/core.py
++++ b/tiktoken/core.py
+@@ -60,15 +60,27 @@ class Encoding:
+     # Encoding
+     # ====================
+ 
+-    def encode_ordinary(self, text: str) -> list[int]:
++    def encode_ordinary(
++        self, text: str, *, chunk_size: int | None = None
++    ) -> list[int] | list[list[int]]:
+         """Encodes a string into tokens, ignoring special tokens.
+ 
+         This is equivalent to `encode(text, disallowed_special=())` (but slightly faster).
+ 
++        If `chunk_size` is provided, the text is split into chunks of at most `chunk_size`
++        characters and a list of token lists is returned, one per chunk.
++
+         ```
+         >>> enc.encode_ordinary("hello world")
+         [31373, 995]
++        ```
+         """
++        if chunk_size is not None:
++            options = _chunk_options(locals())
++            return [
++                self.encode_ordinary(chunk, **options) for chunk in _chunk_text(text, chunk_size)
++            ]
++
+         try:
+             return self._core_bpe.encode_ordinary(text)
+         except UnicodeEncodeError:
+@@ -82,7 +94,8 @@ class Encoding:
+         *,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+-    ) -> list[int]:
++        chunk_size: int | None = None,
++    ) -> list[int] | list[list[int]]:
+         """Encodes a string into tokens.
+ 
+         Special tokens are artificial tokens used to unlock capabilities from a model,
+@@ -109,7 +122,21 @@ class Encoding:
+         >>> enc.encode("<|endoftext|>", disallowed_special=())
+         [27, 91, 437, 1659, 5239, 91, 29]
+         ```
++
++        If `chunk_size` is provided, the text is split into chunks of at most `chunk_size`
++        characters and a list of results is returned, one per chunk. Each chunk is encoded
++        independently, so every other option applies per chunk and features that return one
++        value per input return one value per chunk.
++
++        ```
++        >>> enc.encode("hello world", chunk_size=5)
++        [[31373], [995]]
++        ```
+         """
++        if chunk_size is not None:
++            options = _chunk_options(locals())
++            return [self.encode(chunk, **options) for chunk in _chunk_text(text, chunk_size)]
++
+         if allowed_special == "all":
+             allowed_special = self.special_tokens_set
+         if disallowed_special == "all":
+@@ -138,11 +165,21 @@ class Encoding:
+         *,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+-    ) -> npt.NDArray[np.uint32]:
++        chunk_size: int | None = None,
++    ) -> npt.NDArray[np.uint32] | list[npt.NDArray[np.uint32]]:
+         """Encodes a string into tokens, returning a numpy array.
+ 
+         Avoids the overhead of copying the token buffer into a Python list.
++
++        If `chunk_size` is provided, the text is split into chunks of at most `chunk_size`
++        characters and a list of arrays is returned, one per chunk.
+         """
++        if chunk_size is not None:
++            options = _chunk_options(locals())
++            return [
++                self.encode_to_numpy(chunk, **options) for chunk in _chunk_text(text, chunk_size)
++            ]
++
+         if allowed_special == "all":
+             allowed_special = self.special_tokens_set
+         if disallowed_special == "all":
+@@ -158,17 +195,25 @@ class Encoding:
+         buffer = self._core_bpe.encode_to_tiktoken_buffer(text, self.special_tokens_set)
+         return np.frombuffer(buffer, dtype=np.uint32)
+ 
+-    def encode_ordinary_batch(self, text: list[str], *, num_threads: int = 8) -> list[list[int]]:
++    def encode_ordinary_batch(
++        self, text: list[str], *, num_threads: int = 8, chunk_size: int | None = None
++    ) -> list[list[int]] | list[list[list[int]]]:
+         """Encodes a list of strings into tokens, in parallel, ignoring special tokens.
+ 
+         This is equivalent to `encode_batch(text, disallowed_special=())` (but slightly faster).
+ 
++        If `chunk_size` is provided, each string is split into chunks of at most `chunk_size`
++        characters, so the result is a list (one per input string) of lists of token lists
++        (one per chunk).
++
+         ```
+         >>> enc.encode_ordinary_batch(["hello world", "goodbye world"])
+         [[31373, 995], [11274, 16390, 995]]
+         ```
+         """
+-        encoder = functools.partial(self.encode_ordinary)
++        encoder = functools.partial(
++            self.encode_ordinary, chunk_size=chunk_size, **_chunk_options(locals())
++        )
+         with ThreadPoolExecutor(num_threads) as e:
+             return list(e.map(encoder, text))
+ 
+@@ -179,11 +224,16 @@ class Encoding:
+         num_threads: int = 8,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+-    ) -> list[list[int]]:
++        chunk_size: int | None = None,
++    ) -> list[list[int]] | list[list[list[int]]]:
+         """Encodes a list of strings into tokens, in parallel.
+ 
+         See `encode` for more details on `allowed_special` and `disallowed_special`.
+ 
++        If `chunk_size` is provided, each string is split into chunks of at most `chunk_size`
++        characters, so the result is a list (one per input string) of lists of token lists
++        (one per chunk).
++
+         ```
+         >>> enc.encode_batch(["hello world", "goodbye world"])
+         [[31373, 995], [11274, 16390, 995]]
+@@ -197,7 +247,7 @@ class Encoding:
+             disallowed_special = frozenset(disallowed_special)
+ 
+         encoder = functools.partial(
+-            self.encode, allowed_special=allowed_special, disallowed_special=disallowed_special
++            self.encode, chunk_size=chunk_size, **_chunk_options(locals())
+         )
+         with ThreadPoolExecutor(num_threads) as e:
+             return list(e.map(encoder, text))
+@@ -208,7 +258,8 @@ class Encoding:
+         *,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+-    ) -> tuple[list[int], list[list[int]]]:
++        chunk_size: int | None = None,
++    ) -> tuple[list[int], list[list[int]]] | list[tuple[list[int], list[list[int]]]]:
+         """Encodes a string into stable tokens and possible completion sequences.
+ 
+         Note that the stable tokens will only represent a substring of `text`.
+@@ -226,7 +277,17 @@ class Encoding:
+         >>> assert text.encode().startswith(enc.decode_bytes(stable_tokens))
+         >>> assert all(enc.decode_bytes(stable_tokens + seq).startswith(text.encode()) for seq in completions)
+         ```
++
++        If `chunk_size` is provided, the text is split into chunks of at most `chunk_size`
++        characters and a list of `(stable_tokens, completions)` tuples is returned, one per chunk.
+         """
++        if chunk_size is not None:
++            options = _chunk_options(locals())
++            return [
++                self.encode_with_unstable(chunk, **options)
++                for chunk in _chunk_text(text, chunk_size)
++            ]
++
+         if allowed_special == "all":
+             allowed_special = self.special_tokens_set
+         if disallowed_special == "all":
+@@ -422,6 +483,24 @@ class Encoding:
+         self.__init__(**value)
+ 
+ 
++def _chunk_options(scope: dict[str, object]) -> dict[str, object]:
++    """Collects the keyword options of a chunked encode call, minus the chunking arguments.
++
++    Forwarding every option keeps chunking composable with all other encode features: each
++    feature simply operates independently on each chunk.
++    """
++    return {
++        k: v for k, v in scope.items() if k not in ("self", "text", "num_threads", "chunk_size")
++    }
++
++
++def _chunk_text(text: str, chunk_size: int) -> list[str]:
++    """Splits `text` into consecutive chunks of at most `chunk_size` characters."""
++    if chunk_size <= 0:
++        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
++    return [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)]
++
++
+ @functools.lru_cache(maxsize=128)
+ def _special_token_regex(tokens: frozenset[str]) -> "regex.Pattern[str]":
+     inner = "|".join(regex.escape(token) for token in tokens)

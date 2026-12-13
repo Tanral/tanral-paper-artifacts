@@ -1,0 +1,362 @@
+diff --git a/dspy/clients/__init__.py b/dspy/clients/__init__.py
+index 52be745a..31050c46 100644
+--- a/dspy/clients/__init__.py
++++ b/dspy/clients/__init__.py
+@@ -33,6 +33,9 @@ def configure_cache(
+     disk_size_limit_bytes: Optional[int] = DISK_CACHE_LIMIT,
+     memory_max_entries: Optional[int] = 1000000,
+     enable_litellm_cache: bool = False,
++    compress: Optional[str] = None,
++    cull_limit: Optional[int] = None,
++    eviction_policy: Optional[str] = None,
+ ):
+     """Configure the cache for DSPy.
+ 
+@@ -43,6 +46,9 @@ def configure_cache(
+         disk_size_limit_bytes: The size limit of the on-disk cache.
+         memory_max_entries: The maximum number of entries in the in-memory cache.
+         enable_litellm_cache: Whether to enable LiteLLM cache.
++        compress: Codec used to compress on-disk values. One of ``"gzip"``, ``"zlib"`` or ``None``.
++        cull_limit: Maximum number of items purged per eviction pass (diskcache default when ``None``).
++        eviction_policy: Diskcache eviction policy (diskcache default when ``None``).
+     """
+     if enable_disk_cache and enable_litellm_cache:
+         raise ValueError(
+@@ -72,6 +78,9 @@ def configure_cache(
+         disk_cache_dir,
+         disk_size_limit_bytes,
+         memory_max_entries,
++        compress=compress,
++        cull_limit=cull_limit,
++        eviction_policy=eviction_policy,
+     )
+ 
+ 
+diff --git a/dspy/clients/cache.py b/dspy/clients/cache.py
+index bfa7dbde..5748af6b 100644
+--- a/dspy/clients/cache.py
++++ b/dspy/clients/cache.py
+@@ -1,7 +1,10 @@
+ import copy
++import gzip
+ import inspect
+ import logging
+ import threading
++import zlib
++from collections import Counter
+ from functools import wraps
+ from hashlib import sha256
+ from typing import Any, Dict, Optional
+@@ -12,8 +15,22 @@ import ujson
+ from cachetools import LRUCache
+ from diskcache import FanoutCache
+ 
++from dspy.dsp.utils.settings import settings
++
+ logger = logging.getLogger(__name__)
+ 
++# Magic header identifying a DSPy cache blob written by this module. The byte
++# immediately after the header selects the codec used for the payload.
++_CACHE_MAGIC = b"DSPC"
++_CODEC_NONE = 0x00
++_CODEC_GZIP = 0x01
++_CODEC_ZLIB = 0x02
++_CODEC_TO_ID = {None: _CODEC_NONE, "gzip": _CODEC_GZIP, "zlib": _CODEC_ZLIB}
++_ID_TO_CODEC = {_CODEC_NONE: None, _CODEC_GZIP: "gzip", _CODEC_ZLIB: "zlib"}
++_SUPPORTED_CODECS = (None, "gzip", "zlib")
++
++_STAT_KEYS = ("hits", "mem_hits", "disk_hits", "misses")
++
+ 
+ class Cache:
+     """DSPy Cache
+@@ -30,7 +47,9 @@ class Cache:
+         disk_cache_dir: str,
+         disk_size_limit_bytes: Optional[int] = 1024 * 1024 * 10,
+         memory_max_entries: Optional[int] = 1000000,
+-
++        compress: Optional[str] = None,
++        cull_limit: Optional[int] = None,
++        eviction_policy: Optional[str] = None,
+     ):
+         """
+         Args:
+@@ -39,25 +58,96 @@ class Cache:
+             disk_cache_dir: The directory where the disk cache is stored.
+             disk_size_limit_bytes: The maximum size of the disk cache (in bytes).
+             memory_max_entries: The maximum size of the in-memory cache (in number of items).
++            compress: Codec used to compress on-disk values. One of ``"gzip"``, ``"zlib"`` or ``None``.
++            cull_limit: Maximum number of items purged per eviction pass (diskcache default when ``None``).
++            eviction_policy: Diskcache eviction policy (diskcache default when ``None``).
+         """
++        if compress not in _SUPPORTED_CODECS:
++            raise ValueError(f"Unsupported compression codec: {compress!r}. Choose from {_SUPPORTED_CODECS}.")
+ 
+         self.enable_disk_cache = enable_disk_cache
+         self.enable_memory_cache = enable_memory_cache
++        self.compression = compress
+         if self.enable_memory_cache:
+             self.memory_cache = LRUCache(maxsize=memory_max_entries)
+         else:
+             self.memory_cache = {}
+         if self.enable_disk_cache:
++            disk_settings = {}
++            if cull_limit is not None:
++                disk_settings["cull_limit"] = cull_limit
++            if eviction_policy is not None:
++                disk_settings["eviction_policy"] = eviction_policy
+             self.disk_cache = FanoutCache(
+                 shards=16,
+                 timeout=10,
+                 directory=disk_cache_dir,
+                 size_limit=disk_size_limit_bytes,
++                **disk_settings,
+             )
+         else:
+             self.disk_cache = {}
+ 
+         self._lock = threading.RLock()
++        self._stats = Counter({key: 0 for key in _STAT_KEYS})
++
++    def set_compression(self, codec: Optional[str]) -> None:
++        """Change the on-disk compression codec at runtime."""
++        if codec not in _SUPPORTED_CODECS:
++            raise ValueError(f"Unsupported compression codec: {codec!r}. Choose from {_SUPPORTED_CODECS}.")
++        self.compression = codec
++
++    def stats(self) -> Dict[str, int]:
++        """Return a snapshot of the global cache hit/miss counters."""
++        with self._lock:
++            return {key: self._stats[key] for key in _STAT_KEYS}
++
++    def reset_stats(self) -> None:
++        """Reset all global cache counters to zero."""
++        with self._lock:
++            self._stats = Counter({key: 0 for key in _STAT_KEYS})
++
++    def _serialize(self, value: Any) -> bytes:
++        payload = cloudpickle.dumps(value)
++        codec = self.compression
++        if codec == "gzip":
++            payload = gzip.compress(payload)
++        elif codec == "zlib":
++            payload = zlib.compress(payload)
++        return _CACHE_MAGIC + bytes([_CODEC_TO_ID[codec]]) + payload
++
++    def _deserialize(self, value: Any) -> Any:
++        if not isinstance(value, bytes):
++            # Legacy entries are unpickled by diskcache before reaching us.
++            return value
++        if value[:4] == _CACHE_MAGIC:
++            codec = _ID_TO_CODEC.get(value[4])
++            payload = value[5:]
++            if codec == "gzip":
++                payload = gzip.decompress(payload)
++            elif codec == "zlib":
++                payload = zlib.decompress(payload)
++            return cloudpickle.loads(payload)
++        # Header-less blob: a pre-feature raw pickle.
++        try:
++            return cloudpickle.loads(value)
++        except Exception:
++            return value
++
++    def _record(self, event: str) -> None:
++        with self._lock:
++            self._stats[event] += 1
++            if event in ("mem_hits", "disk_hits"):
++                self._stats["hits"] += 1
++
++        try:
++            from dspy.dsp.utils.settings import settings
++
++            tracker = settings.get("cache_usage_tracker")
++        except Exception:
++            tracker = None
++        if tracker is not None:
++            tracker.record(event)
+ 
+     def __contains__(self, key: str) -> bool:
+         """Check if a key is in the cache."""
+@@ -106,13 +196,16 @@ class Cache:
+         if self.enable_memory_cache and key in self.memory_cache:
+             with self._lock:
+                 response = self.memory_cache[key]
++            self._record("mem_hits")
+         elif self.enable_disk_cache and key in self.disk_cache:
+             # Found on disk but not in memory cache, add to memory cache
+-            response = self.disk_cache[key]
++            response = self._deserialize(self.disk_cache[key])
+             if self.enable_memory_cache:
+                 with self._lock:
+                     self.memory_cache[key] = response
++            self._record("disk_hits")
+         else:
++            self._record("misses")
+             return None
+ 
+         response = copy.deepcopy(response)
+@@ -140,7 +233,7 @@ class Cache:
+ 
+         if self.enable_disk_cache:
+             try:
+-                self.disk_cache[key] = value
++                self.disk_cache[key] = self._serialize(value)
+             except Exception as e:
+                 # Disk cache writing can fail for different reasons, e.g. disk full or the `value` is not picklable.
+                 logger.debug(f"Failed to put value in disk cache: {value}, {e}")
+diff --git a/dspy/dsp/utils/settings.py b/dspy/dsp/utils/settings.py
+index cf1c7d26..c27d5633 100644
+--- a/dspy/dsp/utils/settings.py
++++ b/dspy/dsp/utils/settings.py
+@@ -23,6 +23,7 @@ DEFAULT_CONFIG = dotdict(
+     disable_history=False,
+     track_usage=False,
+     usage_tracker=None,
++    cache_usage_tracker=None,
+     caller_predict=None,
+     caller_modules=None,
+     stream_listeners=[],
+diff --git a/dspy/primitives/prediction.py b/dspy/primitives/prediction.py
+index 670b816b..ffac8e12 100644
+--- a/dspy/primitives/prediction.py
++++ b/dspy/primitives/prediction.py
+@@ -1,3 +1,5 @@
++from typing import Dict
++
+ from dspy.primitives.example import Example
+ 
+ 
+@@ -10,6 +12,7 @@ class Prediction(Example):
+ 
+         self._completions = None
+         self._lm_usage = None
++        self._cache_usage = None
+ 
+     def get_lm_usage(self):
+         return self._lm_usage
+@@ -17,6 +20,12 @@ class Prediction(Example):
+     def set_lm_usage(self, value):
+         self._lm_usage = value
+ 
++    def get_cache_usage(self) -> Dict[str, int]:
++        return self._cache_usage
++
++    def set_cache_usage(self, value: Dict[str, int]):
++        self._cache_usage = value
++
+     @classmethod
+     def from_completions(cls, list_or_dict, signature=None):
+         obj = cls()
+diff --git a/dspy/primitives/program.py b/dspy/primitives/program.py
+index 39457c36..650a9323 100644
+--- a/dspy/primitives/program.py
++++ b/dspy/primitives/program.py
+@@ -1,5 +1,6 @@
+ import inspect
+ import logging
++from contextlib import ExitStack
+ from typing import Optional
+ 
+ import magicattr
+@@ -9,7 +10,7 @@ from dspy.predict.parallel import Parallel
+ from dspy.primitives.module import BaseModule
+ from dspy.utils.callback import with_callbacks
+ from dspy.utils.inspect_history import pretty_print_history
+-from dspy.utils.usage_tracker import track_usage
++from dspy.utils.usage_tracker import track_cache_usage, track_usage
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -55,10 +56,19 @@ class Module(BaseModule, metaclass=ProgramMeta):
+         caller_modules.append(self)
+ 
+         with settings.context(caller_modules=caller_modules):
+-            if settings.track_usage and thread_local_overrides.get().get("usage_tracker") is None:
+-                with track_usage() as usage_tracker:
++            overrides = thread_local_overrides.get()
++            track_lm = settings.track_usage and overrides.get("usage_tracker") is None
++            track_cache = settings.track_usage and overrides.get("cache_usage_tracker") is None
++
++            if track_lm or track_cache:
++                with ExitStack() as stack:
++                    usage_tracker = stack.enter_context(track_usage()) if track_lm else None
++                    cache_tracker = stack.enter_context(track_cache_usage()) if track_cache else None
+                     output = self.forward(*args, **kwargs)
+-                output.set_lm_usage(usage_tracker.get_total_tokens())
++                if usage_tracker is not None:
++                    output.set_lm_usage(usage_tracker.get_total_tokens())
++                if cache_tracker is not None and hasattr(output, "set_cache_usage"):
++                    output.set_cache_usage(cache_tracker.get_cache_usage())
+                 return output
+ 
+             return self.forward(*args, **kwargs)
+@@ -70,11 +80,20 @@ class Module(BaseModule, metaclass=ProgramMeta):
+         caller_modules.append(self)
+ 
+         with settings.context(caller_modules=caller_modules):
+-            if settings.track_usage and thread_local_overrides.get().get("usage_tracker") is None:
+-                with track_usage() as usage_tracker:
++            overrides = thread_local_overrides.get()
++            track_lm = settings.track_usage and overrides.get("usage_tracker") is None
++            track_cache = settings.track_usage and overrides.get("cache_usage_tracker") is None
++
++            if track_lm or track_cache:
++                with ExitStack() as stack:
++                    usage_tracker = stack.enter_context(track_usage()) if track_lm else None
++                    cache_tracker = stack.enter_context(track_cache_usage()) if track_cache else None
+                     output = await self.aforward(*args, **kwargs)
++                if usage_tracker is not None:
+                     output.set_lm_usage(usage_tracker.get_total_tokens())
+-                    return output
++                if cache_tracker is not None and hasattr(output, "set_cache_usage"):
++                    output.set_cache_usage(cache_tracker.get_cache_usage())
++                return output
+ 
+             return await self.aforward(*args, **kwargs)
+ 
+diff --git a/dspy/utils/usage_tracker.py b/dspy/utils/usage_tracker.py
+index 5199f3ad..fb74ae4f 100644
+--- a/dspy/utils/usage_tracker.py
++++ b/dspy/utils/usage_tracker.py
+@@ -2,7 +2,7 @@
+ 
+ from collections import defaultdict
+ from contextlib import contextmanager
+-from typing import Any
++from typing import Any, Dict
+ 
+ from dspy.dsp.utils.settings import settings
+ 
+@@ -67,3 +67,31 @@ def track_usage():
+ 
+     with settings.context(usage_tracker=tracker):
+         yield tracker
++
++
++class CacheUsageTracker:
++    """Tracks cache hit/miss events within a context."""
++
++    def __init__(self):
++        self.cache_usage = {"hits": 0, "mem_hits": 0, "disk_hits": 0, "misses": 0}
++
++    def record(self, event: str) -> None:
++        """Record a single cache event (``mem_hits``, ``disk_hits`` or ``misses``)."""
++        if event not in self.cache_usage:
++            return
++        self.cache_usage[event] += 1
++        if event in ("mem_hits", "disk_hits"):
++            self.cache_usage["hits"] += 1
++
++    def get_cache_usage(self) -> Dict[str, int]:
++        """Return a snapshot of the cache events recorded so far."""
++        return dict(self.cache_usage)
++
++
++@contextmanager
++def track_cache_usage():
++    """Context manager for tracking cache usage."""
++    tracker = CacheUsageTracker()
++
++    with settings.context(cache_usage_tracker=tracker):
++        yield tracker

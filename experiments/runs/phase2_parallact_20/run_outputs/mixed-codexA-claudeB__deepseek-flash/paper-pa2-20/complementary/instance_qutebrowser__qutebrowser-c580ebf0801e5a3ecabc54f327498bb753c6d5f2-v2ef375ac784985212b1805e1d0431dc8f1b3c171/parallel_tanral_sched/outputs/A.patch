@@ -1,0 +1,123 @@
+diff --git a/doc/changelog.asciidoc b/doc/changelog.asciidoc
+index 3387198e9..43026b823 100644
+--- a/doc/changelog.asciidoc
++++ b/doc/changelog.asciidoc
+@@ -26,6 +26,8 @@ Added
+   non-essential motion/animations.
+ - New `colors.prompts.selected.fg` setting to customize the text color for
+   selected items in filename prompts.
++- New `:adblock-check` command to check whether a URL is blocked by the
++  hosts-based ad blocker.
+ 
+ Changed
+ ~~~~~~~
+diff --git a/qutebrowser/components/adblockcommands.py b/qutebrowser/components/adblockcommands.py
+index 3b2cbe24d..f0f1c6b15 100644
+--- a/qutebrowser/components/adblockcommands.py
++++ b/qutebrowser/components/adblockcommands.py
+@@ -19,8 +19,9 @@
+ 
+ """Commands relating to ad blocking."""
+ 
+-from qutebrowser.api import cmdutils
++from qutebrowser.api import cmdutils, message
+ from qutebrowser.components import braveadblock, hostblock
++from qutebrowser.utils import urlutils  # FIXME: Move needed parts into api namespace?
+ 
+ 
+ @cmdutils.register()
+@@ -29,3 +30,22 @@ def adblock_update() -> None:
+     if braveadblock.ad_blocker is not None:
+         braveadblock.ad_blocker.adblock_update()
+     hostblock.host_blocker.adblock_update()
++
++
++@cmdutils.register()
++def adblock_check(url: str) -> None:
++    """Check whether a URL is blocked by the hosts-based ad blocker.
++
++    Args:
++        url: The URL to check.
++    """
++    try:
++        qurl = urlutils.fuzzy_url(url)
++    except urlutils.InvalidUrlError as e:
++        raise cmdutils.CommandError(str(e))
++
++    if hostblock.host_blocker._is_blocked(qurl):
++        message.info("Blocked by hosts: {}".format(qurl.toDisplayString()))
++    else:
++        message.info("Not blocked by hosts: {}".format(
++            qurl.toDisplayString()))
+diff --git a/qutebrowser/components/hostblock.py b/qutebrowser/components/hostblock.py
+index 8a0174584..1d15e4938 100644
+--- a/qutebrowser/components/hostblock.py
++++ b/qutebrowser/components/hostblock.py
+@@ -124,10 +124,16 @@ class HostBlocker:
+         if not config.get("content.blocking.enabled", url=first_party_url):
+             return False
+ 
+-        host = request_url.host()
+-        return (
+-            host in self._blocked_hosts or host in self._config_blocked_hosts
+-        ) and not blockutils.is_whitelisted_url(request_url)
++        if blockutils.is_whitelisted_url(request_url):
++            return False
++
++        host = request_url.host().rstrip('.')
++        while host:
++            if (host in self._blocked_hosts or
++                    host in self._config_blocked_hosts):
++                return True
++            host = host.partition('.')[-1]
++        return False
+ 
+     def filter_request(self, info: interceptor.Request) -> None:
+         """Block the given request if necessary."""
+diff --git a/tests/unit/components/test_hostblock.py b/tests/unit/components/test_hostblock.py
+index 8dd8d6dda..14a717be9 100644
+--- a/tests/unit/components/test_hostblock.py
++++ b/tests/unit/components/test_hostblock.py
+@@ -477,6 +477,42 @@ def test_blocking_with_whitelist(config_stub, data_tmpdir, host_blocker_factory)
+     assert_urls(host_blocker)
+ 
+ 
++@pytest.mark.parametrize("hosts_attr", ["_blocked_hosts", "_config_blocked_hosts"])
++@pytest.mark.parametrize("host", [
++    "example.com",
++    "sub.example.com",
++    "a.b.example.com",
++])
++def test_blocked_parent_domain(config_stub, host_blocker_factory, hosts_attr, host):
++    """Ensure blocked parent domains also block their subdomains."""
++    config_stub.val.content.blocking.method = "hosts"
++    config_stub.val.content.blocking.enabled = True
++    config_stub.val.content.blocking.whitelist = None
++
++    host_blocker = host_blocker_factory()
++    getattr(host_blocker, hosts_attr).add("example.com")
++
++    assert host_blocker._is_blocked(QUrl("https://{}/".format(host)))
++
++
++@pytest.mark.parametrize("host", [
++    "sub.example.com",
++    "a.b.example.com",
++])
++def test_whitelist_takes_precedence_over_blocked_parent(
++        config_stub, host_blocker_factory, host):
++    """Ensure whitelisted requests are not blocked by a parent domain."""
++    config_stub.val.content.blocking.method = "hosts"
++    config_stub.val.content.blocking.enabled = True
++    config_stub.val.content.blocking.whitelist = ["https://*.example.com/"]
++
++    host_blocker = host_blocker_factory()
++    host_blocker._blocked_hosts.add("example.com")
++
++    assert host_blocker._is_blocked(QUrl("https://example.com/"))
++    assert not host_blocker._is_blocked(QUrl("https://{}/".format(host)))
++
++
+ def test_config_change_initial(config_stub, tmp_path, host_blocker_factory):
+     """Test emptying host_blocking.lists with existing blocked_hosts.
+ 

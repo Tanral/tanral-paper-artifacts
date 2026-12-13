@@ -1,0 +1,73 @@
+diff --git a/openlibrary/core/imports.py b/openlibrary/core/imports.py
+index 25383ef2b..675e23095 100644
+--- a/openlibrary/core/imports.py
++++ b/openlibrary/core/imports.py
+@@ -159,6 +159,22 @@ class ImportItem(web.storage):
+ 
+         return oldb.delete('import_item', where=where, vars=data, _test=_test)
+ 
++    @staticmethod
++    def promote_staged(batch_id: int | None = None):
++        """Promote staged import items to pending.
++
++        :param batch_id: when supplied, only items in that batch are
++            promoted; otherwise every staged item is promoted.
++        :return: the database update result (number of rows affected)
++        """
++        data: dict[str, Any] = {}
++        where = "status='staged'"
++        if batch_id is not None:
++            data['batch_id'] = batch_id
++            where += ' AND batch_id=$batch_id'
++
++        return db.update('import_item', where=where, vars=data, status='pending')
++
+ 
+ class Stats:
+     """Import Stats."""
+diff --git a/openlibrary/tests/core/test_imports.py b/openlibrary/tests/core/test_imports.py
+index b82717009..0ebf4a09d 100644
+--- a/openlibrary/tests/core/test_imports.py
++++ b/openlibrary/tests/core/test_imports.py
+@@ -80,6 +80,41 @@ class TestImportItem:
+         ImportItem.delete_items(['unique_id_1'], batch_id=2)
+         assert len(list(import_item_db.select('import_item'))) == 1
+ 
++    def test_promote_staged(self, import_item_db):
++        import_item_db.update('import_item', status='staged')
++
++        result = ImportItem.promote_staged()
++
++        assert result == 3
++        assert [row.status for row in import_item_db.select('import_item')] == [
++            'pending',
++            'pending',
++            'pending',
++        ]
++
++    def test_promote_staged_with_batch_id(self, import_item_db):
++        import_item_db.update('import_item', status='staged')
++
++        result = ImportItem.promote_staged(batch_id=1)
++
++        assert result == 2
++        statuses = {
++            row.id: row.status for row in import_item_db.select('import_item')
++        }
++        assert statuses == {1: 'pending', 2: 'pending', 3: 'staged'}
++
++    def test_promote_staged_leaves_other_states_untouched(self, import_item_db):
++        import_item_db.update('import_item', where='id=$id', vars={'id': 1}, status='staged')
++        import_item_db.update('import_item', where='id=$id', vars={'id': 2}, status='failed')
++
++        result = ImportItem.promote_staged()
++
++        assert result == 1
++        statuses = {
++            row.id: row.status for row in import_item_db.select('import_item')
++        }
++        assert statuses == {1: 'pending', 2: 'failed', 3: 'pending'}
++
+ 
+ @pytest.fixture(scope="module")
+ def setup_batch_db():

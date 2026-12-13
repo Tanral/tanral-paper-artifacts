@@ -1,0 +1,74 @@
+diff --git a/openlibrary/plugins/importapi/import_validator.py b/openlibrary/plugins/importapi/import_validator.py
+index 41b23d4b3..3c7f5a763 100644
+--- a/openlibrary/plugins/importapi/import_validator.py
++++ b/openlibrary/plugins/importapi/import_validator.py
+@@ -1,7 +1,7 @@
+ from typing import Annotated, Any, TypeVar
+ 
+ from annotated_types import MinLen
+-from pydantic import BaseModel, ValidationError
++from pydantic import BaseModel, ValidationError, model_validator
+ 
+ T = TypeVar("T")
+ 
+@@ -16,9 +16,27 @@ class Author(BaseModel):
+ class Book(BaseModel):
+     title: NonEmptyStr
+     source_records: NonEmptyList[NonEmptyStr]
+-    authors: NonEmptyList[Author]
+-    publishers: NonEmptyList[NonEmptyStr]
+-    publish_date: NonEmptyStr
++    authors: list[Author] | None = None
++    publishers: list[NonEmptyStr] | None = None
++    publish_date: str | None = None
++    isbn_10: list[str] | None = None
++    isbn_13: list[str] | None = None
++    lccn: list[str] | None = None
++
++    @model_validator(mode='after')
++    def validate_complete_or_identified(self) -> "Book":
++        """Require either complete publication data or a strong identifier."""
++        is_complete = all([self.authors, self.publishers, self.publish_date])
++        has_strong_identifier = any(
++            any(identifier for identifier in identifiers or [])
++            for identifiers in (self.isbn_10, self.isbn_13, self.lccn)
++        )
++        if not is_complete and not has_strong_identifier:
++            raise ValueError(
++                "Record must have authors, publishers, and publish_date, "
++                "or at least one of isbn_10, isbn_13, or lccn"
++            )
++        return self
+ 
+ 
+ class import_validator:
+diff --git a/openlibrary/plugins/importapi/tests/test_import_validator.py b/openlibrary/plugins/importapi/tests/test_import_validator.py
+index e21f26620..f2939d921 100644
+--- a/openlibrary/plugins/importapi/tests/test_import_validator.py
++++ b/openlibrary/plugins/importapi/tests/test_import_validator.py
+@@ -27,6 +27,25 @@ def test_validate():
+     assert validator.validate(valid_values) is True
+ 
+ 
++@pytest.mark.parametrize('identifier', ['isbn_10', 'isbn_13', 'lccn'])
++def test_validate_record_with_strong_identifier(identifier):
++    sparse_values = {
++        'title': 'Beowulf',
++        'source_records': ['key:value'],
++        identifier: ['1234567890'],
++    }
++    assert validator.validate(sparse_values) is True
++
++
++def test_validate_sparse_record_without_strong_identifier():
++    sparse_values = {
++        'title': 'Beowulf',
++        'source_records': ['key:value'],
++    }
++    with pytest.raises(ValidationError):
++        validator.validate(sparse_values)
++
++
+ @pytest.mark.parametrize(
+     'field', ["title", "source_records", "authors", "publishers", "publish_date"]
+ )

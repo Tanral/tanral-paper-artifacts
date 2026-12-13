@@ -1,0 +1,158 @@
+diff --git a/tests/test_encoding.py b/tests/test_encoding.py
+index f33cf85..9943c2c 100644
+--- a/tests/test_encoding.py
++++ b/tests/test_encoding.py
+@@ -254,3 +254,93 @@ def test_hyp_batch_roundtrip(make_enc: Callable[[], tiktoken.Encoding], batch):
+     assert encoded == [enc.encode(t) for t in batch]
+     decoded = enc.decode_batch(encoded)
+     assert decoded == batch
++
++
++# ====================
++# Chunking
++# ====================
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++def test_chunk_encode(make_enc: Callable[[], tiktoken.Encoding]):
++    enc = make_enc()
++    text = "hello world"
++
++    assert enc.encode(text, chunk_size=len(text)) == [enc.encode(text)]
++    assert enc.encode(text, chunk_size=5) == [
++        enc.encode("hello"),
++        enc.encode(" worl"),
++        enc.encode("d"),
++    ]
++    assert enc.encode(text, chunk_size=1) == [enc.encode(c) for c in text]
++
++    # Each chunk is encoded independently and the chunks cover the whole text
++    for chunk_size in range(1, len(text) + 1):
++        chunks = enc.encode(text, chunk_size=chunk_size)
++        assert len(chunks) == -(-len(text) // chunk_size)
++        assert "".join(enc.decode(chunk) for chunk in chunks) == text
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++def test_chunk_encode_empty(make_enc: Callable[[], tiktoken.Encoding]):
++    enc = make_enc()
++    assert enc.encode("", chunk_size=5) == []
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++def test_chunk_encode_invalid(make_enc: Callable[[], tiktoken.Encoding]):
++    enc = make_enc()
++    with pytest.raises(ValueError):
++        enc.encode("hello world", chunk_size=0)
++    with pytest.raises(ValueError):
++        enc.encode("hello world", chunk_size=-1)
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++def test_chunk_encode_special_tokens(make_enc: Callable[[], tiktoken.Encoding]):
++    enc = make_enc()
++    special = sorted(enc.special_tokens_set)[0]
++    special_token = enc.encode_single_token(special)
++
++    # Special token handling applies per chunk
++    assert enc.encode(special, chunk_size=100, allowed_special="all") == [[special_token]]
++    with pytest.raises(ValueError):
++        enc.encode(special, chunk_size=100)
++    assert enc.encode(special, chunk_size=100, disallowed_special=()) == [
++        enc.encode(special, disallowed_special=())
++    ]
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++def test_chunk_encode_unknown_kwarg(make_enc: Callable[[], tiktoken.Encoding]):
++    enc = make_enc()
++    with pytest.raises(TypeError):
++        enc.encode("hello world", chunk_size=5, not_an_option=True)
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++def test_chunk_encode_composes_with_other_options(make_enc: Callable[[], tiktoken.Encoding]):
++    enc = make_enc()
++    text = "hello world"
++    chunks = [text[i : i + 5] for i in range(0, len(text), 5)]
++
++    # Options that change the return shape are applied per chunk, so the result
++    # is a list with one entry per chunk.
++    try:
++        per_chunk = [enc.encode(chunk, return_positions=True) for chunk in chunks]
++    except TypeError:
++        pytest.skip("return_positions is not supported by this encoding")
++    assert enc.encode(text, chunk_size=5, return_positions=True) == per_chunk
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++@hypothesis.given(text=st.text(), chunk_size=st.integers(min_value=1, max_value=20))
++@hypothesis.settings(deadline=None, max_examples=MAX_EXAMPLES)
++def test_hyp_chunk_roundtrip(
++    make_enc: Callable[[], tiktoken.Encoding], text: str, chunk_size: int
++):
++    enc = make_enc()
++
++    chunks = enc.encode(text, chunk_size=chunk_size, disallowed_special=())
++    assert len(chunks) == -(-len(text) // chunk_size)
++    assert "".join(enc.decode(chunk) for chunk in chunks) == text
+diff --git a/tiktoken/core.py b/tiktoken/core.py
+index 6bc9736..41c32a1 100644
+--- a/tiktoken/core.py
++++ b/tiktoken/core.py
+@@ -2,7 +2,7 @@ from __future__ import annotations
+ 
+ import functools
+ from concurrent.futures import ThreadPoolExecutor
+-from typing import TYPE_CHECKING, AbstractSet, Collection, Literal, NoReturn, Sequence
++from typing import TYPE_CHECKING, AbstractSet, Any, Collection, Literal, NoReturn, Sequence
+ 
+ import regex
+ 
+@@ -82,7 +82,9 @@ class Encoding:
+         *,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+-    ) -> list[int]:
++        chunk_size: int | None = None,
++        **kwargs: Any,
++    ) -> list[int] | list[list[int]]:
+         """Encodes a string into tokens.
+ 
+         Special tokens are artificial tokens used to unlock capabilities from a model,
+@@ -109,7 +111,35 @@ class Encoding:
+         >>> enc.encode("<|endoftext|>", disallowed_special=())
+         [27, 91, 437, 1659, 5239, 91, 29]
+         ```
++
++        If `chunk_size` is provided, the text is split into chunks of at most `chunk_size`
++        characters and a list of results is returned, one per chunk. This is useful for
++        processing long documents that would otherwise exceed downstream context limits.
++        Every other option applies independently to each chunk, so options that return a
++        dictionary per input produce a list of dictionaries, one per chunk.
++
++        ```
++        >>> [enc.decode(chunk) for chunk in enc.encode("hello world", chunk_size=5)]
++        ['hello', ' worl', 'd']
++        ```
+         """
++        if chunk_size is not None:
++            if chunk_size <= 0:
++                raise ValueError(f"chunk_size must be positive, got {chunk_size}")
++            return [
++                self.encode(
++                    text[i : i + chunk_size],
++                    allowed_special=allowed_special,
++                    disallowed_special=disallowed_special,
++                    **kwargs,
++                )
++                for i in range(0, len(text), chunk_size)
++            ]
++        if kwargs:
++            raise TypeError(
++                f"encode() got an unexpected keyword argument {next(iter(kwargs))!r}"
++            )
++
+         if allowed_special == "all":
+             allowed_special = self.special_tokens_set
+         if disallowed_special == "all":

@@ -1,0 +1,209 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 0000000..09c361e
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,27 @@
++# Repository Notes
++
++Click is a pure-Python CLI toolkit. Source lives in `src/click`, tests in
++`tests`, docs in `docs`.
++
++## Development
++
++- Run tests with `python -m pytest` (no extra setup needed; the package is
++  importable from `src` in this environment).
++- `mypy` and `ruff` are configured in `pyproject.toml` but are not installed
++  by default; install them if lint/type checks are required.
++- Tests must pass on Windows too. Guard POSIX-only behavior (e.g. `sed`,
++  shell quoting) with `@pytest.mark.skipif(WIN, ...)`.
++- `pyproject.toml` sets `filterwarnings = ["error"]`, so any warning fails
++  the suite.
++
++## Conventions
++
++- Public API functions live in `src/click/termui.py`; their implementations
++  are lazily imported from `src/click/_termui_impl.py` to keep import time
++  low.
++- New public parameters need a `:param:` docstring entry plus a
++  `.. versionchanged::`/`.. versionadded::` note, a `CHANGES.rst` entry, and
++  tests in `tests/`.
++- `click.edit()` builds a shell command in `Editor.edit_file`. The
++  `escape_shell=True` option quotes the editor arguments and filename with
++  `shlex` (POSIX rules) to prevent command injection.
+diff --git a/CHANGES.rst b/CHANGES.rst
+index 2db769f..057cdcb 100644
+--- a/CHANGES.rst
++++ b/CHANGES.rst
+@@ -62,6 +62,9 @@ Unreleased
+ -   Contexts created during shell completion are closed properly, fixing
+     ``ResourceWarning``s when using ``click.File``. :issue:`2644` :pr:`2800`
+     :pr:`2767`
++-   Add ``escape_shell`` parameter to ``click.edit()``. When enabled, the
++    filename and editor command are escaped with ``shlex.quote`` before being
++    passed to the shell, preventing command injection. :issue:`2801`
+ 
+ 
+ Version 8.1.8
+diff --git a/docs/utils.rst b/docs/utils.rst
+index 995c171..ba8f9c3 100644
+--- a/docs/utils.rst
++++ b/docs/utils.rst
+@@ -217,6 +217,19 @@ Example usage::
+     import click
+     click.edit(filename='/etc/passwd')
+ 
++If the filename or editor command may come from untrusted input, pass
++``escape_shell=True`` to escape shell metacharacters with
++:func:`shlex.quote` before the command is run. This prevents values such as
++``file.txt; rm -rf /`` from being interpreted by the shell.
++
++Example usage::
++
++    import click
++    click.edit(filename=user_provided_path, escape_shell=True)
++
++.. versionchanged:: 8.2
++    Added the ``escape_shell`` parameter.
++
+ 
+ Launching Applications
+ ----------------------
+diff --git a/src/click/_termui_impl.py b/src/click/_termui_impl.py
+index 7b97bfb..8e2fac2 100644
+--- a/src/click/_termui_impl.py
++++ b/src/click/_termui_impl.py
+@@ -485,11 +485,13 @@ class Editor:
+         env: cabc.Mapping[str, str] | None = None,
+         require_save: bool = True,
+         extension: str = ".txt",
++        escape_shell: bool = False,
+     ) -> None:
+         self.editor = editor
+         self.env = env
+         self.require_save = require_save
+         self.extension = extension
++        self.escape_shell = escape_shell
+ 
+     def get_editor(self) -> str:
+         if self.editor is not None:
+@@ -515,8 +517,20 @@ class Editor:
+             environ = os.environ.copy()
+             environ.update(self.env)
+ 
++        if self.escape_shell:
++            import shlex
++
++            try:
++                editor_parts = shlex.split(editor)
++            except ValueError:
++                editor_parts = [editor]
++
++            cmd = shlex.join([*editor_parts, filename])
++        else:
++            cmd = f'{editor} "{filename}"'
++
+         try:
+-            c = subprocess.Popen(f'{editor} "{filename}"', env=environ, shell=True)
++            c = subprocess.Popen(cmd, env=environ, shell=True)
+             exit_code = c.wait()
+             if exit_code != 0:
+                 raise ClickException(
+diff --git a/src/click/termui.py b/src/click/termui.py
+index e14e670..c02c70f 100644
+--- a/src/click/termui.py
++++ b/src/click/termui.py
+@@ -650,6 +650,7 @@ def edit(
+     require_save: bool = True,
+     extension: str = ".txt",
+     filename: str | None = None,
++    escape_shell: bool = False,
+ ) -> t.AnyStr | None:
+     r"""Edits the given text in the defined editor.  If an editor is given
+     (should be the full path to the executable but the regular operating
+@@ -677,10 +678,26 @@ def edit(
+     :param filename: if provided it will edit this file instead of the
+                      provided text contents.  It will not use a temporary
+                      file as an indirection in that case.
++    :param escape_shell: if this is true, the filename and editor command
++                         are escaped with :func:`shlex.quote` before being
++                         passed to the shell.  This prevents shell
++                         metacharacters in user-provided values from being
++                         interpreted as commands.  Defaults to `False` for
++                         backwards compatibility.  This uses POSIX shell
++                         quoting rules, so it is not useful on Windows.
++
++    .. versionchanged:: 8.2
++        Added the ``escape_shell`` parameter.
+     """
+     from ._termui_impl import Editor
+ 
+-    ed = Editor(editor=editor, env=env, require_save=require_save, extension=extension)
++    ed = Editor(
++        editor=editor,
++        env=env,
++        require_save=require_save,
++        extension=extension,
++        escape_shell=escape_shell,
++    )
+ 
+     if filename is None:
+         return ed.edit(text)
+diff --git a/tests/test_termui.py b/tests/test_termui.py
+index 8fdfe8d..9daab20 100644
+--- a/tests/test_termui.py
++++ b/tests/test_termui.py
+@@ -380,6 +380,53 @@ def test_fast_edit(runner):
+     assert result == "aTest\nbTest\n"
+ 
+ 
++@pytest.mark.skipif(platform.system() == "Windows", reason="No sed on Windows.")
++def test_fast_edit_escape_shell(runner):
++    result = click.edit("a\nb", editor="sed -i~ 's/$/Test/'", escape_shell=True)
++    assert result == "aTest\nbTest\n"
++
++
++class _FakePopen:
++    def __init__(self, commands, cmd, **kwargs):
++        commands.append(cmd)
++
++    def wait(self):
++        return 0
++
++
++def test_edit_file_command(monkeypatch):
++    commands = []
++    monkeypatch.setattr(
++        "subprocess.Popen", lambda cmd, **kwargs: _FakePopen(commands, cmd, **kwargs)
++    )
++
++    click.edit(filename="a b.txt", editor="vim")
++    assert commands == ['vim "a b.txt"']
++
++
++def test_edit_file_escape_shell_command(monkeypatch):
++    commands = []
++    monkeypatch.setattr(
++        "subprocess.Popen", lambda cmd, **kwargs: _FakePopen(commands, cmd, **kwargs)
++    )
++
++    click.edit(filename="a b.txt", editor="vim -u NONE", escape_shell=True)
++    assert commands == ["vim -u NONE 'a b.txt'"]
++
++    click.edit(filename="file.txt; rm -rf /", editor="vim", escape_shell=True)
++    assert commands[-1] == "vim 'file.txt; rm -rf /'"
++
++
++@pytest.mark.skipif(WIN, reason="POSIX shell behavior.")
++def test_edit_file_escape_shell_prevents_injection(tmp_path, monkeypatch):
++    monkeypatch.chdir(tmp_path)
++    filename = "file.txt$(touch pwned)"
++    (tmp_path / filename).touch()
++
++    click.edit(filename=filename, editor="true", escape_shell=True)
++    assert not (tmp_path / "pwned").exists()
++
++
+ @pytest.mark.parametrize(
+     ("prompt_required", "required", "args", "expect"),
+     [

@@ -1,0 +1,394 @@
+diff --git a/reports/api-extractor.md.api.md b/reports/api-extractor.md.api.md
+index 5eb98699..e32a686a 100644
+--- a/reports/api-extractor.md.api.md
++++ b/reports/api-extractor.md.api.md
+@@ -43,6 +43,7 @@ export type Control<TFieldValues extends FieldValues = FieldValues, TContext = a
+         mount: boolean;
+         action: boolean;
+         watch: boolean;
++        isDebouncingValues: boolean;
+     };
+     _reset: UseFormReset<TFieldValues>;
+     _options: UseFormProps<TFieldValues, TContext>;
+@@ -693,6 +694,7 @@ export type UseFormProps<TFieldValues extends FieldValues = FieldValues, TContex
+     progressive: boolean;
+     criteriaMode: CriteriaMode;
+     delayError: number;
++    debounceValuesMs: number;
+ }>;
+ 
+ // @public
+diff --git a/src/__tests__/useForm.test.tsx b/src/__tests__/useForm.test.tsx
+index ac26da8b..7cf9291b 100644
+--- a/src/__tests__/useForm.test.tsx
++++ b/src/__tests__/useForm.test.tsx
+@@ -2259,6 +2259,254 @@ describe('useForm', () => {
+     });
+   });
+ 
++  it('should debounce values update when debounceValuesMs is set', async () => {
++    type FormValues = {
++      test: string;
++    };
++
++    const App = ({ values }: { values: FormValues }) => {
++      const { register } = useForm<FormValues>({
++        values,
++        debounceValuesMs: 100,
++      });
++
++      return (
++        <form>
++          <input {...register('test')} />
++        </form>
++      );
++    };
++
++    const { rerender } = render(<App values={{ test: 'a' }} />);
++
++    expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual(
++      'a',
++    );
++
++    rerender(<App values={{ test: 'b' }} />);
++
++    expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual(
++      'a',
++    );
++
++    await act(async () => {
++      jest.advanceTimersByTime(100);
++    });
++
++    expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual(
++      'b',
++    );
++  });
++
++  it('should only apply the latest values when they update rapidly with debounceValuesMs', async () => {
++    type FormValues = {
++      test: string;
++    };
++
++    const App = ({ values }: { values: FormValues }) => {
++      const { register } = useForm<FormValues>({
++        values,
++        debounceValuesMs: 100,
++      });
++
++      return (
++        <form>
++          <input {...register('test')} />
++        </form>
++      );
++    };
++
++    const { rerender } = render(<App values={{ test: 'a' }} />);
++
++    rerender(<App values={{ test: 'b' }} />);
++    rerender(<App values={{ test: 'c' }} />);
++    rerender(<App values={{ test: 'd' }} />);
++
++    expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual(
++      'a',
++    );
++
++    await act(async () => {
++      jest.advanceTimersByTime(100);
++    });
++
++    expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual(
++      'd',
++    );
++  });
++
++  it('should update values immediately when debounceValuesMs is 0', async () => {
++    type FormValues = {
++      test: string;
++    };
++
++    const App = ({ values }: { values: FormValues }) => {
++      const { register } = useForm<FormValues>({
++        values,
++        debounceValuesMs: 0,
++      });
++
++      return (
++        <form>
++          <input {...register('test')} />
++        </form>
++      );
++    };
++
++    const { rerender } = render(<App values={{ test: 'a' }} />);
++
++    rerender(<App values={{ test: 'b' }} />);
++
++    expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual(
++      'b',
++    );
++  });
++
++  it('should toggle isDebouncingValues while debouncing values', async () => {
++    type FormValues = {
++      test: string;
++    };
++
++    let control: Control<FormValues> | undefined;
++
++    const App = ({ values }: { values: FormValues }) => {
++      const { register, control: formControl } = useForm<FormValues>({
++        values,
++        debounceValuesMs: 100,
++      });
++
++      control = formControl;
++
++      return (
++        <form>
++          <input {...register('test')} />
++        </form>
++      );
++    };
++
++    const { rerender } = render(<App values={{ test: 'a' }} />);
++
++    expect(control?._state.isDebouncingValues).toBeFalsy();
++
++    rerender(<App values={{ test: 'b' }} />);
++
++    expect(control?._state.isDebouncingValues).toBeTruthy();
++
++    await act(async () => {
++      jest.advanceTimersByTime(100);
++    });
++
++    expect(control?._state.isDebouncingValues).toBeFalsy();
++  });
++
++  it('should not restart the debounce when re-rendered with the same values', async () => {
++    type FormValues = {
++      test: string;
++    };
++
++    const App = ({ values }: { values: FormValues }) => {
++      const { register } = useForm<FormValues>({
++        values,
++        debounceValuesMs: 100,
++      });
++
++      return (
++        <form>
++          <input {...register('test')} />
++        </form>
++      );
++    };
++
++    const { rerender } = render(<App values={{ test: 'a' }} />);
++
++    rerender(<App values={{ test: 'b' }} />);
++
++    await act(async () => {
++      jest.advanceTimersByTime(50);
++    });
++
++    rerender(<App values={{ test: 'b' }} />);
++
++    await act(async () => {
++      jest.advanceTimersByTime(50);
++    });
++
++    expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual(
++      'b',
++    );
++  });
++
++  it('should cancel the pending debounce when values are removed', async () => {
++    type FormValues = {
++      test: string;
++    };
++
++    let control: Control<FormValues> | undefined;
++
++    const App = ({ values }: { values?: FormValues }) => {
++      const { register, control: formControl } = useForm<FormValues>({
++        values,
++        debounceValuesMs: 100,
++      });
++
++      control = formControl;
++
++      return (
++        <form>
++          <input {...register('test')} />
++        </form>
++      );
++    };
++
++    const { rerender } = render(<App values={{ test: 'a' }} />);
++
++    rerender(<App values={{ test: 'b' }} />);
++
++    expect(control?._state.isDebouncingValues).toBeTruthy();
++
++    rerender(<App />);
++
++    expect(control?._state.isDebouncingValues).toBeFalsy();
++
++    await act(async () => {
++      jest.advanceTimersByTime(100);
++    });
++
++    expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual(
++      'a',
++    );
++  });
++
++  it('should not reset values after unmount when debounceValuesMs is set', async () => {
++    type FormValues = {
++      test: string;
++    };
++
++    const App = ({ values }: { values: FormValues }) => {
++      const { register } = useForm<FormValues>({
++        values,
++        debounceValuesMs: 100,
++      });
++
++      return (
++        <form>
++          <input {...register('test')} />
++        </form>
++      );
++    };
++
++    const { rerender, unmount } = render(<App values={{ test: 'a' }} />);
++
++    rerender(<App values={{ test: 'b' }} />);
++    unmount();
++
++    await act(async () => {
++      jest.advanceTimersByTime(100);
++    });
++
++    expect(jest.getTimerCount()).toEqual(0);
++  });
++
+   it('should disable the entire form inputs', async () => {
+     function App() {
+       const { register } = useForm({
+diff --git a/src/logic/createFormControl.ts b/src/logic/createFormControl.ts
+index fb589b9a..f158fb64 100644
+--- a/src/logic/createFormControl.ts
++++ b/src/logic/createFormControl.ts
+@@ -129,6 +129,7 @@ export function createFormControl<
+     action: false,
+     mount: false,
+     watch: false,
++    isDebouncingValues: false,
+   };
+   let _names: Names = {
+     mount: new Set(),
+diff --git a/src/types/form.ts b/src/types/form.ts
+index c25c1387..68fdf58d 100644
+--- a/src/types/form.ts
++++ b/src/types/form.ts
+@@ -124,6 +124,7 @@ export type UseFormProps<
+   progressive: boolean;
+   criteriaMode: CriteriaMode;
+   delayError: number;
++  debounceValuesMs: number;
+ }>;
+ 
+ export type FieldNamesMarkedBoolean<TFieldValues extends FieldValues> = DeepMap<
+@@ -777,6 +778,7 @@ export type Control<
+     mount: boolean;
+     action: boolean;
+     watch: boolean;
++    isDebouncingValues: boolean;
+   };
+   _reset: UseFormReset<TFieldValues>;
+   _options: UseFormProps<TFieldValues, TContext>;
+diff --git a/src/useForm.ts b/src/useForm.ts
+index 27cc6f29..715eb86f 100644
+--- a/src/useForm.ts
++++ b/src/useForm.ts
+@@ -54,6 +54,11 @@ export function useForm<
+     UseFormReturn<TFieldValues, TContext, TTransformedValues> | undefined
+   >();
+   const _values = React.useRef<typeof props.values>();
++  const _isFirstValuesUpdate = React.useRef(true);
++  const _pendingValues = React.useRef<typeof props.values>();
++  const _debounceValuesTimeout = React.useRef<ReturnType<
++    typeof setTimeout
++  > | null>(null);
+   const [formState, updateFormState] = React.useState<FormState<TFieldValues>>({
+     isDirty: false,
+     isValidating: false,
+@@ -118,14 +123,62 @@ export function useForm<
+   }, [control, formState.isDirty]);
+ 
+   React.useEffect(() => {
++    const debounceMs = props.debounceValuesMs;
++    const isInitialValues = _isFirstValuesUpdate.current;
++
+     if (props.values && !deepEqual(props.values, _values.current)) {
+-      control._reset(props.values, control._options.resetOptions);
+-      _values.current = props.values;
+-      updateFormState((state) => ({ ...state }));
++      _isFirstValuesUpdate.current = false;
++
++      if (debounceMs && debounceMs > 0 && !isInitialValues) {
++        if (
++          _debounceValuesTimeout.current &&
++          deepEqual(props.values, _pendingValues.current)
++        ) {
++          return;
++        }
++
++        if (_debounceValuesTimeout.current) {
++          clearTimeout(_debounceValuesTimeout.current);
++        }
++
++        _pendingValues.current = props.values;
++        control._state.isDebouncingValues = true;
++
++        _debounceValuesTimeout.current = setTimeout(() => {
++          _debounceValuesTimeout.current = null;
++          _pendingValues.current = undefined;
++          control._state.isDebouncingValues = false;
++          control._reset(props.values, control._options.resetOptions);
++          _values.current = props.values;
++          updateFormState((state) => ({ ...state }));
++        }, debounceMs);
++      } else {
++        control._reset(props.values, control._options.resetOptions);
++        _values.current = props.values;
++        updateFormState((state) => ({ ...state }));
++      }
+     } else {
++      if (_debounceValuesTimeout.current) {
++        clearTimeout(_debounceValuesTimeout.current);
++        _debounceValuesTimeout.current = null;
++        _pendingValues.current = undefined;
++        control._state.isDebouncingValues = false;
++      }
++
+       control._resetDefaultValues();
+     }
+-  }, [props.values, control]);
++  }, [props.values, props.debounceValuesMs, control]);
++
++  React.useEffect(
++    () => () => {
++      if (_debounceValuesTimeout.current) {
++        clearTimeout(_debounceValuesTimeout.current);
++        _debounceValuesTimeout.current = null;
++      }
++      control._state.isDebouncingValues = false;
++    },
++    [control],
++  );
+ 
+   React.useEffect(() => {
+     if (props.errors) {

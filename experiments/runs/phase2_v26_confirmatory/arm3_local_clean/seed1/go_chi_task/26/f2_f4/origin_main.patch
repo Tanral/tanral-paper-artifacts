@@ -1,0 +1,361 @@
+diff --git a/metrics.go b/metrics.go
+new file mode 100644
+index 0000000..12d0eba
+--- /dev/null
++++ b/metrics.go
+@@ -0,0 +1,67 @@
++package chi
++
++import (
++	"context"
++	"net/http"
++	"time"
++)
++
++// MetricsCollector is the interface used by a Mux to report route hits.
++// Implementations receive the request context, the request itself and the
++// time it took to serve the matched route handler.
++type MetricsCollector interface {
++	RecordHit(ctx context.Context, r *http.Request, duration time.Duration)
++}
++
++// RouteMetric is a single route hit measurement. It carries the matched
++// route pattern, which is only available at the router level, along with the
++// request method, path, the time spent serving the handler and the URL
++// parameters captured while matching the route.
++type RouteMetric struct {
++	Pattern   string
++	Method    string
++	Path      string
++	Duration  time.Duration
++	URLParams map[string]string
++}
++
++// SimpleMetricsCollector is a lightweight MetricsCollector that builds a
++// RouteMetric for every hit and hands it to a callback function.
++type SimpleMetricsCollector struct {
++	// Callback is invoked with the RouteMetric of every recorded hit.
++	Callback func(RouteMetric)
++}
++
++// NewSimpleMetricsCollector returns a SimpleMetricsCollector that invokes
++// callback for every recorded route hit. A nil callback is allowed and makes
++// the collector a no-op.
++func NewSimpleMetricsCollector(callback func(RouteMetric)) *SimpleMetricsCollector {
++	return &SimpleMetricsCollector{Callback: callback}
++}
++
++// RecordHit implements MetricsCollector.
++func (c *SimpleMetricsCollector) RecordHit(ctx context.Context, r *http.Request, duration time.Duration) {
++	if c == nil || c.Callback == nil {
++		return
++	}
++
++	metric := RouteMetric{
++		Method:   r.Method,
++		Path:     r.URL.Path,
++		Duration: duration,
++	}
++
++	if rctx := RouteContext(ctx); rctx != nil {
++		metric.Pattern = rctx.RoutePattern()
++		if n := len(rctx.URLParams.Keys); n > 0 {
++			metric.URLParams = make(map[string]string, n)
++			for i, k := range rctx.URLParams.Keys {
++				if i < len(rctx.URLParams.Values) {
++					metric.URLParams[k] = rctx.URLParams.Values[i]
++				}
++			}
++		}
++	}
++
++	c.Callback(metric)
++}
+diff --git a/metrics_test.go b/metrics_test.go
+new file mode 100644
+index 0000000..6678c55
+--- /dev/null
++++ b/metrics_test.go
+@@ -0,0 +1,233 @@
++package chi
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"sync"
++	"testing"
++	"time"
++)
++
++func TestSimpleMetricsCollectorRecordHit(t *testing.T) {
++	var got []RouteMetric
++	collector := NewSimpleMetricsCollector(func(m RouteMetric) {
++		got = append(got, m)
++	})
++
++	rctx := NewRouteContext()
++	rctx.URLParams.Add("userID", "123")
++	rctx.RoutePatterns = []string{"/users/", "{userID}"}
++
++	r := httptest.NewRequest("GET", "/users/123", nil)
++	r = r.WithContext(context.WithValue(r.Context(), RouteCtxKey, rctx))
++
++	collector.RecordHit(r.Context(), r, 5*time.Millisecond)
++
++	if len(got) != 1 {
++		t.Fatalf("expected 1 metric, got %d", len(got))
++	}
++	m := got[0]
++	if m.Pattern != "/users/{userID}" {
++		t.Errorf("expected pattern '/users/{userID}', got '%s'", m.Pattern)
++	}
++	if m.Method != "GET" {
++		t.Errorf("expected method 'GET', got '%s'", m.Method)
++	}
++	if m.Path != "/users/123" {
++		t.Errorf("expected path '/users/123', got '%s'", m.Path)
++	}
++	if m.Duration != 5*time.Millisecond {
++		t.Errorf("expected duration 5ms, got %v", m.Duration)
++	}
++	if m.URLParams["userID"] != "123" {
++		t.Errorf("expected URL param userID=123, got %v", m.URLParams)
++	}
++}
++
++func TestSimpleMetricsCollectorNilCallback(t *testing.T) {
++	collector := NewSimpleMetricsCollector(nil)
++	r := httptest.NewRequest("GET", "/", nil)
++	collector.RecordHit(r.Context(), r, time.Millisecond)
++
++	var nilCollector *SimpleMetricsCollector
++	nilCollector.RecordHit(r.Context(), r, time.Millisecond)
++}
++
++func TestSimpleMetricsCollectorStructLiteral(t *testing.T) {
++	var got RouteMetric
++	collector := &SimpleMetricsCollector{Callback: func(m RouteMetric) { got = m }}
++
++	r := httptest.NewRequest("DELETE", "/things/9", nil)
++	collector.RecordHit(r.Context(), r, 2*time.Millisecond)
++
++	if got.Method != "DELETE" || got.Path != "/things/9" {
++		t.Fatalf("unexpected metric: %+v", got)
++	}
++	if got.Pattern != "" {
++		t.Errorf("expected empty pattern without a route context, got '%s'", got.Pattern)
++	}
++	if got.URLParams != nil {
++		t.Errorf("expected nil URLParams without a route context, got %v", got.URLParams)
++	}
++}
++
++func TestMuxMetricsCollector(t *testing.T) {
++	var mu sync.Mutex
++	var metrics []RouteMetric
++
++	mx := NewRouter()
++	mx.SetMetricsCollector(NewSimpleMetricsCollector(func(m RouteMetric) {
++		mu.Lock()
++		defer mu.Unlock()
++		metrics = append(metrics, m)
++	}))
++
++	mx.Get("/users/{userID}", func(w http.ResponseWriter, r *http.Request) {
++		w.WriteHeader(200)
++	})
++	mx.Post("/articles", func(w http.ResponseWriter, r *http.Request) {
++		w.WriteHeader(201)
++	})
++
++	ts := httptest.NewServer(mx)
++	defer ts.Close()
++
++	resp, err := http.Get(ts.URL + "/users/42")
++	if err != nil {
++		t.Fatal(err)
++	}
++	resp.Body.Close()
++
++	resp, err = http.Post(ts.URL+"/articles", "text/plain", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	resp.Body.Close()
++
++	mu.Lock()
++	defer mu.Unlock()
++
++	if len(metrics) != 2 {
++		t.Fatalf("expected 2 metrics, got %d: %+v", len(metrics), metrics)
++	}
++
++	byPattern := map[string]RouteMetric{}
++	for _, m := range metrics {
++		byPattern[m.Pattern] = m
++	}
++
++	userMetric, ok := byPattern["/users/{userID}"]
++	if !ok {
++		t.Fatalf("missing metric for '/users/{userID}': %+v", metrics)
++	}
++	if userMetric.Method != "GET" {
++		t.Errorf("expected GET, got %s", userMetric.Method)
++	}
++	if userMetric.Path != "/users/42" {
++		t.Errorf("expected path /users/42, got %s", userMetric.Path)
++	}
++	if userMetric.URLParams["userID"] != "42" {
++		t.Errorf("expected userID=42, got %v", userMetric.URLParams)
++	}
++	if userMetric.Duration <= 0 {
++		t.Errorf("expected positive duration, got %v", userMetric.Duration)
++	}
++
++	articleMetric, ok := byPattern["/articles"]
++	if !ok {
++		t.Fatalf("missing metric for '/articles': %+v", metrics)
++	}
++	if articleMetric.Method != "POST" {
++		t.Errorf("expected POST, got %s", articleMetric.Method)
++	}
++}
++
++func TestMuxMetricsCollectorNotConfigured(t *testing.T) {
++	mx := NewRouter()
++	mx.Get("/", func(w http.ResponseWriter, r *http.Request) {
++		w.WriteHeader(200)
++	})
++
++	ts := httptest.NewServer(mx)
++	defer ts.Close()
++
++	resp, err := http.Get(ts.URL + "/")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer resp.Body.Close()
++
++	if resp.StatusCode != 200 {
++		t.Fatalf("expected 200, got %d", resp.StatusCode)
++	}
++}
++
++func TestMuxMetricsCollectorSubRouter(t *testing.T) {
++	var mu sync.Mutex
++	var metrics []RouteMetric
++
++	mx := NewRouter()
++	mx.SetMetricsCollector(NewSimpleMetricsCollector(func(m RouteMetric) {
++		mu.Lock()
++		defer mu.Unlock()
++		metrics = append(metrics, m)
++	}))
++
++	mx.Route("/api", func(r Router) {
++		r.Get("/items/{itemID}", func(w http.ResponseWriter, r *http.Request) {
++			w.WriteHeader(200)
++		})
++	})
++
++	ts := httptest.NewServer(mx)
++	defer ts.Close()
++
++	resp, err := http.Get(ts.URL + "/api/items/7")
++	if err != nil {
++		t.Fatal(err)
++	}
++	resp.Body.Close()
++
++	mu.Lock()
++	defer mu.Unlock()
++
++	if len(metrics) != 1 {
++		t.Fatalf("expected 1 metric, got %d: %+v", len(metrics), metrics)
++	}
++	if metrics[0].Pattern != "/api/items/{itemID}" {
++		t.Errorf("expected pattern '/api/items/{itemID}', got '%s'", metrics[0].Pattern)
++	}
++	if metrics[0].URLParams["itemID"] != "7" {
++		t.Errorf("expected itemID=7, got %v", metrics[0].URLParams)
++	}
++}
++
++func TestMuxMetricsCollectorNotFound(t *testing.T) {
++	var mu sync.Mutex
++	var metrics []RouteMetric
++
++	mx := NewRouter()
++	mx.SetMetricsCollector(NewSimpleMetricsCollector(func(m RouteMetric) {
++		mu.Lock()
++		defer mu.Unlock()
++		metrics = append(metrics, m)
++	}))
++	mx.Get("/exists", func(w http.ResponseWriter, r *http.Request) {})
++
++	ts := httptest.NewServer(mx)
++	defer ts.Close()
++
++	resp, err := http.Get(ts.URL + "/missing")
++	if err != nil {
++		t.Fatal(err)
++	}
++	resp.Body.Close()
++
++	mu.Lock()
++	defer mu.Unlock()
++
++	if len(metrics) != 0 {
++		t.Fatalf("expected no metrics for unmatched route, got %+v", metrics)
++	}
++}
+diff --git a/mux.go b/mux.go
+index 56fa4d2..0d1cadc 100644
+--- a/mux.go
++++ b/mux.go
+@@ -6,6 +6,7 @@ import (
+ 	"net/http"
+ 	"strings"
+ 	"sync"
++	"time"
+ )
+ 
+ var _ Router = &Mux{}
+@@ -42,6 +43,9 @@ type Mux struct {
+ 	// The middleware stack
+ 	middlewares []func(http.Handler) http.Handler
+ 
++	// Optional collector notified of every matched route hit
++	metricsCollector MetricsCollector
++
+ 	// Controls the behaviour of middleware chain generation when a mux
+ 	// is registered as an inline group inside another mux.
+ 	inline bool
+@@ -358,6 +362,13 @@ func (mx *Mux) Middlewares() Middlewares {
+ 	return mx.middlewares
+ }
+ 
++// SetMetricsCollector configures the collector that is notified of every
++// matched route hit, along with the time it took to serve the route handler.
++// Passing nil disables metrics collection.
++func (mx *Mux) SetMetricsCollector(collector MetricsCollector) {
++	mx.metricsCollector = collector
++}
++
+ // Match searches the routing tree for a handler that matches the method/path.
+ // It's similar to routing a http request, but without executing the handler
+ // thereafter.
+@@ -454,6 +465,12 @@ func (mx *Mux) routeHTTP(w http.ResponseWriter, r *http.Request) {
+ 
+ 	// Find the route
+ 	if _, _, h := mx.tree.FindRoute(rctx, method, routePath); h != nil {
++		if mx.metricsCollector != nil {
++			start := time.Now()
++			h.ServeHTTP(w, r)
++			mx.metricsCollector.RecordHit(r.Context(), r, time.Since(start))
++			return
++		}
+ 		h.ServeHTTP(w, r)
+ 		return
+ 	}

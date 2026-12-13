@@ -1,0 +1,308 @@
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..a15701b 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -1193,7 +1193,18 @@ class Command:
+         parser = self.make_parser(ctx)
+         opts, args, param_order = parser.parse_args(args=args)
+ 
+-        for param in iter_params_for_processing(param_order, self.get_params(ctx)):
++        params = iter_params_for_processing(param_order, self.get_params(ctx))
++        dynamic_params: list[Parameter] = []
++
++        for param in params:
++            if param._dynamic_default is not None:
++                # Dynamic defaults depend on the final values of other
++                # parameters, so defer them until everything else is done.
++                dynamic_params.append(param)
++            else:
++                value, args = param.handle_parse_result(ctx, opts, args)
++
++        for param in dynamic_params:
+             value, args = param.handle_parse_result(ctx, opts, args)
+ 
+         if args and not ctx.allow_extra_args and not ctx.resilient_parsing:
+@@ -2114,6 +2125,7 @@ class Parameter:
+         self.multiple = multiple
+         self.expose_value = expose_value
+         self.default = default
++        self._dynamic_default: dict[str, dict[str, t.Any]] | None = None
+         self.is_eager = is_eager
+         self.metavar = metavar
+         self.envvar = envvar
+@@ -2127,8 +2139,12 @@ class Parameter:
+                     f" type {self.type!r}, but it was {nargs}."
+                 )
+ 
+-            # Skip no default or callable default.
+-            check_default = default if not callable(default) else None
++            # Skip no default, callable default, or dynamic default.
++            check_default = (
++                default
++                if not callable(default) and not isinstance(default, dict)
++                else None
++            )
+ 
+             if check_default is not None:
+                 if multiple:
+@@ -2257,11 +2273,46 @@ class Parameter:
+         if value is None:
+             value = self.default
+ 
++        if self._dynamic_default is not None and value is self._dynamic_default:
++            return None
++
+         if call and callable(value):
+             value = value()
+ 
+         return value
+ 
++    def resolve_dynamic_default(self, ctx: Context) -> t.Any | None:
++        """Resolve a dynamic default based on the values of other options.
++
++        The mapping keys are option names such as ``"--protocol"``. The
++        value of each referenced option is converted to a string and looked
++        up in the corresponding mapping. Later entries take precedence over
++        earlier ones. If nothing matches, ``None`` is returned.
++        """
++        if self._dynamic_default is None:
++            return None
++
++        resolved: t.Any | None = None
++
++        for opt, mapping in self._dynamic_default.items():
++            name = opt
++
++            if name not in ctx.params:
++                for param in ctx.command.params:
++                    if opt in param.opts or opt in param.secondary_opts:
++                        name = param.name  # type: ignore[assignment]
++                        break
++
++            if name not in ctx.params:
++                continue
++
++            key = str(ctx.params[name])
++
++            if key in mapping:
++                resolved = mapping[key]
++
++        return resolved
++
+     def add_to_parser(self, parser: _OptionParser, ctx: Context) -> None:
+         raise NotImplementedError()
+ 
+@@ -2388,6 +2439,9 @@ class Parameter:
+         with augment_usage_errors(ctx, param=self):
+             value, source = self.consume_value(ctx, opts)
+ 
++            if source is ParameterSource.DEFAULT and self._dynamic_default is not None:
++                value = self.resolve_dynamic_default(ctx)
++
+             if (
+                 self.deprecated
+                 and value is not None
+@@ -2559,6 +2613,16 @@ class Option(Parameter):
+             param_decls, type=type, multiple=multiple, deprecated=deprecated, **attrs
+         )
+ 
++        if isinstance(self.default, dict):
++            for key, value in self.default.items():
++                if not isinstance(key, str):
++                    raise TypeError("Dynamic default keys must be strings")
++
++                if not isinstance(value, dict):
++                    raise TypeError("Dynamic default values must be dictionaries")
++
++            self._dynamic_default = self.default
++
+         if prompt is True:
+             if self.name is None:
+                 raise TypeError("'name' is required with 'prompt=True'.")
+@@ -2861,9 +2925,14 @@ class Option(Parameter):
+         elif ctx.show_default is not None:
+             show_default = ctx.show_default
+ 
+-        if show_default_is_str or (show_default and (default_value is not None)):
++        if show_default_is_str or (
++            show_default
++            and (default_value is not None or self._dynamic_default is not None)
++        ):
+             if show_default_is_str:
+                 default_string = f"({self.show_default})"
++            elif self._dynamic_default is not None:
++                default_string = _("(dynamic)")
+             elif isinstance(default_value, (list, tuple)):
+                 default_string = ", ".join(str(d) for d in default_value)
+             elif inspect.isfunction(default_value):
+diff --git a/src/click/types.py b/src/click/types.py
+index 684cb3b..4bb2548 100644
+--- a/src/click/types.py
++++ b/src/click/types.py
+@@ -1073,21 +1073,33 @@ def convert_type(ty: t.Any | None, default: t.Any | None = None) -> ParamType:
+     guessed_type = False
+ 
+     if ty is None and default is not None:
+-        if isinstance(default, (tuple, list)):
+-            # If the default is empty, ty will remain None and will
+-            # return STRING.
+-            if default:
+-                item = default[0]
+-
+-                # A tuple of tuples needs to detect the inner types.
+-                # Can't call convert recursively because that would
+-                # incorrectly unwind the tuple to a single type.
+-                if isinstance(item, (tuple, list)):
+-                    ty = tuple(map(type, item))
+-                else:
+-                    ty = type(item)
+-        else:
+-            ty = type(default)
++        if isinstance(default, dict):
++            # A dictionary default is a dynamic default specification. Infer
++            # the type from the first mapped value instead of the mapping
++            # itself.
++            for mapping in default.values():
++                if isinstance(mapping, dict) and mapping:
++                    default = next(iter(mapping.values()))
++                    break
++            else:
++                default = None
++
++        if default is not None:
++            if isinstance(default, (tuple, list)):
++                # If the default is empty, ty will remain None and will
++                # return STRING.
++                if default:
++                    item = default[0]
++
++                    # A tuple of tuples needs to detect the inner types.
++                    # Can't call convert recursively because that would
++                    # incorrectly unwind the tuple to a single type.
++                    if isinstance(item, (tuple, list)):
++                        ty = tuple(map(type, item))
++                    else:
++                        ty = type(item)
++            else:
++                ty = type(default)
+ 
+         guessed_type = True
+ 
+diff --git a/tests/test_options.py b/tests/test_options.py
+index 5c30418..3429d64 100644
+--- a/tests/test_options.py
++++ b/tests/test_options.py
+@@ -1139,3 +1139,113 @@ def test_duplicate_names_warning(runner, opts_one, opts_two):
+ 
+     with pytest.warns(UserWarning):
+         runner.invoke(cli, [])
++
++
++def test_dynamic_default_basic(runner):
++    @click.command()
++    @click.option("--protocol", type=click.Choice(["http", "https"]), default="http")
++    @click.option("--port", default={"--protocol": {"http": 80, "https": 443}})
++    def serve(protocol, port):
++        click.echo(f"{protocol}://localhost:{port}")
++
++    result = runner.invoke(serve, [])
++    assert result.exit_code == 0
++    assert result.output == "http://localhost:80\n"
++
++    result = runner.invoke(serve, ["--protocol", "https"])
++    assert result.exit_code == 0
++    assert result.output == "https://localhost:443\n"
++
++
++def test_dynamic_default_explicit_value_wins(runner):
++    @click.command()
++    @click.option("--protocol", default="http")
++    @click.option("--port", default={"--protocol": {"http": 80, "https": 443}})
++    def serve(protocol, port):
++        click.echo(f"{protocol}://localhost:{port}")
++
++    result = runner.invoke(serve, ["--protocol", "https", "--port", "8080"])
++    assert result.exit_code == 0
++    assert result.output == "https://localhost:8080\n"
++
++
++def test_dynamic_default_multiple_dependencies(runner):
++    @click.command()
++    @click.option("--env", type=click.Choice(["dev", "staging", "prod"]), default="dev")
++    @click.option("--debug", is_flag=True)
++    @click.option(
++        "--log-level",
++        default={
++            "--env": {"dev": "DEBUG", "staging": "INFO", "prod": "ERROR"},
++            "--debug": {"True": "DEBUG"},
++        },
++    )
++    def deploy(env, debug, log_level):
++        click.echo(f"{env} {log_level} {debug}")
++
++    result = runner.invoke(deploy, [])
++    assert result.output == "dev DEBUG False\n"
++
++    result = runner.invoke(deploy, ["--env", "prod"])
++    assert result.output == "prod ERROR False\n"
++
++    # Later entries take precedence.
++    result = runner.invoke(deploy, ["--env", "prod", "--debug"])
++    assert result.output == "prod DEBUG True\n"
++
++
++def test_dynamic_default_no_match(runner):
++    @click.command()
++    @click.option("--env", default="other")
++    @click.option("--log-level", default={"--env": {"dev": "DEBUG"}})
++    def cmd(env, log_level):
++        click.echo(repr(log_level))
++
++    result = runner.invoke(cmd, [])
++    assert result.exit_code == 0
++    assert result.output == "None\n"
++
++
++def test_dynamic_default_envvar(runner):
++    @click.command()
++    @click.option("--protocol", envvar="PROTOCOL", default="http")
++    @click.option("--port", default={"--protocol": {"http": 80, "https": 443}})
++    def server(protocol, port):
++        click.echo(f"{protocol}://localhost:{port}")
++
++    result = runner.invoke(server, [], env={"PROTOCOL": "https"})
++    assert result.exit_code == 0
++    assert result.output == "https://localhost:443\n"
++
++
++def test_dynamic_default_help(runner):
++    @click.command()
++    @click.option("--protocol", default="http")
++    @click.option(
++        "--port",
++        default={"--protocol": {"http": 80, "https": 443}},
++        show_default=True,
++    )
++    def serve(protocol, port):
++        pass
++
++    result = runner.invoke(serve, ["--help"])
++    assert result.exit_code == 0
++    assert "[default: (dynamic)]" in result.output
++
++
++def test_dynamic_default_type_inference():
++    opt = click.Option(["--port"], default={"--protocol": {"http": 80}})
++    assert opt.type is click.INT
++
++
++def test_dynamic_default_invalid_key():
++    with pytest.raises(TypeError, match="Dynamic default keys must be strings"):
++        click.Option(["--port"], default={1: {"http": 80}})
++
++
++def test_dynamic_default_invalid_value():
++    with pytest.raises(
++        TypeError, match="Dynamic default values must be dictionaries"
++    ):
++        click.Option(["--port"], default={"--protocol": 80})

@@ -1,0 +1,682 @@
+diff --git a/outlines/backends/xgrammar.py b/outlines/backends/xgrammar.py
+index fcb1672d..02da54a4 100644
+--- a/outlines/backends/xgrammar.py
++++ b/outlines/backends/xgrammar.py
+@@ -1,6 +1,9 @@
+ """Backend class for XGrammar."""
+ 
+-from typing import TYPE_CHECKING
++import logging
++import sys
++import threading
++from typing import TYPE_CHECKING, Dict, List, Optional
+ 
+ from outlines.backends.base import BaseBackend
+ from outlines.models import SteerableModel
+@@ -9,10 +12,16 @@ from outlines.processors.base_logits_processor import (
+     OutlinesLogitsProcessor,
+     TensorType
+ )
++from outlines.processors.tensor_adapters import TensorAdapter
+ 
+ if TYPE_CHECKING:
+     from xgrammar.contrib.hf import LogitsProcessor
+ 
++logger = logging.getLogger(__name__)
++
++# Number of `process_logits` calls between two memory usage log messages.
++MEMORY_LOG_INTERVAL = 10
++
+ 
+ class XGrammarLogitsProcessor(OutlinesLogitsProcessor):
+     """Logits processor for XGrammar.
+@@ -22,12 +31,28 @@ class XGrammarLogitsProcessor(OutlinesLogitsProcessor):
+ 
+     """
+ 
+-    def __init__(self, compiled_grammar: str):
++    def __init__(
++        self,
++        compiled_grammar: str,
++        tensor_library_name: str = "torch",
++        custom_adapter: Optional[TensorAdapter] = None,
++        track_memory_usage: bool = False,
++    ):
+         """
+         Parameters
+         ----------
+         compiled_grammar: str
+             The compiled grammar to use to create the logits processor.
++        tensor_library_name: str
++            The name of the tensor library to use. Can be "torch", "mlx",
++            "numpy", "jax", "tensorflow" or "custom". Defaults to "torch".
++        custom_adapter: Optional[TensorAdapter]
++            The custom tensor adapter to use when `tensor_library_name` is
++            "custom". Must be `None` otherwise.
++        track_memory_usage: bool
++            Whether to monitor the memory usage of the process while the
++            logits are processed. Defaults to `False`, in which case memory
++            tracking is completely disabled and has no performance impact.
+ 
+         """
+         import xgrammar as xgr
+@@ -35,19 +60,120 @@ class XGrammarLogitsProcessor(OutlinesLogitsProcessor):
+         self.xgr = xgr
+         self.compiled_grammar = compiled_grammar
+         self.xgrammar_logits_processor = None
+-        super().__init__("torch")
++        self.track_memory_usage = track_memory_usage
++        self._memory_lock = threading.Lock()
++        self._memory_stats = self._empty_memory_stats()
++        super().__init__(tensor_library_name, custom_adapter)
++
++    @staticmethod
++    def _empty_memory_stats() -> Dict[str, object]:
++        """Return a fresh, empty memory statistics dictionary."""
++        return {
++            "peak_memory_mb": 0.0,
++            "total_calls": 0,
++            "avg_memory_per_call_mb": 0.0,
++            "memory_history": [],
++        }
++
++    def _get_memory_usage(self) -> float:
++        """Return the current memory usage of the process, in megabytes.
++
++        `psutil` is used when available, otherwise the standard library
++        `resource` module is used. Any failure is swallowed and `0.0` is
++        returned so that memory monitoring can never break generation.
++
++        """
++        try:
++            import psutil
++
++            return psutil.Process().memory_info().rss / (1024 * 1024)
++        except Exception:
++            pass
++
++        try:
++            import resource
++
++            usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
++            # `ru_maxrss` is expressed in bytes on macOS and in kilobytes
++            # on every other platform.
++            if sys.platform == "darwin":
++                return usage / (1024 * 1024)
++            return usage / 1024
++        except Exception:
++            return 0.0
++
++    def _update_memory_stats(self, memory_mb: float) -> None:
++        """Add a memory measurement to the running statistics."""
++        with self._memory_lock:
++            history: List[float] = self._memory_stats["memory_history"]  # type: ignore[assignment]
++            history.append(memory_mb)
++            self._memory_stats["total_calls"] = len(history)
++            self._memory_stats["peak_memory_mb"] = max(
++                self._memory_stats["peak_memory_mb"],  # type: ignore[type-var]
++                memory_mb,
++            )
++            self._memory_stats["avg_memory_per_call_mb"] = (
++                sum(history) / len(history)
++            )
++
++    def get_memory_stats(self) -> Dict[str, object]:
++        """Return the memory usage statistics collected so far.
++
++        Returns
++        -------
++        dict
++            A dictionary with the `peak_memory_mb`, `total_calls`,
++            `avg_memory_per_call_mb` and `memory_history` keys. When memory
++            tracking is disabled the statistics are empty.
++
++        """
++        with self._memory_lock:
++            return {
++                "peak_memory_mb": self._memory_stats["peak_memory_mb"],
++                "total_calls": self._memory_stats["total_calls"],
++                "avg_memory_per_call_mb": self._memory_stats[
++                    "avg_memory_per_call_mb"
++                ],
++                "memory_history": list(
++                    self._memory_stats["memory_history"]  # type: ignore[arg-type]
++                ),
++            }
+ 
+     def reset(self):
+         """Reset the logits processor for a new generation."""
+         self.xgrammar_logits_processor = None
++        if self.track_memory_usage:
++            with self._memory_lock:
++                self._memory_stats = self._empty_memory_stats()
+ 
+     def process_logits(self, input_ids: TensorType, logits: TensorType) -> TensorType:
+         """Bias the logits."""
++        memory_before = (
++            self._get_memory_usage() if self.track_memory_usage else 0.0
++        )
++
+         if self.xgrammar_logits_processor is None:
+             self.xgrammar_logits_processor = self.xgr.contrib.hf.LogitsProcessor(
+                 self.compiled_grammar
+             )
+-        return self.xgrammar_logits_processor(input_ids, logits) # type: ignore
++        processed_logits = self.xgrammar_logits_processor(input_ids, logits) # type: ignore
++
++        if self.track_memory_usage:
++            memory_after = self._get_memory_usage()
++            self._update_memory_stats(memory_after)
++            total_calls = self._memory_stats["total_calls"]
++            if total_calls % MEMORY_LOG_INTERVAL == 0:
++                logger.info(
++                    "XGrammar memory usage: %.2f MB (delta %.2f MB, "
++                    "peak %.2f MB, avg %.2f MB over %d calls)",
++                    memory_after,
++                    memory_after - memory_before,
++                    self._memory_stats["peak_memory_mb"],
++                    self._memory_stats["avg_memory_per_call_mb"],
++                    total_calls,
++                )
++
++        return processed_logits
+ 
+ 
+ class XGrammarBackend(BaseBackend):
+@@ -79,7 +205,11 @@ class XGrammarBackend(BaseBackend):
+         self.grammar_compiler = xgr.GrammarCompiler(tokenizer_info)
+ 
+     def get_json_schema_logits_processor(
+-        self, json_schema: str
++        self,
++        json_schema: str,
++        tensor_library_name: str = "torch",
++        custom_adapter: Optional[TensorAdapter] = None,
++        track_memory_usage: bool = False,
+     ) -> "LogitsProcessor":
+         """Create a logits processor from a JSON schema.
+ 
+@@ -87,6 +217,14 @@ class XGrammarBackend(BaseBackend):
+         ----------
+         json_schema: str
+             The JSON schema to create a logits processor from.
++        tensor_library_name: str
++            The name of the tensor library to use. Defaults to "torch".
++        custom_adapter: Optional[TensorAdapter]
++            The custom tensor adapter to use when `tensor_library_name` is
++            "custom".
++        track_memory_usage: bool
++            Whether to monitor the memory usage of the logits processor.
++            Defaults to `False`.
+ 
+         Returns
+         -------
+@@ -97,15 +235,34 @@ class XGrammarBackend(BaseBackend):
+         compiled_grammar = self.grammar_compiler.compile_json_schema(
+             json_schema
+         )
+-        return XGrammarLogitsProcessor(compiled_grammar)
++        return XGrammarLogitsProcessor(
++            compiled_grammar,
++            tensor_library_name,
++            custom_adapter,
++            track_memory_usage,
++        )
+ 
+-    def get_regex_logits_processor(self, regex: str) -> "LogitsProcessor":
++    def get_regex_logits_processor(
++        self,
++        regex: str,
++        tensor_library_name: str = "torch",
++        custom_adapter: Optional[TensorAdapter] = None,
++        track_memory_usage: bool = False,
++    ) -> "LogitsProcessor":
+         """Create a logits processor from a regex.
+ 
+         Parameters
+         ----------
+         regex: str
+             The regex to create a logits processor from.
++        tensor_library_name: str
++            The name of the tensor library to use. Defaults to "torch".
++        custom_adapter: Optional[TensorAdapter]
++            The custom tensor adapter to use when `tensor_library_name` is
++            "custom".
++        track_memory_usage: bool
++            Whether to monitor the memory usage of the logits processor.
++            Defaults to `False`.
+ 
+         Returns
+         -------
+@@ -114,15 +271,34 @@ class XGrammarBackend(BaseBackend):
+ 
+         """
+         compiled_grammar = self.grammar_compiler.compile_regex(regex)
+-        return XGrammarLogitsProcessor(compiled_grammar)
++        return XGrammarLogitsProcessor(
++            compiled_grammar,
++            tensor_library_name,
++            custom_adapter,
++            track_memory_usage,
++        )
+ 
+-    def get_cfg_logits_processor(self, grammar: str) -> "LogitsProcessor":
++    def get_cfg_logits_processor(
++        self,
++        grammar: str,
++        tensor_library_name: str = "torch",
++        custom_adapter: Optional[TensorAdapter] = None,
++        track_memory_usage: bool = False,
++    ) -> "LogitsProcessor":
+         """Create a logits processor from a context-free grammar.
+ 
+         Parameters
+         ----------
+         grammar: str
+             The context-free grammar to create a logits processor from.
++        tensor_library_name: str
++            The name of the tensor library to use. Defaults to "torch".
++        custom_adapter: Optional[TensorAdapter]
++            The custom tensor adapter to use when `tensor_library_name` is
++            "custom".
++        track_memory_usage: bool
++            Whether to monitor the memory usage of the logits processor.
++            Defaults to `False`.
+ 
+         Returns
+         -------
+@@ -131,4 +307,9 @@ class XGrammarBackend(BaseBackend):
+ 
+         """
+         compiled_grammar = self.grammar_compiler.compile_grammar(grammar)
+-        return XGrammarLogitsProcessor(compiled_grammar)
++        return XGrammarLogitsProcessor(
++            compiled_grammar,
++            tensor_library_name,
++            custom_adapter,
++            track_memory_usage,
++        )
+diff --git a/outlines/processors/base_logits_processor.py b/outlines/processors/base_logits_processor.py
+index 9b4e4fe5..23448e01 100644
+--- a/outlines/processors/base_logits_processor.py
++++ b/outlines/processors/base_logits_processor.py
+@@ -1,9 +1,10 @@
+ """Base class for logits processors."""
+ 
+ from abc import abstractmethod
+-from typing import TypeVar
++from typing import Optional, TypeVar
+ 
+ from outlines.processors.tensor_adapters import (
++    TensorAdapter,
+     TensorAdapterImplementation,
+     tensor_adapters,
+ )
+@@ -22,15 +23,31 @@ class OutlinesLogitsProcessor:
+     """
+     tensor_adapter: TensorAdapterImplementation
+ 
+-    def __init__(self, tensor_library_name: str):
++    def __init__(
++        self,
++        tensor_library_name: str,
++        custom_adapter: Optional[TensorAdapter] = None,
++    ):
+         """
+         Parameters
+         ----------
+         tensor_library_name
+             The name of the library to use to manipulate tensors. Possible
+-            values are "jax", "mlx", "numpy", "tensorflow" and "torch". You
+-            must choose the library that your model is using.
++            values are "jax", "mlx", "numpy", "tensorflow", "torch" and
++            "custom". You must choose the library that your model is using.
++        custom_adapter
++            The custom tensor adapter to use when `tensor_library_name` is
++            "custom". It must be `None` otherwise.
+         """
++        if tensor_library_name == "custom":
++            if custom_adapter is None:
++                raise ValueError("custom_adapter must be provided")
++            self.tensor_adapter = custom_adapter
++            return
++
++        if custom_adapter is not None:
++            raise ValueError("custom_adapter should only be provided")
++
+         # Temporary fix as torch raises a warning that can cause can an error
+         # with python 3.12.
+         if tensor_library_name == "torch":
+diff --git a/outlines/processors/tensor_adapters/__init__.py b/outlines/processors/tensor_adapters/__init__.py
+index 8e3afe7f..58db8e5d 100644
+--- a/outlines/processors/tensor_adapters/__init__.py
++++ b/outlines/processors/tensor_adapters/__init__.py
+@@ -2,6 +2,7 @@
+ 
+ from typing import Union
+ 
++from .base import TensorAdapter
+ from .jax import JAXTensorAdapter
+ from .mlx import MLXTensorAdapter
+ from .numpy import NumpyTensorAdapter
+@@ -18,6 +19,7 @@ tensor_adapters = {
+ }
+ 
+ TensorAdapterImplementation = Union[
++    TensorAdapter,
+     JAXTensorAdapter,
+     MLXTensorAdapter,
+     NumpyTensorAdapter,
+diff --git a/tests/backends/test_xgrammar.py b/tests/backends/test_xgrammar.py
+index 1133b9f0..3621d347 100644
+--- a/tests/backends/test_xgrammar.py
++++ b/tests/backends/test_xgrammar.py
+@@ -5,6 +5,7 @@ import transformers
+ from xgrammar import GrammarCompiler
+ 
+ from outlines.backends.xgrammar import XGrammarLogitsProcessor
++from outlines.processors.tensor_adapters import TensorAdapter, TorchTensorAdapter
+ 
+ import outlines
+ from outlines.backends.xgrammar import XGrammarBackend
+@@ -93,3 +94,270 @@ def test_xgrammar_backend_invalid_model(model_llamacpp):
+         match="The xgrammar backend only supports Transformers models",
+     ):
+         XGrammarBackend(model_llamacpp)
++
++
++class CustomTensorAdapter(TensorAdapter):
++    """Custom tensor adapter used to test custom tensor library support."""
++
++    library_name = "custom"
++
++    def __init__(self):
++        self._adapter = TorchTensorAdapter()
++
++    def shape(self, tensor):
++        return self._adapter.shape(tensor)
++
++    def unsqueeze(self, tensor):
++        return self._adapter.unsqueeze(tensor)
++
++    def squeeze(self, tensor):
++        return self._adapter.squeeze(tensor)
++
++    def to_list(self, tensor):
++        return self._adapter.to_list(tensor)
++
++    def to_scalar(self, tensor):
++        return self._adapter.to_scalar(tensor)
++
++    def full_like(self, tensor, fill_value):
++        return self._adapter.full_like(tensor, fill_value)
++
++    def concatenate(self, tensors):
++        return self._adapter.concatenate(tensors)
++
++    def get_device(self, tensor):
++        return self._adapter.get_device(tensor)
++
++    def to_device(self, tensor, device):
++        return self._adapter.to_device(tensor, device)
++
++    def boolean_ones_like(self, tensor):
++        return self._adapter.boolean_ones_like(tensor)
++
++    def apply_mask(self, tensor, mask, value):
++        return self._adapter.apply_mask(tensor, mask, value)
++
++    def argsort_descending(self, tensor):
++        return self._adapter.argsort_descending(tensor)
++
++
++def test_xgrammar_logits_processor_custom_adapter():
++    adapter = CustomTensorAdapter()
++    processor = XGrammarLogitsProcessor("grammar", "custom", adapter)
++    assert processor.tensor_adapter is adapter
++
++    with pytest.raises(ValueError, match="custom_adapter must be provided"):
++        XGrammarLogitsProcessor("grammar", "custom")
++
++    with pytest.raises(
++        ValueError, match="custom_adapter should only be provided"
++    ):
++        XGrammarLogitsProcessor("grammar", "torch", adapter)
++
++
++def test_xgrammar_backend_custom_adapter(
++    model_transformers, json_schema, regex, cfg
++):
++    backend = XGrammarBackend(model_transformers)
++    adapter = CustomTensorAdapter()
++
++    processor = backend.get_json_schema_logits_processor(
++        json_schema, "custom", adapter
++    )
++    assert processor.tensor_adapter is adapter
++
++    processor = backend.get_regex_logits_processor(regex, "custom", adapter)
++    assert processor.tensor_adapter is adapter
++
++    processor = backend.get_cfg_logits_processor(cfg, "custom", adapter)
++    assert processor.tensor_adapter is adapter
++
++    with pytest.raises(ValueError, match="custom_adapter must be provided"):
++        backend.get_json_schema_logits_processor(json_schema, "custom")
++
++    with pytest.raises(
++        ValueError, match="custom_adapter should only be provided"
++    ):
++        backend.get_regex_logits_processor(regex, "torch", adapter)
++
++
++@pytest.fixture
++def local_grammar_compiler():
++    """A grammar compiler built from a small in-memory vocabulary."""
++    import xgrammar as xgr
++
++    vocab = [
++        b"a", b"b", b"c", b"yes", b"no", b"{", b"}", b'"', b"0", b"1",
++        b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9", b"name", b"age",
++        b":", b",", b" ",
++    ]
++    tokenizer_info = xgr.TokenizerInfo(vocab, vocab_size=len(vocab))
++    return xgr.GrammarCompiler(tokenizer_info)
++
++
++def _run_processor(processor, vocab_size=23, steps=1):
++    import torch
++
++    input_ids = torch.tensor([[0]])
++    logits = torch.zeros(1, vocab_size)
++    for _ in range(steps):
++        logits = processor(input_ids, logits)
++    return logits
++
++
++def test_xgrammar_logits_processor_memory_tracking_disabled(
++    local_grammar_compiler,
++):
++    compiled_grammar = local_grammar_compiler.compile_regex("a*")
++    processor = XGrammarLogitsProcessor(compiled_grammar)
++    assert processor.track_memory_usage is False
++
++    _run_processor(processor, steps=3)
++
++    stats = processor.get_memory_stats()
++    assert stats == {
++        "peak_memory_mb": 0.0,
++        "total_calls": 0,
++        "avg_memory_per_call_mb": 0.0,
++        "memory_history": [],
++    }
++
++
++def test_xgrammar_logits_processor_memory_tracking_enabled(
++    local_grammar_compiler,
++):
++    compiled_grammar = local_grammar_compiler.compile_regex("a*")
++    processor = XGrammarLogitsProcessor(
++        compiled_grammar, track_memory_usage=True
++    )
++    assert processor.track_memory_usage is True
++
++    _run_processor(processor, steps=3)
++
++    stats = processor.get_memory_stats()
++    assert stats["total_calls"] == 3
++    assert len(stats["memory_history"]) == 3
++    assert all(memory > 0 for memory in stats["memory_history"])
++    assert stats["peak_memory_mb"] == max(stats["memory_history"])
++    assert stats["avg_memory_per_call_mb"] == pytest.approx(
++        sum(stats["memory_history"]) / 3
++    )
++
++
++def test_xgrammar_logits_processor_memory_stats_reset(
++    local_grammar_compiler,
++):
++    compiled_grammar = local_grammar_compiler.compile_regex("a*")
++    processor = XGrammarLogitsProcessor(
++        compiled_grammar, track_memory_usage=True
++    )
++    _run_processor(processor, steps=2)
++    assert processor.get_memory_stats()["total_calls"] == 2
++
++    processor.reset()
++
++    assert processor.get_memory_stats() == {
++        "peak_memory_mb": 0.0,
++        "total_calls": 0,
++        "avg_memory_per_call_mb": 0.0,
++        "memory_history": [],
++    }
++    assert processor.xgrammar_logits_processor is None
++
++
++def test_xgrammar_logits_processor_reset_without_tracking(
++    local_grammar_compiler,
++):
++    compiled_grammar = local_grammar_compiler.compile_regex("a*")
++    processor = XGrammarLogitsProcessor(compiled_grammar)
++    _run_processor(processor)
++    processor.reset()
++    assert processor.xgrammar_logits_processor is None
++    assert processor.get_memory_stats()["total_calls"] == 0
++
++
++def test_xgrammar_logits_processor_memory_logging(
++    local_grammar_compiler, caplog
++):
++    compiled_grammar = local_grammar_compiler.compile_regex("a*")
++    processor = XGrammarLogitsProcessor(
++        compiled_grammar, track_memory_usage=True
++    )
++
++    with caplog.at_level("INFO", logger="outlines.backends.xgrammar"):
++        _run_processor(processor, steps=10)
++
++    assert "XGrammar memory usage" in caplog.text
++
++
++def test_xgrammar_logits_processor_get_memory_usage_failure(
++    local_grammar_compiler, monkeypatch
++):
++    import builtins
++
++    compiled_grammar = local_grammar_compiler.compile_regex("a*")
++    processor = XGrammarLogitsProcessor(
++        compiled_grammar, track_memory_usage=True
++    )
++
++    real_import = builtins.__import__
++
++    def failing_import(name, *args, **kwargs):
++        if name in ("psutil", "resource"):
++            raise ImportError(name)
++        return real_import(name, *args, **kwargs)
++
++    monkeypatch.setattr(builtins, "__import__", failing_import)
++
++    assert processor._get_memory_usage() == 0.0
++
++
++def test_xgrammar_backend_memory_tracking(local_grammar_compiler, json_schema, regex, cfg):
++    backend = XGrammarBackend.__new__(XGrammarBackend)
++    backend.grammar_compiler = local_grammar_compiler
++
++    processor = backend.get_json_schema_logits_processor(
++        json_schema, track_memory_usage=True
++    )
++    assert processor.track_memory_usage is True
++
++    processor = backend.get_regex_logits_processor(
++        regex, track_memory_usage=True
++    )
++    assert processor.track_memory_usage is True
++
++    processor = backend.get_cfg_logits_processor(
++        cfg, track_memory_usage=True
++    )
++    assert processor.track_memory_usage is True
++
++    # Backward compatible default
++    processor = backend.get_regex_logits_processor(regex)
++    assert processor.track_memory_usage is False
++
++
++def test_xgrammar_logits_processor_memory_stats_thread_safe(
++    local_grammar_compiler,
++):
++    import threading
++
++    compiled_grammar = local_grammar_compiler.compile_regex("a*")
++    processor = XGrammarLogitsProcessor(
++        compiled_grammar, track_memory_usage=True
++    )
++
++    def record():
++        for _ in range(50):
++            processor._update_memory_stats(1.0)
++
++    threads = [threading.Thread(target=record) for _ in range(4)]
++    for thread in threads:
++        thread.start()
++    for thread in threads:
++        thread.join()
++
++    stats = processor.get_memory_stats()
++    assert stats["total_calls"] == 200
++    assert len(stats["memory_history"]) == 200
++    assert stats["peak_memory_mb"] == 1.0
++    assert stats["avg_memory_per_call_mb"] == pytest.approx(1.0)
+diff --git a/tests/processors/test_base_processor.py b/tests/processors/test_base_processor.py
+index 3b729410..fcb7ee2f 100644
+--- a/tests/processors/test_base_processor.py
++++ b/tests/processors/test_base_processor.py
+@@ -6,6 +6,7 @@ import pytest
+ import torch
+ 
+ from outlines.processors.base_logits_processor import OutlinesLogitsProcessor
++from outlines.processors.tensor_adapters import NumpyTensorAdapter
+ 
+ try:
+     import mlx.core as mx
+@@ -100,3 +101,17 @@ def test_base_logits_processor_init_library_name(library):
+     assert processor.tensor_adapter is not None
+     with pytest.raises(NotImplementedError):
+         processor = MockLogitsProcessor("foo")
++
++
++def test_base_logits_processor_custom_adapter():
++    adapter = NumpyTensorAdapter()
++    processor = MockLogitsProcessor("custom", adapter)
++    assert processor.tensor_adapter is adapter
++
++    with pytest.raises(ValueError, match="custom_adapter must be provided"):
++        MockLogitsProcessor("custom")
++
++    with pytest.raises(
++        ValueError, match="custom_adapter should only be provided"
++    ):
++        MockLogitsProcessor("numpy", adapter)

@@ -1,0 +1,531 @@
+diff --git a/CHANGES.rst b/CHANGES.rst
+index 1b8af9a..2c0d0df 100644
+--- a/CHANGES.rst
++++ b/CHANGES.rst
+@@ -1,5 +1,16 @@
+ .. currentmodule:: click
+ 
++Version 8.2.2
++-------------
++
++Unreleased
++
++-   Add the ``auto_complete`` parameter to options. When enabled, the
++    completion strategy is detected from the option name, its type, and the
++    current environment, such as system usernames for ``--user``, git branches
++    for ``--branch``, and file paths for ``--file``. A ``shell_complete``
++    function still takes precedence.
++
+ Version 8.2.1
+ -------------
+ 
+diff --git a/docs/shell-completion.rst b/docs/shell-completion.rst
+index bb69b78..405f500 100644
+--- a/docs/shell-completion.rst
++++ b/docs/shell-completion.rst
+@@ -181,6 +181,39 @@ start with the incomplete value.
+         click.echo(f"Value: {os.environ[name]}")
+ 
+ 
++Smart Completion
++----------------
++
++Instead of writing a ``shell_complete`` function for common patterns, an
++option can set ``auto_complete=True``. Click then detects the completion
++strategy from the option name, its type, and the current environment.
++
++-   ``--user`` and ``--username`` suggest system usernames.
++-   ``--branch`` suggests local and remote git branches when inside a
++    repository.
++-   ``--file``, ``--filename``, ``--filepath``, and ``--path`` suggest
++    filesystem paths.
++-   ``--dir`` and ``--directory`` suggest directories.
++-   ``--env``, ``--envvar``, and ``--environment`` suggest environment
++    variable names.
++
++Options with a :class:`~click.Path` or :class:`~click.File` type use the
++type's completion. Names are matched exactly first, then by their
++underscore separated parts, so ``--git-branch`` and ``--output_file``
++also work. Unknown patterns fall back to the type's completion.
++
++.. code-block:: python
++
++    @click.command()
++    @click.option("--user", auto_complete=True)
++    @click.option("--branch", auto_complete=True)
++    @click.option("--file", auto_complete=True)
++    def cli(user, branch, file):
++        pass
++
++A ``shell_complete`` function takes precedence over ``auto_complete``.
++
++
+ Adding Support for a Shell
+ --------------------------
+ 
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..18eeeee 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -2027,7 +2027,6 @@ class Parameter:
+                         its deprecation in --help. The message can be customized
+                         by using a string as the value. A deprecated parameter
+                         cannot be required, a ValueError will be raised otherwise.
+-
+     .. versionchanged:: 8.2.0
+         Introduction of ``deprecated``.
+ 
+@@ -2188,6 +2187,7 @@ class Parameter:
+             "multiple": self.multiple,
+             "default": self.default,
+             "envvar": self.envvar,
++            "auto_complete": getattr(self, "auto_complete", False),
+         }
+ 
+     def __repr__(self) -> str:
+@@ -2506,8 +2506,17 @@ class Option(Parameter):
+                                context.
+     :param help: the help string.
+     :param hidden: hide this option from help outputs.
++    :param auto_complete: If ``True``, shell completion values are detected
++        automatically from the option name, its type, and the current
++        environment. For example, ``--user`` completes system usernames,
++        ``--branch`` completes git branches, and ``--file`` completes
++        filesystem paths. A ``shell_complete`` function takes precedence
++        over this behavior.
+     :param attrs: Other command arguments described in :class:`Parameter`.
+ 
++    .. versionchanged:: 8.2.2
++        Introduction of ``auto_complete``.
++
+     .. versionchanged:: 8.2
+         ``envvar`` used with ``flag_value`` will always use the ``flag_value``,
+         previously it would use the value of the environment variable.
+@@ -2549,6 +2558,7 @@ class Option(Parameter):
+         show_choices: bool = True,
+         show_envvar: bool = False,
+         deprecated: bool | str = False,
++        auto_complete: bool = False,
+         **attrs: t.Any,
+     ) -> None:
+         if help:
+@@ -2636,6 +2646,7 @@ class Option(Parameter):
+         self.show_default = show_default
+         self.show_choices = show_choices
+         self.show_envvar = show_envvar
++        self.auto_complete = auto_complete
+ 
+         if __debug__:
+             if deprecated and prompt:
+@@ -2674,6 +2685,56 @@ class Option(Parameter):
+         )
+         return info_dict
+ 
++    def _smart_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
++        """Detect a completion strategy from the option's type and name.
++
++        Types that know how to complete themselves, such as
++        :class:`~click.types.File` and :class:`~click.types.Path`, are
++        used first. Otherwise the option name is looked up in
++        :data:`click.types.COMPLETION_REGISTRY`, which maps common
++        patterns such as ``user``, ``branch``, and ``file`` to
++        completion functions.
++
++        :param ctx: Invocation context for this command.
++        :param incomplete: Value being completed. May be empty.
++
++        .. versionadded:: 8.2.2
++        """
++        if isinstance(self.type, (types.File, types.Path)):
++            return self.type.shell_complete(ctx, self, incomplete)
++
++        complete = types.get_completion_function(self.name)
++
++        if complete is not None:
++            return complete(ctx, self, incomplete)
++
++        return []
++
++    def shell_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
++        """Return a list of completions for the incomplete value.
++
++        A ``shell_complete`` function given during init always takes
++        precedence. Otherwise, if :attr:`auto_complete` is enabled, the
++        strategy is detected by :meth:`_smart_complete`. If that finds
++        nothing, the :attr:`type` completion is used as a fallback.
++
++        :param ctx: Invocation context for this command.
++        :param incomplete: Value being completed. May be empty.
++
++        .. versionchanged:: 8.2.2
++            Added ``auto_complete`` support.
++        """
++        if self._custom_shell_complete is not None:
++            return super().shell_complete(ctx, incomplete)
++
++        if self.auto_complete:
++            results = self._smart_complete(ctx, incomplete)
++
++            if results:
++                return results
++
++        return super().shell_complete(ctx, incomplete)
++
+     def get_error_hint(self, ctx: Context) -> str:
+         result = super().get_error_hint(ctx)
+         if self.show_envvar:
+diff --git a/src/click/types.py b/src/click/types.py
+index 684cb3b..c908e19 100644
+--- a/src/click/types.py
++++ b/src/click/types.py
+@@ -1125,6 +1125,136 @@ def convert_type(ty: t.Any | None, default: t.Any | None = None) -> ParamType:
+     return FuncParamType(ty)
+ 
+ 
++def _complete_username(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    """Complete system usernames."""
++    from click.shell_completion import CompletionItem
++
++    names: list[str] = []
++
++    try:
++        import pwd
++    except ImportError:
++        import getpass
++
++        try:
++            names.append(getpass.getuser())
++        except (KeyError, OSError):
++            pass
++    else:
++        names = [entry.pw_name for entry in pwd.getpwall()]
++
++    return [
++        CompletionItem(name)
++        for name in sorted(set(names))
++        if name.startswith(incomplete)
++    ]
++
++
++def _complete_git_branch(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    """Complete local and remote git branches."""
++    import subprocess
++
++    from click.shell_completion import CompletionItem
++
++    try:
++        output = subprocess.run(
++            ["git", "branch", "-a", "--format=%(refname:short)"],
++            capture_output=True,
++            text=True,
++            check=True,
++        ).stdout
++    except (OSError, subprocess.SubprocessError):
++        return []
++
++    branches = {line.strip() for line in output.splitlines() if line.strip()}
++    return [
++        CompletionItem(branch)
++        for branch in sorted(branches)
++        if branch.startswith(incomplete)
++    ]
++
++
++def _complete_envvar(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    """Complete environment variable names."""
++    from click.shell_completion import CompletionItem
++
++    return [
++        CompletionItem(name)
++        for name in sorted(os.environ)
++        if name.startswith(incomplete)
++    ]
++
++
++def _complete_file(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    """Let the shell complete file paths."""
++    from click.shell_completion import CompletionItem
++
++    return [CompletionItem(incomplete, type="file")]
++
++
++def _complete_dir(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    """Let the shell complete directory paths."""
++    from click.shell_completion import CompletionItem
++
++    return [CompletionItem(incomplete, type="dir")]
++
++
++#: Maps common option name patterns to the completion function used by
++#: :meth:`click.Option._smart_complete`.
++COMPLETION_REGISTRY: dict[
++    str, t.Callable[[Context, Parameter, str], list[CompletionItem]]
++] = {
++    "user": _complete_username,
++    "username": _complete_username,
++    "branch": _complete_git_branch,
++    "file": _complete_file,
++    "filename": _complete_file,
++    "filepath": _complete_file,
++    "path": _complete_file,
++    "dir": _complete_dir,
++    "directory": _complete_dir,
++    "env": _complete_envvar,
++    "envvar": _complete_envvar,
++    "environment": _complete_envvar,
++}
++
++
++def get_completion_function(
++    name: str | None,
++) -> t.Callable[[Context, Parameter, str], list[CompletionItem]] | None:
++    """Find the completion function registered for an option name.
++
++    The name is matched exactly first, then by its underscore separated
++    parts, so ``--git-branch`` and ``--output_file`` both resolve to the
++    branch and file completions respectively.
++
++    :param name: The parameter name to look up.
++    """
++    if not name:
++        return None
++
++    normalized = name.lower().replace("-", "_")
++
++    if normalized in COMPLETION_REGISTRY:
++        return COMPLETION_REGISTRY[normalized]
++
++    for part in normalized.split("_"):
++        if part in COMPLETION_REGISTRY:
++            return COMPLETION_REGISTRY[part]
++
++    return None
++
++
+ #: A dummy parameter type that just does nothing.  From a user's
+ #: perspective this appears to just be the same as `STRING` but
+ #: internally no string conversion takes place if the input was bytes.
+diff --git a/tests/test_info_dict.py b/tests/test_info_dict.py
+index 20fe68c..fcb9d90 100644
+--- a/tests/test_info_dict.py
++++ b/tests/test_info_dict.py
+@@ -19,6 +19,7 @@ HELP_OPTION = (
+         "multiple": False,
+         "default": False,
+         "envvar": None,
++        "auto_complete": False,
+         "help": "Show this message and exit.",
+         "prompt": None,
+         "is_flag": True,
+@@ -40,6 +41,7 @@ NAME_ARGUMENT = (
+         "multiple": False,
+         "default": None,
+         "envvar": None,
++        "auto_complete": False,
+     },
+ )
+ NUMBER_OPTION = (
+@@ -55,6 +57,7 @@ NUMBER_OPTION = (
+         "multiple": False,
+         "default": 1,
+         "envvar": None,
++        "auto_complete": False,
+         "help": None,
+         "prompt": None,
+         "is_flag": False,
+@@ -196,6 +199,7 @@ HELLO_GROUP = (
+                 "multiple": False,
+                 "default": False,
+                 "envvar": None,
++                "auto_complete": False,
+                 "help": None,
+                 "prompt": None,
+                 "is_flag": True,
+diff --git a/tests/test_smart_completion.py b/tests/test_smart_completion.py
+new file mode 100644
+index 0000000..af0ab06
+--- /dev/null
++++ b/tests/test_smart_completion.py
+@@ -0,0 +1,172 @@
++import os
++import subprocess
++
++import pytest
++
++import click
++from click.shell_completion import CompletionItem
++from click.types import COMPLETION_REGISTRY
++from click.types import get_completion_function
++
++
++def _complete(param, incomplete=""):
++    ctx = click.Context(click.Command("cli"))
++    return param.shell_complete(ctx, incomplete)
++
++
++def test_auto_complete_defaults_to_false():
++    param = click.Option(["--name"])
++    assert param.auto_complete is False
++    assert param.to_info_dict()["auto_complete"] is False
++
++
++def test_auto_complete_in_info_dict():
++    param = click.Option(["--name"], auto_complete=True)
++    assert param.to_info_dict()["auto_complete"] is True
++
++
++def test_auto_complete_via_decorator():
++    @click.command()
++    @click.option("--user", auto_complete=True)
++    def cli(user):
++        pass
++
++    param = cli.params[0]
++    assert param.auto_complete is True
++
++
++def test_no_completion_without_auto_complete():
++    param = click.Option(["--user"])
++    assert _complete(param) == []
++
++
++def test_username_completion():
++    param = click.Option(["--user"], auto_complete=True)
++    results = _complete(param)
++    assert results
++    assert all(isinstance(item, CompletionItem) for item in results)
++    assert all(item.value for item in results)
++
++
++def test_username_completion_filters_incomplete():
++    param = click.Option(["--user"], auto_complete=True)
++    results = _complete(param, "root")
++    assert all(item.value.startswith("root") for item in results)
++
++
++def test_git_branch_completion(tmp_path, monkeypatch):
++    repo = tmp_path / "repo"
++    repo.mkdir()
++    env = {
++        "GIT_AUTHOR_NAME": "t",
++        "GIT_AUTHOR_EMAIL": "t@example.com",
++        "GIT_COMMITTER_NAME": "t",
++        "GIT_COMMITTER_EMAIL": "t@example.com",
++        "PATH": os.environ["PATH"],
++        "HOME": str(tmp_path),
++    }
++    subprocess.run(["git", "init", "-q"], cwd=repo, env=env, check=True)
++    subprocess.run(
++        ["git", "commit", "-q", "--allow-empty", "-m", "init"],
++        cwd=repo,
++        env=env,
++        check=True,
++    )
++    subprocess.run(["git", "branch", "feature-x"], cwd=repo, env=env, check=True)
++
++    monkeypatch.chdir(repo)
++    param = click.Option(["--branch"], auto_complete=True)
++    values = {item.value for item in _complete(param)}
++    assert "feature-x" in values
++
++
++def test_git_branch_completion_outside_repo(tmp_path, monkeypatch):
++    monkeypatch.chdir(tmp_path)
++    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
++    param = click.Option(["--branch"], auto_complete=True)
++    assert _complete(param) == []
++
++
++def test_file_completion():
++    param = click.Option(["--file"], auto_complete=True)
++    results = _complete(param, "some/path")
++    assert len(results) == 1
++    assert results[0].type == "file"
++    assert results[0].value == "some/path"
++
++
++def test_path_type_completion():
++    param = click.Option(["--whatever"], type=click.Path(), auto_complete=True)
++    results = _complete(param, "some/path")
++    assert len(results) == 1
++    assert results[0].type == "file"
++
++
++def test_envvar_completion(monkeypatch):
++    monkeypatch.setenv("CLICK_TEST_SMART_VAR", "1")
++    param = click.Option(["--env"], auto_complete=True)
++    values = {item.value for item in _complete(param, "CLICK_TEST_SMART")}
++    assert "CLICK_TEST_SMART_VAR" in values
++
++
++def test_unknown_pattern_falls_back_to_type():
++    param = click.Option(["--mystery"], auto_complete=True)
++    assert _complete(param) == []
++
++
++def test_custom_shell_complete_overrides_auto_complete():
++    def custom(ctx, param, incomplete):
++        return ["custom-value"]
++
++    param = click.Option(
++        ["--user"], auto_complete=True, shell_complete=custom
++    )
++    results = _complete(param)
++    assert [item.value for item in results] == ["custom-value"]
++
++
++def test_registry_lookup():
++    assert get_completion_function("user") is COMPLETION_REGISTRY["user"]
++    assert get_completion_function("git-branch") is COMPLETION_REGISTRY["branch"]
++    assert get_completion_function("output_file") is COMPLETION_REGISTRY["file"]
++    assert get_completion_function("mystery") is None
++    assert get_completion_function(None) is None
++
++
++@pytest.mark.parametrize("name", ["user", "branch", "file", "env"])
++def test_registry_entries_are_callable(name):
++    assert callable(COMPLETION_REGISTRY[name])
++
++
++def test_dir_completion():
++    param = click.Option(["--dir"], auto_complete=True)
++    results = _complete(param, "some/dir")
++    assert len(results) == 1
++    assert results[0].type == "dir"
++
++
++def test_unknown_pattern_falls_back_to_type_completion():
++    param = click.Option(
++        ["--mystery"], type=click.Choice(["a", "b"]), auto_complete=True
++    )
++    assert [item.value for item in _complete(param)] == ["a", "b"]
++
++
++def test_argument_info_dict_has_auto_complete():
++    assert click.Argument(["name"]).to_info_dict()["auto_complete"] is False
++
++
++def test_shell_completion_integration():
++    from click.shell_completion import ShellComplete
++
++    @click.command()
++    @click.option("--user", auto_complete=True)
++    @click.option("--file", auto_complete=True)
++    @click.option("--plain")
++    def cli(user, file, plain):
++        pass
++
++    comp = ShellComplete(cli, {}, "cli", "_CLI_COMPLETE")
++    assert comp.get_completions(["--user"], "")
++    assert [item.type for item in comp.get_completions(["--file"], "")] == ["file"]
++    assert comp.get_completions(["--plain"], "") == []

@@ -1,0 +1,160 @@
+diff --git a/oval/util.go b/oval/util.go
+index 569bcef..0da2135 100644
+--- a/oval/util.go
++++ b/oval/util.go
+@@ -448,10 +448,19 @@ func lessThan(family, newVer string, packInOVAL ovalmodels.Package) (bool, error
+ 	}
+ }
+ 
+-var rhelDownStreamOSVerPattern = regexp.MustCompile(`\.[es]l(\d+)(?:_\d+)?(?:\.(centos|rocky|alma))?`)
++// rhelDownStreamOSVerPattern matches the rebuild-specific decorations that may
++// be appended to the RHEL release segment: the optional minor-release suffix
++// (`_N`) and the optional distribution marker (`centos`, `rocky`, or `alma`).
++// The marker must be a complete component, i.e. followed by a component
++// separator (`.`) or the end of the string. Without that boundary a custom tag
++// such as `.almanac` would have its `alma` prefix mistaken for the marker,
++// corrupting the release (e.g. to `.el8nac`). The trailing separator is
++// captured so it can be preserved verbatim together with the rest of the
++// release.
++var rhelDownStreamOSVerPattern = regexp.MustCompile(`\.[es]l(\d+)(?:_\d+)?(?:\.(?:centos|rocky|alma)(\.|$))?`)
+ 
+ func rhelDownStreamOSVersionToRHEL(ver string) string {
+-	return rhelDownStreamOSVerPattern.ReplaceAllString(ver, ".el$1")
++	return rhelDownStreamOSVerPattern.ReplaceAllString(ver, ".el$1$2")
+ }
+ 
+ // NewOVALClient returns a client for OVAL database
+diff --git a/oval/util_test.go b/oval/util_test.go
+index 18c1c0b..c517306 100644
+--- a/oval/util_test.go
++++ b/oval/util_test.go
+@@ -1816,6 +1816,83 @@ func Test_rhelDownStreamOSVersionToRHEL(t *testing.T) {
+ 			},
+ 			want: "platform-python-3.6.8-37.el8.x86_64",
+ 		},
++		{
++			name: "remove alma.",
++			args: args{
++				ver: "platform-python-3.6.8-37.el8.alma.x86_64",
++			},
++			want: "platform-python-3.6.8-37.el8.x86_64",
++		},
++		{
++			name: "remove alma and keep the following release component.",
++			args: args{
++				ver: "sudo-1.8.23-10.el8.alma.1",
++			},
++			want: "sudo-1.8.23-10.el8.1",
++		},
++		{
++			name: "remove minor and alma.",
++			args: args{
++				ver: "sudo-1.8.23-10.el8_4.alma.1",
++			},
++			want: "sudo-1.8.23-10.el8.1",
++		},
++		{
++			name: "keep custom release tag beginning with alma.",
++			args: args{
++				ver: "custom-1.0-1.el8.almanac",
++			},
++			want: "custom-1.0-1.el8.almanac",
++		},
++		{
++			name: "keep custom release tag beginning with alma while removing minor.",
++			args: args{
++				ver: "custom-1.0-1.el8_4.almanac",
++			},
++			want: "custom-1.0-1.el8.almanac",
++		},
++		{
++			name: "keep custom release tag beginning with centos.",
++			args: args{
++				ver: "custom-1.0-1.el8.centos7",
++			},
++			want: "custom-1.0-1.el8.centos7",
++		},
++		{
++			name: "keep custom release tag beginning with rocky.",
++			args: args{
++				ver: "custom-1.0-1.el8.rockyroad",
++			},
++			want: "custom-1.0-1.el8.rockyroad",
++		},
++		{
++			name: "keep custom release tag beginning with alma and its following components.",
++			args: args{
++				ver: "custom-1.0-1.el8.almanac.1",
++			},
++			want: "custom-1.0-1.el8.almanac.1",
++		},
++		{
++			name: "keep custom release tag beginning with alma while removing minor and preserving the tag.",
++			args: args{
++				ver: "custom-1.0-1.el8_4.almanac.1",
++			},
++			want: "custom-1.0-1.el8.almanac.1",
++		},
++		{
++			name: "remove centos marker at end of string.",
++			args: args{
++				ver: "custom-1.0-1.el8.centos",
++			},
++			want: "custom-1.0-1.el8",
++		},
++		{
++			name: "remove rocky marker at end of string.",
++			args: args{
++				ver: "custom-1.0-1.el8.rocky",
++			},
++			want: "custom-1.0-1.el8",
++		},
+ 		{
+ 			name: "noop",
+ 			args: args{
+@@ -1903,6 +1980,45 @@ func Test_lessThan(t *testing.T) {
+ 			},
+ 			want: false,
+ 		},
++		{
++			name: "centos rebuild version is less than the upstream RHEL version.",
++			args: args{
++				family: "centos",
++				newVer: "0:1.2.3-45.el6.centos.7",
++				AffectedPacks: ovalmodels.Package{
++					Name:        "b",
++					Version:     "0:1.2.3-45.el6_7.8",
++					NotFixedYet: false,
++				},
++			},
++			want: true,
++		},
++		{
++			name: "alma rebuild version is less than the upstream RHEL version.",
++			args: args{
++				family: "alma",
++				newVer: "0:1.2.3-45.el8_4.alma.1",
++				AffectedPacks: ovalmodels.Package{
++					Name:        "b",
++					Version:     "0:1.2.3-45.el8.2",
++					NotFixedYet: false,
++				},
++			},
++			want: true,
++		},
++		{
++			name: "rocky rebuild version is less than the upstream RHEL version.",
++			args: args{
++				family: "rocky",
++				newVer: "0:1.2.3-45.el8.rocky.1",
++				AffectedPacks: ovalmodels.Package{
++					Name:        "b",
++					Version:     "0:1.2.3-45.el8.2",
++					NotFixedYet: false,
++				},
++			},
++			want: true,
++		},
+ 	}
+ 	for _, tt := range tests {
+ 		t.Run(tt.name, func(t *testing.T) {

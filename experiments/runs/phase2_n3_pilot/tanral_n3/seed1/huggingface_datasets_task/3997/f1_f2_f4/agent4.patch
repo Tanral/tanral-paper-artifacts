@@ -1,0 +1,138 @@
+diff --git a/src/datasets/features/features.py b/src/datasets/features/features.py
+index 6a0da6401..9ecdb440c 100644
+--- a/src/datasets/features/features.py
++++ b/src/datasets/features/features.py
+@@ -1114,6 +1114,37 @@ def generate_from_dict(obj: Any):
+     return class_type(**{k: v for k, v in obj.items() if k in field_names})
+ 
+ 
++def _is_serialized_feature(obj: Any) -> bool:
++    """Whether a feature (or a nested feature) was serialized to JSON, i.e. contains "_type" fields."""
++    if isinstance(obj, dict):
++        if isinstance(obj.get("_type"), str) and isinstance(globals().get(obj["_type"]), type):
++            return True
++        return any(_is_serialized_feature(value) for value in obj.values())
++    elif isinstance(obj, (list, tuple)):
++        return any(_is_serialized_feature(value) for value in obj)
++    return False
++
++
++def _iter_feature_items(obj: Any):
++    """Iterate over the (column name, feature) pairs of an input of `Features.update`."""
++    if isinstance(obj, (str, bytes, bytearray)):
++        obj = json.loads(obj)
++    if hasattr(obj, "keys"):
++        items = [(key, obj[key]) for key in obj.keys()]
++    else:
++        obj = list(obj)
++        if obj and all(hasattr(item, "keys") for item in obj):
++            # batch of mappings
++            items = [(key, mapping[key]) for mapping in obj for key in mapping.keys()]
++        else:
++            items = obj
++    for key, value in items:
++        if isinstance(value, (dict, list, tuple)) and _is_serialized_feature(value):
++            # generate_from_dict pops the "_type" fields, so work on a copy to not alter the input
++            value = generate_from_dict(copy.deepcopy(value))
++        yield key, value
++
++
+ def generate_from_arrow_type(pa_type: pa.DataType) -> FeatureType:
+     """
+     generate_from_arrow_type accepts an arrow DataType and returns a datasets FeatureType to be used as the type for
+@@ -1245,13 +1276,15 @@ class Features(dict):
+         super().__delitem__(column_name)
+         del self._column_requires_decoding[column_name]
+ 
+-    def update(self, iterable, **kwds):
+-        if hasattr(iterable, "keys"):
+-            for key in iterable.keys():
+-                self[key] = iterable[key]
+-        else:
+-            for key, value in iterable:
+-                self[key] = value
++    def update(self, iterable=(), **kwds):
++        """Update the features with the (column name, feature) pairs of ``iterable`` and ``kwds``.
++
++        In addition to the usual mapping and iterable of pairs, ``iterable`` can be a JSON string
++        (or a serialized features dict, as returned by :meth:`Features.to_dict`) and a batch of
++        mappings, i.e. a list of mappings that are all applied in order.
++        """
++        for key, value in _iter_feature_items(iterable):
++            self[key] = value
+         for key in kwds:
+             self[key] = kwds[key]
+ 
+diff --git a/tests/features/test_features.py b/tests/features/test_features.py
+index 9a563f96d..2e6f16b32 100644
+--- a/tests/features/test_features.py
++++ b/tests/features/test_features.py
+@@ -1,3 +1,4 @@
++import json
+ from dataclasses import asdict
+ from unittest import TestCase
+ from unittest.mock import patch
+@@ -17,6 +18,7 @@ from datasets.features.features import (
+     generate_from_dict,
+     string_to_arrow,
+ )
++from datasets.features.image import Image
+ from datasets.features.translation import Translation, TranslationVariableLanguages
+ from datasets.info import DatasetInfo
+ 
+@@ -233,6 +235,55 @@ class FeaturesTest(TestCase):
+         assert flattened_features == {"foo.bar": [{"my_value": Value("int32")}]}
+         assert features == _features, "calling flatten shouldn't alter the current features"
+ 
++    def test_update(self):
++        features = Features({"a": Value("int32")})
++        features.update({"b": Value("string")})
++        assert features == {"a": Value("int32"), "b": Value("string")}
++        features.update([("c", Value("int64"))])
++        assert features == {"a": Value("int32"), "b": Value("string"), "c": Value("int64")}
++        features.update(d=Value("bool"))
++        assert features == {
++            "a": Value("int32"),
++            "b": Value("string"),
++            "c": Value("int64"),
++            "d": Value("bool"),
++        }
++        assert features._column_requires_decoding == {column: False for column in features}
++
++    def test_update_batch(self):
++        features = Features({"a": Value("int32")})
++        features.update([{"b": Value("string")}, {"c": Value("int64"), "d": Value("bool")}])
++        assert features == {
++            "a": Value("int32"),
++            "b": Value("string"),
++            "c": Value("int64"),
++            "d": Value("bool"),
++        }
++        assert features._column_requires_decoding == {column: False for column in features}
++
++    def test_update_with_json(self):
++        features = Features({"a": Value("int32")})
++        features.update(json.dumps({"b": {"_type": "Value", "dtype": "string", "id": None}}))
++        assert features == {"a": Value("int32"), "b": Value("string")}
++        features.update(
++            {"c": {"_type": "Sequence", "feature": {"_type": "Value", "dtype": "int64", "id": None}, "length": -1}}
++        )
++        assert features == {"a": Value("int32"), "b": Value("string"), "c": Sequence(Value("int64"))}
++        assert features._column_requires_decoding == {column: False for column in features}
++
++    def test_update_with_serialized_dict_does_not_mutate_input(self):
++        serialized = {"_type": "Value", "dtype": "string", "id": None}
++        features = Features()
++        features.update({"a": serialized})
++        assert features == {"a": Value("string")}
++        assert serialized == {"_type": "Value", "dtype": "string", "id": None}
++
++    def test_update_with_decodable_feature(self):
++        features = Features()
++        features.update({"a": {"_type": "Image"}})
++        assert features == {"a": Image()}
++        assert features._column_requires_decoding == {"a": True}
++
+ 
+ def test_classlabel_init(tmp_path_factory):
+     names = ["negative", "positive"]

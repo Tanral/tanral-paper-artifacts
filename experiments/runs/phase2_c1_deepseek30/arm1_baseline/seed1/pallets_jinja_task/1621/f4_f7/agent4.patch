@@ -1,0 +1,84 @@
+diff --git a/src/jinja2/loaders.py b/src/jinja2/loaders.py
+index d7d9bd04..b9cac8a4 100644
+--- a/src/jinja2/loaders.py
++++ b/src/jinja2/loaders.py
+@@ -165,26 +165,76 @@ class FileSystemLoader(BaseLoader):
+ 
+         loader = FileSystemLoader(["/override/templates", "/default/templates"])
+ 
++    Each path can also be given as a ``(path, priority)`` tuple. Paths with a
++    higher priority are searched first, no matter in which order they are
++    given. Paths without an explicit priority default to ``0``, and paths
++    with the same priority keep the order they were given in.
++
++    .. code-block:: python
++
++        loader = FileSystemLoader([
++            ("/high/priority/themes", 100),
++            ("/medium/priority/plugins", 50),
++            "/default/templates",
++            ("/low/priority/fallback", -10),
++        ])
++
+     :param searchpath: A path, or list of paths, to the directory that
+-        contains the templates.
++        contains the templates. A path is a string, a path-like object, or a
++        ``(path, priority)`` tuple.
+     :param encoding: Use this encoding to read the text from template
+         files.
+     :param followlinks: Follow symbolic links in the path.
+ 
+     .. versionchanged:: 2.8
+         Added the ``followlinks`` parameter.
++
++    .. versionchanged:: 3.1
++        Added support for ``(path, priority)`` tuples to control the search
++        order. Higher priority values are searched first.
++
++    .. versionchanged:: 3.1
++        Paths are expanded with :func:`os.path.expandvars` and
++        :func:`os.path.expanduser`.
+     """
+ 
+     def __init__(
+         self,
+-        searchpath: t.Union[str, os.PathLike, t.Sequence[t.Union[str, os.PathLike]]],
++        searchpath: t.Union[
++            str,
++            os.PathLike,
++            t.Sequence[
++                t.Union[str, os.PathLike, t.Tuple[t.Union[str, os.PathLike], int]]
++            ],
++        ],
+         encoding: str = "utf-8",
+         followlinks: bool = False,
+     ) -> None:
+         if not isinstance(searchpath, abc.Iterable) or isinstance(searchpath, str):
+             searchpath = [searchpath]
++        elif (
++            isinstance(searchpath, tuple)
++            and len(searchpath) == 2
++            and isinstance(searchpath[1], int)
++        ):
++            # A single (path, priority) tuple was given instead of a sequence.
++            searchpath = [searchpath]
++
++        paths: t.List[t.Tuple[str, int]] = []
++
++        for item in searchpath:
++            if isinstance(item, tuple) and len(item) == 2:
++                path, priority = item
++            else:
++                path, priority = item, 0
++
++            path = os.path.expanduser(os.path.expandvars(os.fspath(path)))
++            paths.append((path, priority))
+ 
+-        self.searchpath = [os.fspath(p) for p in searchpath]
++        # Higher priority paths are searched first. The sort is stable, so
++        # paths with the same priority keep their original order.
++        paths.sort(key=lambda pair: pair[1], reverse=True)
++        self.searchpath = [path for path, _ in paths]
+         self.encoding = encoding
+         self.followlinks = followlinks
+ 

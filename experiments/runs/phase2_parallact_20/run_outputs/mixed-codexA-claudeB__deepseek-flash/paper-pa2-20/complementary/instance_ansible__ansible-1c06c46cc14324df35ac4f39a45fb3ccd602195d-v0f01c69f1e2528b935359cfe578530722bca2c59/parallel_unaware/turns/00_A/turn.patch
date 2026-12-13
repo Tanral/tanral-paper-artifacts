@@ -1,0 +1,90 @@
+diff --git a/lib/ansible/_internal/_yaml/_dumper.py b/lib/ansible/_internal/_yaml/_dumper.py
+index 9d00fda480..44d0e93fdc 100644
+--- a/lib/ansible/_internal/_yaml/_dumper.py
++++ b/lib/ansible/_internal/_yaml/_dumper.py
+@@ -6,6 +6,7 @@ import typing as t
+ 
+ from yaml.representer import SafeRepresenter
+ 
++from ansible.errors import AnsibleTemplateError
+ from ansible.module_utils._internal._datatag import AnsibleTaggedObject, Tripwire, AnsibleTagHelper
+ from ansible.parsing.vault import VaultHelper
+ from ansible.module_utils.common.yaml import HAS_LIBYAML
+@@ -46,7 +47,9 @@ class AnsibleDumper(_BaseDumper):
+         cls.add_multi_representer(c.Sequence, SafeRepresenter.represent_list)
+ 
+     def represent_ansible_tagged_object(self, data):
+-        if self._dump_vault_tags is not False and (ciphertext := VaultHelper.get_ciphertext(data, with_tags=False)):
++        ciphertext = VaultHelper.get_ciphertext(data, with_tags=False)
++
++        if self._dump_vault_tags is not False and ciphertext:
+             # deprecated: description='enable the deprecation warning below' core_version='2.23'
+             # if self._dump_vault_tags is None:
+             #     Display().deprecated(
+@@ -56,7 +59,21 @@ class AnsibleDumper(_BaseDumper):
+ 
+             return self.represent_scalar('!vault', ciphertext, style='|')
+ 
+-        return self.represent_data(AnsibleTagHelper.as_native_type(data))  # automatically decrypts encrypted strings
++        try:
++            return self.represent_data(AnsibleTagHelper.as_native_type(data))  # automatically decrypts encrypted strings
++        except Exception as ex:
++            if ciphertext:
++                raise AnsibleTemplateError('Cannot serialize an undecryptable vault value without `dump_vault_tags=True`.') from ex
++
++            raise
++
++    def represent_tripwire(self, data: Tripwire) -> t.Any:
++        ciphertext = VaultHelper.get_ciphertext(data, with_tags=False)
++
++        if self._dump_vault_tags is not None and self._dump_vault_tags is not False and ciphertext:
++            return self.represent_scalar('!vault', ciphertext, style='|')
++
++        if self._dump_vault_tags is False and ciphertext:
++            raise AnsibleTemplateError('Cannot serialize an undecryptable vault value without `dump_vault_tags=True`.')
+ 
+-    def represent_tripwire(self, data: Tripwire) -> t.NoReturn:
+         data.trip()
+diff --git a/lib/ansible/plugins/filter/core.py b/lib/ansible/plugins/filter/core.py
+index c3210210ea..d045b1d8e9 100644
+--- a/lib/ansible/plugins/filter/core.py
++++ b/lib/ansible/plugins/filter/core.py
+@@ -26,13 +26,13 @@ from jinja2.filters import do_map, do_select, do_selectattr, do_reject, do_rejec
+ from jinja2.environment import Environment
+ 
+ from ansible._internal._templating import _lazy_containers
++from ansible._internal._yaml._loader import AnsibleInstrumentedLoader
+ from ansible.errors import AnsibleFilterError, AnsibleTypeError, AnsibleTemplatePluginError
+ from ansible.module_utils.datatag import native_type_name
+ from ansible.module_utils.common.json import get_encoder, get_decoder
+ from ansible.module_utils.six import string_types, integer_types, text_type
+ from ansible.module_utils.common.text.converters import to_bytes, to_native, to_text
+ from ansible.module_utils.common.collections import is_sequence
+-from ansible.module_utils.common.yaml import yaml_load, yaml_load_all
+ from ansible.parsing.yaml.dumper import AnsibleDumper
+ from ansible.template import accept_args_markers, accept_lazy_markers
+ from ansible._internal._templating._jinja_common import MarkerError, UndefinedMarker, validate_arg_type
+@@ -251,10 +251,7 @@ def from_yaml(data):
+         return None
+ 
+     if isinstance(data, string_types):
+-        # The ``text_type`` call here strips any custom
+-        # string wrapper class, so that CSafeLoader can
+-        # read the data
+-        return yaml_load(text_type(to_text(data, errors='surrogate_or_strict')))
++        return yaml.load(data, Loader=AnsibleInstrumentedLoader)
+ 
+     display.deprecated(f"The from_yaml filter ignored non-string input of type {native_type_name(data)!r}.", version='2.23', obj=data)
+     return data
+@@ -265,10 +262,7 @@ def from_yaml_all(data):
+         return []  # backward compatibility; ensure consistent result between classic/native Jinja for None/empty string input
+ 
+     if isinstance(data, string_types):
+-        # The ``text_type`` call here strips any custom
+-        # string wrapper class, so that CSafeLoader can
+-        # read the data
+-        return yaml_load_all(text_type(to_text(data, errors='surrogate_or_strict')))
++        return yaml.load_all(data, Loader=AnsibleInstrumentedLoader)
+ 
+     display.deprecated(f"The from_yaml_all filter ignored non-string input of type {native_type_name(data)!r}.", version='2.23', obj=data)
+     return data

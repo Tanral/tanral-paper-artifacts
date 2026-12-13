@@ -1,0 +1,204 @@
+diff --git a/src/__tests__/useForm/onDefaultValuesResolved.test.tsx b/src/__tests__/useForm/onDefaultValuesResolved.test.tsx
+new file mode 100644
+index 00000000..2d68c213
+--- /dev/null
++++ b/src/__tests__/useForm/onDefaultValuesResolved.test.tsx
+@@ -0,0 +1,111 @@
++import React from 'react';
++import { act, render, screen, waitFor } from '@testing-library/react';
++
++import sleep from '../../utils/sleep';
++import { useForm } from '../../';
++
++describe('onDefaultValuesResolved', () => {
++  it('should invoke callback once with sync defaultValues', () => {
++    const onDefaultValuesResolved = jest.fn();
++
++    const App = () => {
++      const { register } = useForm<{ test: string }>({
++        defaultValues: { test: 'test' },
++        onDefaultValuesResolved,
++      });
++
++      return <input {...register('test')} />;
++    };
++
++    render(<App />);
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++    expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual(
++      'test',
++    );
++  });
++
++  it('should invoke callback once after async defaultValues are resolved', async () => {
++    const onDefaultValuesResolved = jest.fn();
++
++    const App = () => {
++      const { register } = useForm<{ test: string }>({
++        defaultValues: async () => {
++          await sleep(100);
++
++          return { test: 'test' };
++        },
++        onDefaultValuesResolved,
++      });
++
++      return <input {...register('test')} />;
++    };
++
++    render(<App />);
++
++    expect(onDefaultValuesResolved).not.toHaveBeenCalled();
++
++    await waitFor(() => {
++      expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual(
++        'test',
++      );
++    });
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++  });
++
++  it('should not invoke callback when values prop updates', () => {
++    const onDefaultValuesResolved = jest.fn();
++
++    const App = ({ values }: { values: { test: string } }) => {
++      const { register } = useForm<{ test: string }>({
++        defaultValues: { test: 'default' },
++        values,
++        onDefaultValuesResolved,
++      });
++
++      return <input {...register('test')} />;
++    };
++
++    const { rerender } = render(<App values={{ test: 'a' }} />);
++
++    expect(onDefaultValuesResolved).not.toHaveBeenCalled();
++
++    rerender(<App values={{ test: 'b' }} />);
++
++    expect(onDefaultValuesResolved).not.toHaveBeenCalled();
++    expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual(
++      'b',
++    );
++  });
++
++  it('should not invoke callback again on reset', () => {
++    const onDefaultValuesResolved = jest.fn();
++
++    const App = () => {
++      const { register, reset } = useForm<{ test: string }>({
++        defaultValues: { test: 'test' },
++        onDefaultValuesResolved,
++      });
++
++      return (
++        <>
++          <input {...register('test')} />
++          <button type="button" onClick={() => reset({ test: 'reset' })}>
++            reset
++          </button>
++        </>
++      );
++    };
++
++    render(<App />);
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++
++    act(() => {
++      screen.getByRole('button').click();
++    });
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++  });
++});
+diff --git a/src/logic/createFormControl.ts b/src/logic/createFormControl.ts
+index fb589b9a..6e9b47d4 100644
+--- a/src/logic/createFormControl.ts
++++ b/src/logic/createFormControl.ts
+@@ -129,6 +129,7 @@ export function createFormControl<
+     action: false,
+     mount: false,
+     watch: false,
++    hasResolvedInitialDefaults: false,
+   };
+   let _names: Names = {
+     mount: new Set(),
+@@ -1390,13 +1391,14 @@ export function createFormControl<
+   };
+ 
+   const _resetDefaultValues = () =>
+-    isFunction(_options.defaultValues) &&
+-    _options.defaultValues().then((values: TFieldValues) => {
+-      reset(values, _options.resetOptions);
+-      _subjects.state.next({
+-        isLoading: false,
+-      });
+-    });
++    isFunction(_options.defaultValues)
++      ? _options.defaultValues().then((values: TFieldValues) => {
++          reset(values, _options.resetOptions);
++          _subjects.state.next({
++            isLoading: false,
++          });
++        })
++      : undefined;
+ 
+   return {
+     control: {
+diff --git a/src/types/form.ts b/src/types/form.ts
+index c25c1387..ac9bebed 100644
+--- a/src/types/form.ts
++++ b/src/types/form.ts
+@@ -124,6 +124,7 @@ export type UseFormProps<
+   progressive: boolean;
+   criteriaMode: CriteriaMode;
+   delayError: number;
++  onDefaultValuesResolved: Noop;
+ }>;
+ 
+ export type FieldNamesMarkedBoolean<TFieldValues extends FieldValues> = DeepMap<
+@@ -777,11 +778,12 @@ export type Control<
+     mount: boolean;
+     action: boolean;
+     watch: boolean;
++    hasResolvedInitialDefaults: boolean;
+   };
+   _reset: UseFormReset<TFieldValues>;
+   _options: UseFormProps<TFieldValues, TContext>;
+   _getDirty: GetIsDirty;
+-  _resetDefaultValues: Noop;
++  _resetDefaultValues: () => Promise<void> | undefined;
+   _formState: FormState<TFieldValues>;
+   _updateValid: (shouldUpdateValid?: boolean) => void;
+   _updateFormState: (formState: Partial<FormState<TFieldValues>>) => void;
+diff --git a/src/useForm.ts b/src/useForm.ts
+index 27cc6f29..bcf3bd6e 100644
+--- a/src/useForm.ts
++++ b/src/useForm.ts
+@@ -123,7 +123,21 @@ export function useForm<
+       _values.current = props.values;
+       updateFormState((state) => ({ ...state }));
+     } else {
+-      control._resetDefaultValues();
++      const resolved = control._resetDefaultValues();
++
++      if (!control._state.hasResolvedInitialDefaults) {
++        const onResolved = () => {
++          control._state.hasResolvedInitialDefaults = true;
++          control._options.onDefaultValuesResolved &&
++            control._options.onDefaultValuesResolved();
++        };
++
++        if (resolved) {
++          resolved.then(onResolved);
++        } else {
++          onResolved();
++        }
++      }
+     }
+   }, [props.values, control]);
+ 

@@ -1,0 +1,107 @@
+diff --git a/src/MatrixClientPeg.ts b/src/MatrixClientPeg.ts
+index e6eb94924d..73568f0c3a 100644
+--- a/src/MatrixClientPeg.ts
++++ b/src/MatrixClientPeg.ts
+@@ -53,6 +53,16 @@ export interface IMatrixClientCreds {
+     freshLogin?: boolean;
+ }
+ 
++/**
++ * The parts of a store's event emitter API which we rely on. Not all stores expose
++ * these at the type level, but the persistent stores emit "closed" when they are
++ * no longer usable.
++ */
++interface ClosedEventStore {
++    once?: (event: "closed", listener: () => void) => unknown;
++    removeListener?: (event: "closed", listener: () => void) => unknown;
++}
++
+ /**
+  * Holds the current instance of the `MatrixClient` to use across the codebase.
+  * Looking for an `MatrixClient`? Just look for the `MatrixClientPeg` on the peg
+@@ -134,6 +144,10 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+ 
+     private matrixClient: MatrixClient = null;
+     private justRegisteredUserId: string | null = null;
++    private storeClosedHandled = false;
++    // The options returned by `assign`, so that we can restart the client with the
++    // same options if the store is closed underneath us.
++    private startClientOpts: IStartClientOpts | null = null;
+ 
+     // the credentials used to init the current client object.
+     // used if we tear it down & recreate it with a different store
+@@ -145,6 +159,8 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+ 
+     public unset(): void {
+         this.matrixClient = null;
++        this.storeClosedHandled = false;
++        this.startClientOpts = null;
+ 
+         MatrixActionCreators.stop();
+     }
+@@ -186,9 +202,48 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+ 
+     public replaceUsingCreds(creds: IMatrixClientCreds): void {
+         this.currentClientCreds = creds;
++        this.storeClosedHandled = false;
++        this.startClientOpts = null;
+         this.createClient(creds);
+     }
+ 
++    /**
++     * Called when the store assigned to the client is closed, for example because the
++     * browser evicted the backing IndexedDB database. We can no longer use the store,
++     * so restart the client with an in-memory store: this trades persistence for
++     * availability, allowing the session to keep working until the user reloads.
++     */
++    private onStoreClosed = async (): Promise<void> => {
++        // A store may emit "closed" more than once; only recover from the first event.
++        if (this.storeClosedHandled) return;
++        this.storeClosedHandled = true;
++
++        const client = this.matrixClient;
++        // Guest sessions are not persisted and are therefore out of scope for this recovery.
++        if (!client || client.isGuest()) return;
++
++        const opts = this.startClientOpts;
++        if (!opts) return;
++
++        logger.warn("MatrixClientPeg: store closed; restarting the client with an in-memory store");
++
++        // Stop the client before swapping its store so that it does not keep using the
++        // store which has been closed.
++        client.stopClient();
++
++        // Replace the failed store with a fresh in-memory store and start it.
++        const store = new MemoryStore({ localStorage });
++        client.store = store;
++        try {
++            await store.startup();
++
++            // Restart the client using the options which were produced during assignment.
++            await client.startClient(opts);
++        } catch (e) {
++            logger.error("MatrixClientPeg: failed to restart the client with an in-memory store", e);
++        }
++    };
++
+     public async assign(): Promise<any> {
+         for (const dbType of ["indexeddb", "memory"]) {
+             try {
+@@ -237,6 +292,16 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+ 
+         opts.intentionalMentions = SettingsStore.getValue("feature_intentional_mentions");
+ 
++        // Keep the options around so that we can restart the client with them if the
++        // store is closed. Only register a single listener for the assigned store:
++        // one closure should result in exactly one restart.
++        this.startClientOpts = opts;
++        if (!this.matrixClient.isGuest()) {
++            const store = this.matrixClient.store as unknown as ClosedEventStore;
++            store.removeListener?.("closed", this.onStoreClosed);
++            store.once?.("closed", this.onStoreClosed);
++        }
++
+         // Connect the matrix client to the dispatcher and setting handlers
+         MatrixActionCreators.start(this.matrixClient);
+         MatrixClientBackedSettingsHandler.matrixClient = this.matrixClient;

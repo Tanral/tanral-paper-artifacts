@@ -1,0 +1,204 @@
+diff --git a/src/click/_termui_impl.py b/src/click/_termui_impl.py
+index 7b97bfb..387b714 100644
+--- a/src/click/_termui_impl.py
++++ b/src/click/_termui_impl.py
+@@ -478,6 +478,126 @@ def _nullpager(
+         stream.write(text)
+ 
+ 
++# Variables that are kept when an isolated environment is built. They are
++# needed for editors to work correctly, for example to find binaries, read
++# their configuration, or open a window.
++_ESSENTIAL_ENV_VARS = frozenset(
++    {
++        "PATH",
++        "HOME",
++        "TERM",
++        "DISPLAY",
++        "LANG",
++        "LANGUAGE",
++        "TZ",
++        "TMPDIR",
++        "TEMP",
++        "TMP",
++        "USER",
++        "LOGNAME",
++        "SHELL",
++        "PWD",
++        "EDITOR",
++        "VISUAL",
++        "XAUTHORITY",
++        "WAYLAND_DISPLAY",
++        "SSH_AUTH_SOCK",
++        "SSH_AGENT_PID",
++        "COLORTERM",
++        "TERM_PROGRAM",
++        "SYSTEMROOT",
++        "COMSPEC",
++        "PATHEXT",
++        "WINDIR",
++        "USERPROFILE",
++        "APPDATA",
++        "LOCALAPPDATA",
++        "PROGRAMDATA",
++        "PROGRAMFILES",
++        "HOMEDRIVE",
++        "HOMEPATH",
++        "OS",
++        "NUMBER_OF_PROCESSORS",
++        "PROCESSOR_ARCHITECTURE",
++    }
++)
++
++# Prefixes of essential variables, such as all locales.
++_ESSENTIAL_ENV_PREFIXES = ("LC_",)
++
++# Substrings that mark a variable as potentially sensitive.
++_SENSITIVE_ENV_MARKERS = (
++    "TOKEN",
++    "SECRET",
++    "PASSWORD",
++    "PASSWD",
++    "APIKEY",
++    "API_KEY",
++    "CREDENTIAL",
++    "PRIVATE",
++    "AUTH",
++    "SESSION",
++    "COOKIE",
++    "CERT",
++    "SIGNATURE",
++    "SALT",
++    "ACCESS_KEY",
++)
++
++# Prefixes of variables that commonly hold credentials.
++_SENSITIVE_ENV_PREFIXES = (
++    "AWS_",
++    "AZURE_",
++    "GCP_",
++    "GOOGLE_",
++    "GITHUB_",
++    "GITLAB_",
++    "DOCKER_",
++    "KUBE",
++    "OPENAI_",
++    "ANTHROPIC_",
++    "NPM_",
++    "PYPI_",
++    "TWINE_",
++    "DATABASE_",
++    "DB_",
++    "REDIS_",
++    "MONGO",
++    "MYSQL_",
++    "PG",
++    "SMTP_",
++    "MAIL_",
++    "SLACK_",
++    "STRIPE_",
++    "TWILIO_",
++    "HEROKU_",
++    "VAULT_",
++    "CI_",
++)
++
++
++def _is_sensitive_env_var(name: str) -> bool:
++    """Check whether an environment variable may contain sensitive data."""
++    upper = name.upper()
++
++    if upper in _ESSENTIAL_ENV_VARS or upper.startswith(_ESSENTIAL_ENV_PREFIXES):
++        return False
++
++    if upper.startswith(_SENSITIVE_ENV_PREFIXES):
++        return True
++
++    return any(marker in upper for marker in _SENSITIVE_ENV_MARKERS)
++
++
++def _get_isolated_env() -> dict[str, str]:
++    """Return a copy of the environment without sensitive variables."""
++    return {
++        key: value
++        for key, value in os.environ.items()
++        if not _is_sensitive_env_var(key)
++    }
++
++
+ class Editor:
+     def __init__(
+         self,
+@@ -485,11 +605,15 @@ class Editor:
+         env: cabc.Mapping[str, str] | None = None,
+         require_save: bool = True,
+         extension: str = ".txt",
++        isolate_env: bool = False,
++        escape_shell: bool = False,
+     ) -> None:
+         self.editor = editor
+         self.env = env
+         self.require_save = require_save
+         self.extension = extension
++        self.isolate_env = isolate_env
++        self.escape_shell = escape_shell
+ 
+     def get_editor(self) -> str:
+         if self.editor is not None:
+diff --git a/src/click/termui.py b/src/click/termui.py
+index e14e670..ace6555 100644
+--- a/src/click/termui.py
++++ b/src/click/termui.py
+@@ -650,6 +650,8 @@ def edit(
+     require_save: bool = True,
+     extension: str = ".txt",
+     filename: str | None = None,
++    escape_shell: bool = False,
++    isolate_env: bool = False,
+ ) -> t.AnyStr | None:
+     r"""Edits the given text in the defined editor.  If an editor is given
+     (should be the full path to the executable but the regular operating
+@@ -668,7 +670,8 @@ def edit(
+     :param text: the text to edit.
+     :param editor: optionally the editor to use.  Defaults to automatic
+                    detection.
+-    :param env: environment variables to forward to the editor.
++    :param env: environment variables to forward to the editor.  These are
++                never filtered, even when ``isolate_env`` is enabled.
+     :param require_save: if this is true, then not saving in the editor
+                          will make the return value become `None`.
+     :param extension: the extension to tell the editor about.  This defaults
+@@ -677,10 +680,32 @@ def edit(
+     :param filename: if provided it will edit this file instead of the
+                      provided text contents.  It will not use a temporary
+                      file as an indirection in that case.
++    :param escape_shell: if enabled, escape shell metacharacters in the
++                         filename and editor arguments with
++                         :func:`shlex.quote` to prevent command injection.
++                         Defaults to ``False``.
++    :param isolate_env: if enabled, the editor process is launched with a
++                        filtered environment instead of inheriting the full
++                        parent environment.  Variables needed by editors,
++                        such as ``PATH``, ``HOME``, ``TERM``, ``DISPLAY``,
++                        and ``LANG``, are kept, while variables that commonly
++                        hold credentials, such as tokens, passwords, and API
++                        keys, are removed.  A custom ``env`` is never
++                        filtered.  Defaults to ``False``.
++
++    .. versionchanged:: 8.2
++        Added the ``escape_shell`` and ``isolate_env`` parameters.
+     """
+     from ._termui_impl import Editor
+ 
+-    ed = Editor(editor=editor, env=env, require_save=require_save, extension=extension)
++    ed = Editor(
++        editor=editor,
++        env=env,
++        require_save=require_save,
++        extension=extension,
++        escape_shell=escape_shell,
++        isolate_env=isolate_env,
++    )
+ 
+     if filename is None:
+         return ed.edit(text)

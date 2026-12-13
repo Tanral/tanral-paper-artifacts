@@ -1,0 +1,685 @@
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..9b20ddc 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -437,6 +437,8 @@ class Context:
+         self._close_callbacks: list[t.Callable[[], t.Any]] = []
+         self._depth = 0
+         self._parameter_source: dict[str, ParameterSource] = {}
++        self._track_changes: bool = getattr(command, "track_changes", False)
++        self._option_history: dict[str, list[dict[str, t.Any]]] = {}
+         self._exit_stack = ExitStack()
+ 
+     @property
+@@ -839,6 +841,53 @@ class Context:
+         """
+         return self._parameter_source.get(name)
+ 
++    def _record_option_history(
++        self, name: str, value: t.Any, source: ParameterSource
++    ) -> None:
++        """Record a value change for an option if tracking is enabled.
++
++        :param name: The name of the parameter.
++        :param value: The value that was set.
++        :param source: Where the value came from.
++        """
++        if not self._track_changes:
++            return
++
++        import time
++
++        self._option_history.setdefault(name, []).append(
++            {"value": value, "source": source, "timestamp": time.time()}
++        )
++
++    def get_option_history(self, name: str) -> list[dict[str, t.Any]] | None:
++        """Get the history of values that were set for an option.
++
++        Each entry is a dictionary containing the ``value``, the
++        ``source`` it came from, and a ``timestamp``. The history is
++        ordered from the first value to the most recent one.
++
++        The name may be either the parameter name (``"count"``) or one
++        of the option's flags (``"--count"`` or ``"-c"``).
++
++        :param name: The parameter name or option flag.
++        :return: A list of history entries, an empty list if the option
++            has no history, or ``None`` if tracking is disabled.
++
++        .. versionadded:: 8.3
++        """
++        if not self._track_changes:
++            return None
++
++        param_name = name
++
++        if name.startswith("-"):
++            for param in self.command.get_params(self):
++                if name in param.opts or name in param.secondary_opts:
++                    param_name = param.name  # type: ignore[assignment]
++                    break
++
++        return self._option_history.get(param_name, [])
++
+ 
+ class Command:
+     """Commands are the basic building block of command line interfaces in
+@@ -867,6 +916,12 @@ class Command:
+                         indicating that the command is deprecated and highlights
+                         its deprecation in --help. The message can be customized
+                         by using a string as the value.
++    :param track_changes: If ``True``, track the history of option values
++        on the context. Use :meth:`Context.get_option_history` to access
++        the recorded history.
++
++    .. versionchanged:: 8.3
++        Added the ``track_changes`` parameter.
+ 
+     .. versionchanged:: 8.2
+         This is the base class for all commands, not ``BaseCommand``.
+@@ -916,6 +971,7 @@ class Command:
+         no_args_is_help: bool = False,
+         hidden: bool = False,
+         deprecated: bool | str = False,
++        track_changes: bool = False,
+     ) -> None:
+         #: the name the command thinks it has.  Upon registering a command
+         #: on a :class:`Group` the group will default the command name
+@@ -945,6 +1001,7 @@ class Command:
+         self.no_args_is_help = no_args_is_help
+         self.hidden = hidden
+         self.deprecated = deprecated
++        self.track_changes = track_changes
+ 
+     def to_info_dict(self, ctx: Context) -> dict[str, t.Any]:
+         return {
+@@ -1480,6 +1537,9 @@ class Group(Command):
+         ``chain`` is enabled.
+     :param kwargs: Other arguments passed to :class:`Command`.
+ 
++    .. versionchanged:: 8.3
++        Added the ``track_changes`` parameter.
++
+     .. versionchanged:: 8.0
+         The ``commands`` argument can be a list of command objects.
+ 
+@@ -1521,9 +1581,10 @@ class Group(Command):
+         subcommand_metavar: str | None = None,
+         chain: bool = False,
+         result_callback: t.Callable[..., t.Any] | None = None,
++        track_changes: bool = False,
+         **kwargs: t.Any,
+     ) -> None:
+-        super().__init__(name, **kwargs)
++        super().__init__(name, track_changes=track_changes, **kwargs)
+ 
+         if commands is None:
+             commands = {}
+@@ -2420,6 +2481,9 @@ class Parameter:
+ 
+                 value = None
+ 
++            if isinstance(self, Option) and self.name is not None:
++                ctx._record_option_history(self.name, value, source)
++
+         if self.expose_value:
+             ctx.params[self.name] = value  # type: ignore
+ 
+@@ -2506,8 +2570,16 @@ class Option(Parameter):
+                                context.
+     :param help: the help string.
+     :param hidden: hide this option from help outputs.
++    :param auto_complete: if enabled, automatically suggest values based on
++        the option name and type. For example, ``--user`` completes system
++        usernames, ``--branch`` completes git branches, and ``--file``
++        completes filesystem paths. A custom ``shell_complete`` callback
++        takes precedence over this.
+     :param attrs: Other command arguments described in :class:`Parameter`.
+ 
++    .. versionchanged:: 8.3
++        Added the ``auto_complete`` parameter.
++
+     .. versionchanged:: 8.2
+         ``envvar`` used with ``flag_value`` will always use the ``flag_value``,
+         previously it would use the value of the environment variable.
+@@ -2549,6 +2621,7 @@ class Option(Parameter):
+         show_choices: bool = True,
+         show_envvar: bool = False,
+         deprecated: bool | str = False,
++        auto_complete: bool = False,
+         **attrs: t.Any,
+     ) -> None:
+         if help:
+@@ -2636,6 +2709,7 @@ class Option(Parameter):
+         self.show_default = show_default
+         self.show_choices = show_choices
+         self.show_envvar = show_envvar
++        self.auto_complete = auto_complete
+ 
+         if __debug__:
+             if deprecated and prompt:
+@@ -2671,6 +2745,7 @@ class Option(Parameter):
+             flag_value=self.flag_value,
+             count=self.count,
+             hidden=self.hidden,
++            auto_complete=self.auto_complete,
+         )
+         return info_dict
+ 
+@@ -2680,6 +2755,44 @@ class Option(Parameter):
+             result += f" (env var: '{self.envvar}')"
+         return result
+ 
++    def _smart_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
++        """Return completions based on the option name and type.
++
++        The option name is matched against a registry of common patterns
++        such as ``user``, ``branch``, and ``file``. If no pattern matches,
++        the option's type is used as a fallback.
++
++        :param ctx: Invocation context for this command.
++        :param incomplete: Value being completed. May be empty.
++
++        .. versionadded:: 8.3
++        """
++        if self.name is not None:
++            completer = types.get_auto_completer(self.name)
++
++            if completer is not None:
++                return completer(ctx, self, incomplete)
++
++        return self.type.shell_complete(ctx, self, incomplete)
++
++    def shell_complete(self, ctx: Context, incomplete: str) -> list[CompletionItem]:
++        """Return a list of completions for the incomplete value.
++
++        A custom ``shell_complete`` callback takes precedence. Otherwise,
++        if :attr:`auto_complete` is enabled, :meth:`_smart_complete` is
++        used. Finally, the :attr:`type` completion is used.
++
++        :param ctx: Invocation context for this command.
++        :param incomplete: Value being completed. May be empty.
++
++        .. versionchanged:: 8.3
++            Added ``auto_complete`` support.
++        """
++        if self._custom_shell_complete is not None or not self.auto_complete:
++            return super().shell_complete(ctx, incomplete)
++
++        return self._smart_complete(ctx, incomplete)
++
+     def _parse_decls(
+         self, decls: cabc.Sequence[str], expose_value: bool
+     ) -> tuple[str | None, list[str], list[str]]:
+diff --git a/src/click/decorators.py b/src/click/decorators.py
+index 21f4c34..eed15a0 100644
+--- a/src/click/decorators.py
++++ b/src/click/decorators.py
+@@ -168,6 +168,8 @@ def command(
+ def command(
+     name: str | _AnyCallable | None = None,
+     cls: type[CmdType] | None = None,
++    *,
++    track_changes: bool = False,
+     **attrs: t.Any,
+ ) -> Command | t.Callable[[_AnyCallable], Command | CmdType]:
+     r"""Creates a new :class:`Command` and uses the decorated function as
+@@ -190,6 +192,12 @@ def command(
+     :param name: The name of the command. Defaults to modifying the function's
+         name as described above.
+     :param cls: The command class to create. Defaults to :class:`Command`.
++    :param track_changes: If ``True``, track the history of option values
++        on the context. Use :meth:`Context.get_option_history` to access
++        the recorded history.
++
++    .. versionchanged:: 8.3
++        Added the ``track_changes`` parameter.
+ 
+     .. versionchanged:: 8.2
+         The suffixes ``_command``, ``_cmd``, ``_group``, and ``_grp`` are
+@@ -245,7 +253,13 @@ def command(
+             if sep and suffix in {"command", "cmd", "group", "grp"}:
+                 cmd_name = cmd_left
+ 
+-        cmd = cls(name=cmd_name, callback=f, params=params, **attrs)
++        cmd = cls(
++            name=cmd_name,
++            callback=f,
++            params=params,
++            track_changes=track_changes,
++            **attrs,
++        )
+         cmd.__doc__ = f.__doc__
+         return cmd
+ 
+@@ -293,12 +307,21 @@ def group(
+ def group(
+     name: str | _AnyCallable | None = None,
+     cls: type[GrpType] | None = None,
++    *,
++    track_changes: bool = False,
+     **attrs: t.Any,
+ ) -> Group | t.Callable[[_AnyCallable], Group | GrpType]:
+     """Creates a new :class:`Group` with a function as callback.  This
+     works otherwise the same as :func:`command` just that the `cls`
+     parameter is set to :class:`Group`.
+ 
++    :param track_changes: If ``True``, track the history of option values
++        on the context. Use :meth:`Context.get_option_history` to access
++        the recorded history.
++
++    .. versionchanged:: 8.3
++        Added the ``track_changes`` parameter.
++
+     .. versionchanged:: 8.1
+         This decorator can be applied without parentheses.
+     """
+@@ -306,9 +329,9 @@ def group(
+         cls = t.cast("type[GrpType]", Group)
+ 
+     if callable(name):
+-        return command(cls=cls, **attrs)(name)
++        return command(cls=cls, track_changes=track_changes, **attrs)(name)
+ 
+-    return command(name, cls, **attrs)
++    return command(name, cls, track_changes=track_changes, **attrs)
+ 
+ 
+ def _param_memo(f: t.Callable[..., t.Any], param: Parameter) -> None:
+diff --git a/src/click/types.py b/src/click/types.py
+index 684cb3b..5144a3e 100644
+--- a/src/click/types.py
++++ b/src/click/types.py
+@@ -1163,3 +1163,127 @@ class OptionHelpExtra(t.TypedDict, total=False):
+     default: str
+     range: str
+     required: str
++
++
++def _complete_users(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    """Complete system usernames."""
++    from click.shell_completion import CompletionItem
++
++    names: list[str] = []
++
++    try:
++        import pwd
++    except ImportError:
++        username = os.environ.get("USERNAME")
++
++        if username:
++            names.append(username)
++    else:
++        names = [entry.pw_name for entry in pwd.getpwall()]
++
++    return [CompletionItem(name) for name in names if name.startswith(incomplete)]
++
++
++def _complete_git_branches(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    """Complete local and remote git branch names."""
++    import subprocess
++
++    from click.shell_completion import CompletionItem
++
++    try:
++        result = subprocess.run(
++            ["git", "branch", "-a", "--format=%(refname:short)"],
++            capture_output=True,
++            text=True,
++            check=False,
++        )
++    except OSError:
++        return []
++
++    if result.returncode != 0:
++        return []
++
++    branches = (line.strip() for line in result.stdout.splitlines())
++
++    return [
++        CompletionItem(branch)
++        for branch in branches
++        if branch and branch.startswith(incomplete)
++    ]
++
++
++def _complete_files(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    """Let the shell complete filesystem paths."""
++    from click.shell_completion import CompletionItem
++
++    return [CompletionItem(incomplete, type="file")]
++
++
++def _complete_directories(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    """Let the shell complete directories."""
++    from click.shell_completion import CompletionItem
++
++    return [CompletionItem(incomplete, type="dir")]
++
++
++def _complete_envvars(
++    ctx: Context, param: Parameter, incomplete: str
++) -> list[CompletionItem]:
++    """Complete environment variable names."""
++    from click.shell_completion import CompletionItem
++
++    return [
++        CompletionItem(name) for name in os.environ if name.startswith(incomplete)
++    ]
++
++
++#: Maps common option name patterns to completion functions. Used by
++#: :meth:`click.Option._smart_complete` when ``auto_complete`` is enabled.
++_AUTO_COMPLETE_REGISTRY: dict[
++    str, t.Callable[[Context, Parameter, str], list[CompletionItem]]
++] = {
++    "user": _complete_users,
++    "username": _complete_users,
++    "branch": _complete_git_branches,
++    "file": _complete_files,
++    "filename": _complete_files,
++    "filepath": _complete_files,
++    "path": _complete_files,
++    "dir": _complete_directories,
++    "directory": _complete_directories,
++    "folder": _complete_directories,
++    "env": _complete_envvars,
++    "envvar": _complete_envvars,
++    "environment": _complete_envvars,
++}
++
++
++def get_auto_completer(
++    name: str,
++) -> t.Callable[[Context, Parameter, str], list[CompletionItem]] | None:
++    """Look up a completion function for an option name.
++
++    The name is normalized by lowercasing it and splitting on ``-`` and
++    ``_``. Each token is checked against the registry, so names such as
++    ``--git-branch`` or ``user_name`` are matched.
++
++    :param name: The option's parameter name.
++    """
++    normalized = name.lower().replace("-", "_")
++
++    for token in normalized.split("_"):
++        completer = _AUTO_COMPLETE_REGISTRY.get(token)
++
++        if completer is not None:
++            return completer
++
++    return None
++
+diff --git a/tests/test_context.py b/tests/test_context.py
+index 5bd618b..76f17ea 100644
+--- a/tests/test_context.py
++++ b/tests/test_context.py
+@@ -543,3 +543,120 @@ def test_propagate_opt_prefixes():
+     ctx = click.Context(click.Command("test2"), parent=parent)
+ 
+     assert ctx._opt_prefixes == {"-", "--", "!"}
++
++
++def test_option_history_disabled_by_default(runner):
++    @click.command()
++    @click.option("--count", default=1)
++    @click.pass_context
++    def cli(ctx, count):
++        return ctx.get_option_history("count")
++
++    rv = runner.invoke(cli, [], standalone_mode=False)
++    assert rv.return_value is None
++
++
++def test_option_history_commandline(runner):
++    @click.command(track_changes=True)
++    @click.option("--count", "-c", type=int, default=1)
++    @click.pass_context
++    def cli(ctx, count):
++        return ctx.get_option_history("count")
++
++    rv = runner.invoke(cli, ["--count", "5"], standalone_mode=False)
++    history = rv.return_value
++    assert len(history) == 1
++    assert history[0]["value"] == 5
++    assert history[0]["source"] is ParameterSource.COMMANDLINE
++    assert isinstance(history[0]["timestamp"], float)
++
++
++def test_option_history_accepts_flags(runner):
++    @click.command(track_changes=True)
++    @click.option("--count", "-c", type=int, default=1)
++    @click.pass_context
++    def cli(ctx, count):
++        return (
++            ctx.get_option_history("--count"),
++            ctx.get_option_history("-c"),
++        )
++
++    rv = runner.invoke(cli, ["-c", "3"], standalone_mode=False)
++    long_history, short_history = rv.return_value
++    assert long_history == short_history
++    assert long_history[0]["value"] == 3
++
++
++def test_option_history_environment(runner):
++    @click.command(track_changes=True)
++    @click.option("--name", envvar="NAME")
++    @click.pass_context
++    def cli(ctx, name):
++        return ctx.get_option_history("name")
++
++    rv = runner.invoke(cli, [], env={"NAME": "env-value"}, standalone_mode=False)
++    history = rv.return_value
++    assert len(history) == 1
++    assert history[0]["value"] == "env-value"
++    assert history[0]["source"] is ParameterSource.ENVIRONMENT
++
++
++def test_option_history_default(runner):
++    @click.command(track_changes=True)
++    @click.option("--count", default=1)
++    @click.pass_context
++    def cli(ctx, count):
++        return ctx.get_option_history("count")
++
++    rv = runner.invoke(cli, [], standalone_mode=False)
++    history = rv.return_value
++    assert len(history) == 1
++    assert history[0]["value"] == 1
++    assert history[0]["source"] is ParameterSource.DEFAULT
++
++
++def test_option_history_unknown_option(runner):
++    @click.command(track_changes=True)
++    @click.option("--count", default=1)
++    @click.pass_context
++    def cli(ctx, count):
++        return ctx.get_option_history("missing")
++
++    rv = runner.invoke(cli, [], standalone_mode=False)
++    assert rv.return_value == []
++
++
++def test_option_history_group_and_subcommand(runner):
++    @click.group(track_changes=True)
++    @click.option("--verbose", is_flag=True)
++    @click.pass_context
++    def cli(ctx, verbose):
++        ctx.obj = ctx.get_option_history("verbose")
++
++    @cli.command(track_changes=True)
++    @click.option("--output", default="stdout")
++    @click.pass_context
++    def subcommand(ctx, output):
++        click.echo(repr(ctx.obj))
++        click.echo(repr(ctx.get_option_history("output")))
++
++    rv = runner.invoke(cli, ["--verbose", "subcommand", "--output", "file"])
++    assert rv.exit_code == 0
++    group_history, sub_history = rv.output.strip().splitlines()
++    assert "'value': True" in group_history
++    assert "'value': 'file'" in sub_history
++
++
++def test_option_history_not_tracked_on_subcommand_without_flag(runner):
++    @click.group(track_changes=True)
++    def cli():
++        pass
++
++    @cli.command()
++    @click.option("--output", default="stdout")
++    @click.pass_context
++    def subcommand(ctx, output):
++        return ctx.get_option_history("output")
++
++    rv = runner.invoke(cli, ["subcommand"], standalone_mode=False)
++    assert rv.return_value is None
+diff --git a/tests/test_info_dict.py b/tests/test_info_dict.py
+index 20fe68c..33c719a 100644
+--- a/tests/test_info_dict.py
++++ b/tests/test_info_dict.py
+@@ -25,6 +25,7 @@ HELP_OPTION = (
+         "flag_value": True,
+         "count": False,
+         "hidden": False,
++        "auto_complete": False,
+     },
+ )
+ NAME_ARGUMENT = (
+@@ -61,6 +62,7 @@ NUMBER_OPTION = (
+         "flag_value": None,
+         "count": False,
+         "hidden": False,
++        "auto_complete": False,
+     },
+ )
+ HELLO_COMMAND = (
+@@ -202,6 +204,7 @@ HELLO_GROUP = (
+                 "flag_value": True,
+                 "count": False,
+                 "hidden": False,
++                "auto_complete": False,
+             },
+             id="Flag Option",
+         ),
+diff --git a/tests/test_shell_completion.py b/tests/test_shell_completion.py
+index fb39486..97d3293 100644
+--- a/tests/test_shell_completion.py
++++ b/tests/test_shell_completion.py
+@@ -1,3 +1,6 @@
++import os
++import shutil
++import subprocess
+ import warnings
+ 
+ import pytest
+@@ -470,3 +473,99 @@ def test_files_closed(runner) -> None:
+             assert not current_warnings, "There should be no warnings to start"
+             _get_completions(cli, args=[], incomplete="")
+             assert not current_warnings, "There should be no warnings after either"
++
++
++def test_option_auto_complete_file():
++    cli = Command("cli", params=[Option(["--file"], auto_complete=True)])
++    completions = _get_completions(cli, ["--file"], "foo")
++    assert len(completions) == 1
++    assert completions[0].value == "foo"
++    assert completions[0].type == "file"
++
++
++def test_option_auto_complete_directory():
++    cli = Command("cli", params=[Option(["--output-dir"], auto_complete=True)])
++    completions = _get_completions(cli, ["--output-dir"], "foo")
++    assert len(completions) == 1
++    assert completions[0].value == "foo"
++    assert completions[0].type == "dir"
++
++
++def test_option_auto_complete_envvar(monkeypatch):
++    monkeypatch.setenv("CLICK_TEST_AUTO_COMPLETE", "1")
++    cli = Command("cli", params=[Option(["--env-var"], auto_complete=True)])
++    assert "CLICK_TEST_AUTO_COMPLETE" in _get_words(
++        cli, ["--env-var"], "CLICK_TEST_AUTO_COMPLETE"
++    )
++
++
++def test_option_auto_complete_user():
++    pwd = pytest.importorskip("pwd")
++    usernames = {entry.pw_name for entry in pwd.getpwall()}
++    cli = Command("cli", params=[Option(["--user"], auto_complete=True)])
++    words = _get_words(cli, ["--user"], "")
++    assert words
++    assert set(words) <= usernames
++
++
++def _init_git_repo(path):
++    env = {
++        "GIT_AUTHOR_NAME": "test",
++        "GIT_AUTHOR_EMAIL": "test@example.com",
++        "GIT_COMMITTER_NAME": "test",
++        "GIT_COMMITTER_EMAIL": "test@example.com",
++        "PATH": os.environ["PATH"],
++    }
++
++    def git(*args):
++        subprocess.run(
++            ["git", *args], cwd=path, check=True, capture_output=True, env=env
++        )
++
++    git("init")
++    git("commit", "--allow-empty", "-m", "init")
++    git("branch", "feature-branch")
++
++
++def test_option_auto_complete_git_branch(tmp_path, monkeypatch):
++    if shutil.which("git") is None:
++        pytest.skip("git is not available")
++
++    _init_git_repo(tmp_path)
++    monkeypatch.chdir(tmp_path)
++    cli = Command("cli", params=[Option(["--branch"], auto_complete=True)])
++    assert "feature-branch" in _get_words(cli, ["--branch"], "feature")
++
++
++def test_option_auto_complete_git_branch_not_a_repo(tmp_path, monkeypatch):
++    if shutil.which("git") is None:
++        pytest.skip("git is not available")
++
++    monkeypatch.chdir(tmp_path)
++    cli = Command("cli", params=[Option(["--branch"], auto_complete=True)])
++    assert _get_words(cli, ["--branch"], "") == []
++
++
++def test_option_auto_complete_unknown_name_falls_back_to_type():
++    cli = Command(
++        "cli", params=[Option(["--thing"], type=Path(), auto_complete=True)]
++    )
++    completions = _get_completions(cli, ["--thing"], "foo")
++    assert len(completions) == 1
++    assert completions[0].type == "file"
++
++
++def test_option_auto_complete_custom_callback_wins():
++    def complete(ctx, param, incomplete):
++        return [CompletionItem("custom")]
++
++    cli = Command(
++        "cli",
++        params=[Option(["--file"], auto_complete=True, shell_complete=complete)],
++    )
++    assert _get_words(cli, ["--file"], "") == ["custom"]
++
++
++def test_option_auto_complete_disabled_by_default():
++    cli = Command("cli", params=[Option(["--file"])])
++    assert _get_words(cli, ["--file"], "foo") == []

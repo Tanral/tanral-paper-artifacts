@@ -1,0 +1,188 @@
+diff --git a/src/datasets/features/features.py b/src/datasets/features/features.py
+index 6a0da6401..12e28242c 100644
+--- a/src/datasets/features/features.py
++++ b/src/datasets/features/features.py
+@@ -1198,6 +1198,45 @@ def require_decoding(feature: FeatureType, ignore_decode_attribute: bool = False
+         return hasattr(feature, "decode_example") and (feature.decode if not ignore_decode_attribute else True)
+ 
+ 
++def keep_features_dicts_synced(fn):
++    """Method decorator used to synchronize the "_column_requires_decoding" dict of Features with the main dict.
++
++    It is used to decorate the methods of Features that modify the main dict, so that the
++    "_column_requires_decoding" dict is kept in sync with the main dict.
++    """
++
++    def wrapper(self, *args, **kwargs):
++        if fn.__name__ in ("__setitem__", "setdefault") and len(args) == 2:
++            # these methods only add or modify a single column
++            column_name = args[0]
++            try:
++                result = fn(self, *args, **kwargs)
++            except Exception:
++                self._sync_column_requires_decoding()
++                raise
++            self._column_requires_decoding[column_name] = require_decoding(self[column_name])
++        elif fn.__name__ in ("__delitem__", "pop") and len(args) == 1:
++            # these methods only remove a single column
++            column_name = args[0]
++            try:
++                result = fn(self, *args, **kwargs)
++            except Exception:
++                self._sync_column_requires_decoding()
++                raise
++            self._column_requires_decoding.pop(column_name, None)
++        else:
++            # bulk operations (update, popitem, clear, __ior__, ...) can modify any column
++            try:
++                result = fn(self, *args, **kwargs)
++            except Exception:
++                self._sync_column_requires_decoding()
++                raise
++            self._sync_column_requires_decoding()
++        return result
++
++    return wrapper
++
++
+ class Features(dict):
+     """A special dictionary that defines the internal structure of a dataset.
+ 
+@@ -1233,27 +1272,44 @@ class Features(dict):
+ 
+     def __init__(self, *args, **kwargs):
+         super().__init__(*args, **kwargs)
+-        self._column_requires_decoding: Dict[str, bool] = {
+-            col: require_decoding(feature) for col, feature in self.items()
+-        }
++        self._column_requires_decoding: Dict[str, bool] = {}
++        self._sync_column_requires_decoding()
+ 
++    def _sync_column_requires_decoding(self):
++        # reassign instead of mutating in place so that shallow copies don't share the dict
++        self._column_requires_decoding = {col: require_decoding(feature) for col, feature in self.items()}
++
++    @keep_features_dicts_synced
+     def __setitem__(self, column_name: str, feature: FeatureType):
+         super().__setitem__(column_name, feature)
+-        self._column_requires_decoding[column_name] = require_decoding(feature)
+ 
++    @keep_features_dicts_synced
+     def __delitem__(self, column_name: str):
+         super().__delitem__(column_name)
+-        del self._column_requires_decoding[column_name]
+ 
+-    def update(self, iterable, **kwds):
+-        if hasattr(iterable, "keys"):
+-            for key in iterable.keys():
+-                self[key] = iterable[key]
+-        else:
+-            for key, value in iterable:
+-                self[key] = value
+-        for key in kwds:
+-            self[key] = kwds[key]
++    @keep_features_dicts_synced
++    def update(self, *args, **kwargs):
++        super().update(*args, **kwargs)
++
++    @keep_features_dicts_synced
++    def setdefault(self, column_name: str, default: Optional[FeatureType] = None):
++        return super().setdefault(column_name, default)
++
++    @keep_features_dicts_synced
++    def pop(self, column_name: str, *args):
++        return super().pop(column_name, *args)
++
++    @keep_features_dicts_synced
++    def popitem(self):
++        return super().popitem()
++
++    @keep_features_dicts_synced
++    def clear(self):
++        super().clear()
++
++    @keep_features_dicts_synced
++    def __ior__(self, other):
++        return super().__ior__(other)
+ 
+     def __reduce__(self):
+         return Features, (dict(self),)
+diff --git a/tests/features/test_features.py b/tests/features/test_features.py
+index 9a563f96d..693a6e558 100644
+--- a/tests/features/test_features.py
++++ b/tests/features/test_features.py
+@@ -8,7 +8,7 @@ import pyarrow as pa
+ import pytest
+ 
+ from datasets.arrow_dataset import Dataset
+-from datasets.features import ClassLabel, Features, Sequence, Value
++from datasets.features import Audio, ClassLabel, Features, Image, Sequence, Value
+ from datasets.features.features import (
+     _arrow_to_datasets_dtype,
+     _cast_to_python_objects,
+@@ -99,6 +99,65 @@ class FeaturesTest(TestCase):
+         reloaded_features = Features.from_dict(asdict(ds_info)["features"])
+         assert features == reloaded_features
+ 
++    def test_features_dict_sync(self):
++        features = Features({"a": Value("int64"), "b": Image()})
++        assert features._column_requires_decoding == {"a": False, "b": True}
++        features["c"] = Value("string")
++        assert features._column_requires_decoding == {"a": False, "b": True, "c": False}
++        features["a"] = Audio()
++        assert features._column_requires_decoding == {"a": True, "b": True, "c": False}
++        del features["a"]
++        assert features._column_requires_decoding == {"b": True, "c": False}
++        features.update({"d": Audio()})
++        assert features._column_requires_decoding == {"b": True, "c": False, "d": True}
++        features.update(e=Value("string"))
++        assert features._column_requires_decoding == {"b": True, "c": False, "d": True, "e": False}
++        features.setdefault("f", Image())
++        assert features._column_requires_decoding == {"b": True, "c": False, "d": True, "e": False, "f": True}
++        features.pop("b")
++        assert features._column_requires_decoding == {"c": False, "d": True, "e": False, "f": True}
++        features |= {"g": Image()}
++        assert features._column_requires_decoding == {"c": False, "d": True, "e": False, "f": True, "g": True}
++        features.popitem()
++        assert features._column_requires_decoding == {"c": False, "d": True, "e": False, "f": True}
++        features.clear()
++        assert features._column_requires_decoding == {}
++
++    def test_features_dict_sync_on_error(self):
++        features = Features({"a": Value("int64")})
++        with pytest.raises(KeyError):
++            features.pop("missing")
++        with pytest.raises(KeyError):
++            del features["missing"]
++        assert features._column_requires_decoding == {"a": False}
++
++    def test_features_dict_sync_nested_and_copy(self):
++        features = Features(
++            {
++                "nested": {"img": Image()},
++                "sequence": Sequence(Image()),
++                "plain": Value("string"),
++            }
++        )
++        assert features._column_requires_decoding == {"nested": True, "sequence": True, "plain": False}
++        features["nested"] = {"img": Image(decode=False)}
++        assert features._column_requires_decoding == {"nested": False, "sequence": True, "plain": False}
++        copied = features.copy()
++        assert copied._column_requires_decoding == features._column_requires_decoding
++        copied["plain"] = Image()
++        assert copied._column_requires_decoding == {"nested": False, "sequence": True, "plain": True}
++        assert features._column_requires_decoding == {"nested": False, "sequence": True, "plain": False}
++
++    def test_features_dict_sync_derived_features(self):
++        features = Features({"nested": {"img": Image()}, "sequence": Sequence(Image()), "plain": Value("string")})
++        flattened = features.flatten()
++        assert flattened._column_requires_decoding == {"nested.img": True, "sequence": True, "plain": False}
++        reordered = features.reorder_fields_as(
++            Features({"plain": Value("string"), "sequence": Sequence(Image()), "nested": {"img": Image()}})
++        )
++        assert reordered._column_requires_decoding == {"plain": False, "sequence": True, "nested": True}
++        assert Features.fromkeys(["a", "b"], Image())._column_requires_decoding == {"a": True, "b": True}
++
+     def test_reorder_fields_as(self):
+         features = Features(
+             {

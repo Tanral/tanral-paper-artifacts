@@ -1,0 +1,134 @@
+diff --git a/src/activitypub/helpers.js b/src/activitypub/helpers.js
+index fefeb8be06..f384dac004 100644
+--- a/src/activitypub/helpers.js
++++ b/src/activitypub/helpers.js
+@@ -86,20 +86,42 @@ Helpers.generateKeys = async (uid) => {
+ 
+ Helpers.resolveLocalUid = async (input) => {
+ 	let slug;
+-	const protocols = ['https'];
+-	if (process.env.CI === 'true') {
+-		protocols.push('http');
+-	}
+ 	if (Helpers.isUri(input)) {
+ 		const { host, pathname } = new URL(input);
++		const { host: localHost } = nconf.get('url_parsed');
+ 
+-		if (host === nconf.get('url_parsed').host) {
+-			slug = pathname.replace(nconf.get('relative_path'), '').split('/').filter(Boolean)[1];
+-		} else {
++		if (host !== localHost) {
+ 			throw new Error('[[error:activitypub.invalid-id]]');
+ 		}
++
++		const relativePath = nconf.get('relative_path') || '';
++		if (relativePath && !pathname.startsWith(relativePath)) {
++			return null;
++		}
++
++		const parts = pathname.slice(relativePath.length).split('/').filter(Boolean);
++
++		// An input with no path is the base site URL, which represents the
++		// application actor and therefore resolves to uid 0.
++		if (!parts.length) {
++			return 0;
++		}
++
++		// User URLs take the form of /user/:userslug
++		if (parts[0] !== 'user' || parts.length < 2) {
++			return null;
++		}
++
++		slug = parts[1];
+ 	} else if (input.indexOf('@') !== -1) { // Webfinger
+ 		([slug] = input.replace(/^acct:/, '').split('@'));
++
++		// A hostname-style local account identifier (e.g. host@host) also
++		// represents the application actor and resolves to uid 0.
++		const { host, hostname } = nconf.get('url_parsed');
++		if (slug === host || slug === hostname) {
++			return 0;
++		}
+ 	} else {
+ 		throw new Error('[[error:activitypub.invalid-id]]');
+ 	}
+diff --git a/src/activitypub/inbox.js b/src/activitypub/inbox.js
+index 9434c29688..8e04c7440a 100644
+--- a/src/activitypub/inbox.js
++++ b/src/activitypub/inbox.js
+@@ -38,7 +38,7 @@ inbox.update = async (req) => {
+ inbox.follow = async (req) => {
+ 	// Sanity checks
+ 	const localUid = await helpers.resolveLocalUid(req.body.object);
+-	if (!localUid) {
++	if (localUid === null || typeof localUid === 'undefined') {
+ 		throw new Error('[[error:invalid-uid]]');
+ 	}
+ 
+@@ -68,7 +68,7 @@ inbox.follow = async (req) => {
+ };
+ 
+ inbox.isFollowed = async (actorId, uid) => {
+-	if (actorId.indexOf('@') === -1 || parseInt(uid, 10) <= 0) {
++	if (!actorId || parseInt(uid, 10) < 0) {
+ 		return false;
+ 	}
+ 	return await db.isSortedSetMember(`followersRemote:${uid}`, actorId);
+@@ -79,7 +79,7 @@ inbox.accept = async (req) => {
+ 	const { type } = object;
+ 
+ 	const uid = await helpers.resolveLocalUid(object.actor);
+-	if (!uid) {
++	if (uid === null || typeof uid === 'undefined') {
+ 		throw new Error('[[error:invalid-uid]]');
+ 	}
+ 
+@@ -99,7 +99,7 @@ inbox.undo = async (req) => {
+ 	const { type } = object;
+ 
+ 	const uid = await helpers.resolveLocalUid(object.object);
+-	if (!uid) {
++	if (uid === null || typeof uid === 'undefined') {
+ 		throw new Error('[[error:invalid-uid]]');
+ 	}
+ 
+diff --git a/src/activitypub/index.js b/src/activitypub/index.js
+index 57227a2e20..d5aac5e232 100644
+--- a/src/activitypub/index.js
++++ b/src/activitypub/index.js
+@@ -217,12 +217,16 @@ ActivityPub.send = async (uid, targets, payload) => {
+ 		targets = [targets];
+ 	}
+ 
+-	const userslug = await user.getUserField(uid, 'userslug');
++	// uid 0 is the application actor, which is represented by the site URL
++	// rather than a user profile.
++	const actor = uid > 0 ?
++		`${nconf.get('url')}/user/${await user.getUserField(uid, 'userslug')}` :
++		nconf.get('url');
+ 	const inboxes = await ActivityPub.resolveInboxes(uid, targets);
+ 
+ 	payload = {
+ 		'@context': 'https://www.w3.org/ns/activitystreams',
+-		actor: `${nconf.get('url')}/user/${userslug}`,
++		actor,
+ 		...payload,
+ 	};
+ 
+diff --git a/src/routes/activitypub.js b/src/routes/activitypub.js
+index b96e57f83d..1bdc73de08 100644
+--- a/src/routes/activitypub.js
++++ b/src/routes/activitypub.js
+@@ -17,6 +17,12 @@ module.exports = function (app, middleware, controllers) {
+ 	app.get('/', middlewares, controllers.activitypub.actors.application);
+ 	app.get('/user/:userslug', middlewares, controllers.activitypub.actors.user);
+ 
++	app.get('/inbox', middlewares, controllers.activitypub.getInbox);
++	app.post('/inbox', [...middlewares, middleware.activitypub.validate], controllers.activitypub.postInbox);
++
++	app.get('/outbox', middlewares, controllers.activitypub.getOutbox);
++	app.post('/outbox', middlewares, controllers.activitypub.postOutbox);
++
+ 	app.get('/user/:userslug/inbox', middlewares, controllers.activitypub.getInbox);
+ 	app.post('/user/:userslug/inbox', [...middlewares, middleware.activitypub.validate], controllers.activitypub.postInbox);
+ 

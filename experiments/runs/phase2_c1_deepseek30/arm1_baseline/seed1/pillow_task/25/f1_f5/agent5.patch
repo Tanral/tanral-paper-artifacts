@@ -1,0 +1,107 @@
+diff --git a/Tests/test_image.py b/Tests/test_image.py
+index c2e850c36..9b6b22903 100644
+--- a/Tests/test_image.py
++++ b/Tests/test_image.py
+@@ -269,6 +269,46 @@ class TestImage:
+         with pytest.raises(ValueError):
+             im._dump(str(tmp_path / "temp_HSV.ppm"))
+ 
++    def test_mark_corners(self, tmp_path: Path) -> None:
++        out = str(tmp_path / "temp.png")
++        im = hopper()
++        im.save(out, mark_corners=True)
++
++        assert im.getpixel((0, 0)) == (255, 0, 0)
++        assert im.getpixel((im.width - 1, im.height - 1)) == (255, 0, 0)
++
++        with Image.open(out) as reloaded:
++            assert reloaded.getpixel((0, 0)) == (255, 0, 0)
++            assert reloaded.getpixel((im.width - 1, im.height - 1)) == (255, 0, 0)
++
++    def test_mark_corners_not_set(self, tmp_path: Path) -> None:
++        out = str(tmp_path / "temp.png")
++        im = hopper()
++        original = im.getpixel((0, 0))
++        im.save(out)
++
++        assert im.getpixel((0, 0)) == original
++
++    @pytest.mark.parametrize(
++        ("mode", "expected"),
++        (
++            ("L", (76, 76, 76)),
++            ("LA", (76, 76, 76)),
++            ("P", (255, 0, 0)),
++            ("RGBA", (255, 0, 0)),
++        ),
++    )
++    def test_mark_corners_modes(
++        self, mode: str, expected: tuple[int, int, int], tmp_path: Path
++    ) -> None:
++        out = str(tmp_path / "temp.png")
++        im = Image.new(mode, (10, 10))
++        im.save(out, mark_corners=True)
++
++        with Image.open(out) as reloaded:
++            assert reloaded.convert("RGB").getpixel((0, 0)) == expected
++            assert reloaded.convert("RGB").getpixel((9, 9)) == expected
++
+     def test_comparison_with_other_type(self) -> None:
+         # Arrange
+         item = Image.new("RGB", (25, 25), "#000")
+diff --git a/src/PIL/Image.py b/src/PIL/Image.py
+index 233df592c..9e3717d1d 100644
+--- a/src/PIL/Image.py
++++ b/src/PIL/Image.py
+@@ -2505,6 +2505,13 @@ class Image:
+              red = Image.new("RGB", (1, 1), "#f00")
+              red.encoderinfo = {"xmp": b"test"}
+              black.save("out.mpo", save_all=True, append_images=[red])
++
++        The ``mark_corners`` parameter can be used to set the top-left and
++        bottom-right pixels to red, as a simple visual indicator that the
++        image has been processed::
++
++             im.save("out.png", mark_corners=True)
++
+         :returns: None
+         :exception ValueError: If the output format could not be determined
+            from the file name.  Use the format option to solve this.
+@@ -2512,6 +2519,8 @@ class Image:
+            may have been created, and may contain partial data.
+         """
+ 
++        mark_corners = params.pop("mark_corners", None)
++
+         filename: str | bytes = ""
+         open_fp = False
+         if is_path(fp):
+@@ -2558,6 +2567,9 @@ class Image:
+         else:
+             save_handler = SAVE[format.upper()]
+ 
++        if mark_corners:
++            self._mark_corners()
++
+         created = False
+         if open_fp:
+             created = not os.path.exists(filename)
+@@ -2589,6 +2601,18 @@ class Image:
+         if open_fp:
+             fp.close()
+ 
++    def _mark_corners(self) -> None:
++        """Set the top-left and bottom-right pixels to red."""
++        from . import ImageColor
++
++        if self.mode in ("P", "PA"):
++            # Use an RGB tuple so that the colour is added to the palette
++            color: Any = ImageColor.getrgb("red")
++        else:
++            color = new("RGB", (1, 1), "red").convert(self.mode).getpixel((0, 0))
++        self.putpixel((0, 0), color)
++        self.putpixel((self.width - 1, self.height - 1), color)
++
+     def seek(self, frame: int) -> None:
+         """
+         Seeks to the given frame in this sequence file. If you seek

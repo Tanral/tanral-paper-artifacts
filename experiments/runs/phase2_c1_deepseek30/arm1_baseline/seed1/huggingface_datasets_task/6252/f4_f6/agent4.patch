@@ -1,0 +1,105 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 000000000..406670fbc
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,12 @@
++# Repository notes
++
++## Testing
++- Run feature tests with `python -m pytest tests/features/test_image.py -q`.
++- `tests/features/test_audio.py` fails in this environment because `soundfile` is not installed.
++- `tests/features/test_array_xd.py` fails with `ArrayExtensionArray.to_pylist() got an unexpected keyword argument 'maps_as_pydicts'` (pyarrow version mismatch). Both failures are pre-existing on the base commit.
++- `ruff` is not installed in this environment, so lint/format checks cannot be run locally.
++
++## Feature classes (`src/datasets/features/`)
++- `Image` and `Audio` are dataclasses; every public field is serialized by `Features.to_dict()` (via `asdict`) and restored by `Features.from_dict()`, so new fields round-trip through JSON/YAML automatically.
++- `Image.decode_example` is the single place where decoding options (`mode`, `crop_margin`, ...) are applied; `encode_example` is unaffected by them.
++- `decode_nested_example` in `features.py` dispatches to `Image.decode_example` for both map-style and iterable datasets.
+diff --git a/src/datasets/features/image.py b/src/datasets/features/image.py
+index 7555e160a..5d418a43f 100644
+--- a/src/datasets/features/image.py
++++ b/src/datasets/features/image.py
+@@ -62,6 +62,10 @@ class Image:
+     Args:
+         mode (`str`, *optional*):
+             The mode to convert the image to. If `None`, the native mode of the image is used.
++        crop_margin (`int`, *optional*):
++            Number of pixels to crop from each edge of the image (top, bottom, left and right).
++            If `None`, the image is not cropped. This is useful to remove watermarks or
++            unwanted borders before training a model.
+         decode (`bool`, defaults to `True`):
+             Whether to decode the image data. If `False`,
+             returns the underlying dictionary in the format `{"path": image_path, "bytes": image_bytes}`.
+@@ -82,6 +86,7 @@ class Image:
+     """
+ 
+     mode: Optional[str] = None
++    crop_margin: Optional[int] = None
+     decode: bool = True
+     id: Optional[str] = None
+     # Automatically constructed
+@@ -186,6 +191,18 @@ class Image:
+         else:
+             image = PIL.Image.open(BytesIO(bytes_))
+         image.load()  # to avoid "Too many open files" errors
++        if self.crop_margin is not None:
++            if self.crop_margin < 0:
++                raise ValueError(f"crop_margin must be non-negative, but got {self.crop_margin}.")
++            width, height = image.size
++            if 2 * self.crop_margin >= min(width, height):
++                raise ValueError(
++                    f"crop_margin ({self.crop_margin}) is too large for an image of size {image.size}: "
++                    "it must be smaller than half of the smallest dimension."
++                )
++            image = image.crop(
++                (self.crop_margin, self.crop_margin, width - self.crop_margin, height - self.crop_margin)
++            )
+         if self.mode and self.mode != image.mode:
+             image = image.convert(self.mode)
+         return image
+diff --git a/tests/features/test_image.py b/tests/features/test_image.py
+index 9a6f1f294..c9cabe4df 100644
+--- a/tests/features/test_image.py
++++ b/tests/features/test_image.py
+@@ -104,6 +104,40 @@ def test_image_change_mode(shared_datadir):
+     assert decoded_example.mode == "YCbCr"
+ 
+ 
++@require_pil
++def test_image_crop_margin(shared_datadir):
++    import PIL.Image
++
++    image_path = str(shared_datadir / "test_image_rgb.jpg")
++    image = Image(crop_margin=10)
++    decoded_example = image.decode_example({"path": image_path, "bytes": None})
++
++    assert isinstance(decoded_example, PIL.Image.Image)
++    assert decoded_example.size == (620, 460)
++    assert decoded_example.mode == "RGB"
++    # the center of the image is preserved
++    original_example = Image().decode_example({"path": image_path, "bytes": None})
++    assert decoded_example.getpixel((310, 230)) == original_example.getpixel((320, 240))
++
++
++@require_pil
++def test_image_crop_margin_zero_is_noop(shared_datadir):
++    image_path = str(shared_datadir / "test_image_rgb.jpg")
++    decoded_example = Image(crop_margin=0).decode_example({"path": image_path, "bytes": None})
++
++    assert decoded_example.size == (640, 480)
++
++
++@require_pil
++def test_image_crop_margin_invalid(shared_datadir):
++    image_path = str(shared_datadir / "test_image_rgb.jpg")
++
++    with pytest.raises(ValueError):
++        Image(crop_margin=-1).decode_example({"path": image_path, "bytes": None})
++    with pytest.raises(ValueError):
++        Image(crop_margin=240).decode_example({"path": image_path, "bytes": None})
++
++
+ @require_pil
+ def test_dataset_with_image_feature(shared_datadir):
+     import PIL.Image

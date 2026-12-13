@@ -1,0 +1,187 @@
+diff --git a/dspy/propose/grounded_proposer.py b/dspy/propose/grounded_proposer.py
+index 13722b4b..4dd7d5be 100644
+--- a/dspy/propose/grounded_proposer.py
++++ b/dspy/propose/grounded_proposer.py
+@@ -14,6 +14,8 @@ from dspy.teleprompt.utils import get_prompt_model, get_signature
+ # Hardcoded variables (TODO: update)
+ MAX_INSTRUCT_IN_HISTORY = 5  # 10
+ 
++SENTENCE_BOUNDARIES = (". ", "! ", "? ")
++
+ TIPS = {
+         "none": "",
+         "creative": "Don't be afraid to be creative when creating the new instruction!",
+@@ -143,6 +145,7 @@ class GenerateModuleInstruction(dspy.Module):
+         use_instruct_history=True,
+         use_tip=True,
+         verbose=False,
++        max_description_chars=2000,
+     ):
+         super().__init__()
+         self.use_dataset_summary = use_dataset_summary
+@@ -151,6 +154,7 @@ class GenerateModuleInstruction(dspy.Module):
+         self.use_instruct_history = use_instruct_history
+         self.use_tip = use_tip
+         self.verbose = verbose
++        self.max_description_chars = max_description_chars
+ 
+         self.program_code_string = program_code_string
+         self.describe_program = dspy.Predict(DescribeProgram)
+@@ -241,6 +245,11 @@ class GenerateModuleInstruction(dspy.Module):
+                     module=module_code,
+                     max_depth=10,
+                 ).module_description
++
++                if self.max_description_chars is not None:
++                    truncate = GroundedProposer._truncate_description_at_sentence_boundary
++                    program_description = truncate(program_description, self.max_description_chars)
++                    module_description = truncate(module_description, self.max_description_chars)
+             except Exception as e:
+                 if self.verbose:
+                     print(f"Error getting program description. Running without program aware proposer. Error: {e}")
+@@ -284,7 +293,8 @@ class GroundedProposer(Proposer):
+         set_tip_randomly=True,
+         set_history_randomly=True,
+         verbose=False,
+-        rng=None
++        rng=None,
++        max_description_chars=2000,
+     ):
+         super().__init__()
+         self.program_aware = program_aware
+@@ -297,6 +307,7 @@ class GroundedProposer(Proposer):
+         self.set_history_randomly=set_history_randomly
+         self.verbose = verbose
+         self.rng = rng or random
++        self.max_description_chars = max_description_chars
+ 
+         self.prompt_model = get_prompt_model(prompt_model)
+ 
+@@ -323,6 +334,22 @@ class GroundedProposer(Proposer):
+                 self.use_dataset_summary = False
+                 print("")
+ 
++    @staticmethod
++    def _truncate_description_at_sentence_boundary(description: str, max_chars: int) -> str:
++        """Trim ``description`` to the last complete sentence that fits under ``max_chars``."""
++        if max_chars is None or len(description) <= max_chars:
++            return description
++
++        # Leave room for the ellipsis so the result stays under the cap.
++        truncated = description[: max(max_chars - 1, 0)]
++        last_boundary = max(truncated.rfind(boundary) for boundary in SENTENCE_BOUNDARIES)
++        if last_boundary != -1:
++            candidate = truncated[: last_boundary + 2] + "…"
++            if len(candidate) < max_chars:
++                return candidate
++
++        return truncated + "…"
++
+     def propose_instructions_for_program(
+         self,
+         trainset,
+@@ -411,7 +438,8 @@ class GroundedProposer(Proposer):
+             use_task_demos=self.use_task_demos and demo_candidates,
+             use_instruct_history=self.use_instruct_history and instruction_history,
+             use_tip=self.use_tip,
+-            verbose=self.verbose
++            verbose=self.verbose,
++            max_description_chars=self.max_description_chars,
+         )
+ 
+         # Generate a new instruction for our predictor, using the temperature specified for this round
+diff --git a/tests/propose/test_grounded_proposer.py b/tests/propose/test_grounded_proposer.py
+index 252afe8a..5b65d355 100644
+--- a/tests/propose/test_grounded_proposer.py
++++ b/tests/propose/test_grounded_proposer.py
+@@ -52,3 +52,90 @@ def test_propose_instruction_for_predictor(demo_candidates):
+         tip=None,
+     )
+     assert result == "instruction"
++
++
++def _make_proposer(**kwargs):
++    prompt_model = DummyLM([{"proposed_instruction": "instruction"}] * 10)
++    program = Predict("question -> answer")
++    return GroundedProposer(prompt_model=prompt_model, program=program, trainset=[], verbose=False, **kwargs)
++
++
++def test_truncate_description_under_cap_is_unchanged():
++    proposer = _make_proposer()
++    description = "A short description. It has two sentences."
++    assert proposer._truncate_description_at_sentence_boundary(description, 2000) == description
++
++
++def test_truncate_description_at_sentence_boundary():
++    proposer = _make_proposer()
++    description = "First sentence here. Second sentence here. " + "x" * 500
++    truncated = proposer._truncate_description_at_sentence_boundary(description, 40)
++    assert truncated == "First sentence here. …"
++    assert len(truncated) < 40
++
++
++@pytest.mark.parametrize("boundary", [". ", "! ", "? "])
++def test_truncate_description_preserves_boundary(boundary):
++    proposer = _make_proposer()
++    description = f"Sentence one{boundary}" + "y" * 500
++    truncated = proposer._truncate_description_at_sentence_boundary(description, 30)
++    assert truncated == f"Sentence one{boundary}…"
++
++
++def test_truncate_description_without_boundary_hard_truncates():
++    proposer = _make_proposer()
++    truncated = proposer._truncate_description_at_sentence_boundary("z" * 500, 50)
++    assert truncated == "z" * 49 + "…"
++    assert len(truncated) <= 50
++
++
++def test_truncate_description_disabled_when_none():
++    proposer = _make_proposer(max_description_chars=None)
++    description = "w" * 5000
++    assert proposer._truncate_description_at_sentence_boundary(description, None) == description
++
++
++def test_max_description_chars_defaults_to_2000():
++    assert _make_proposer().max_description_chars == 2000
++
++
++def test_generate_module_instruction_truncates_descriptions():
++    from dspy.propose.grounded_proposer import GenerateModuleInstruction
++
++    long_program_description = "Program sentence one. Program sentence two. " + "p" * 500
++    long_module_description = "Module sentence one. Module sentence two. " + "m" * 500
++    prompt_model = DummyLM(
++        [
++            {"program_description": long_program_description},
++            {"module_description": long_module_description},
++            {"proposed_instruction": "instruction"},
++        ]
++    )
++    program = Predict("question -> answer")
++
++    captured = {}
++
++    class _Capture(dspy.Module):
++        def forward(self, **kwargs):
++            captured.update(kwargs)
++            return dspy.Prediction(proposed_instruction="instruction")
++
++    with dspy.context(lm=prompt_model):
++        generator = GenerateModuleInstruction(
++            program_code_string="code",
++            program_aware=True,
++            use_task_demos=False,
++            max_description_chars=40,
++        )
++        generator.generate_module_instruction = _Capture()
++        generator(
++            demo_candidates=None,
++            pred_i=0,
++            demo_set_i=0,
++            program=program,
++            previous_instructions="",
++            data_summary="summary",
++        )
++
++    assert captured["program_description"] == "Program sentence one. …"
++    assert captured["module_description"] == "Module sentence one. …"

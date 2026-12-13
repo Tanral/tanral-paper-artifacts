@@ -1,0 +1,749 @@
+diff --git a/dspy/clients/__init__.py b/dspy/clients/__init__.py
+index 52be745a..1d86e950 100644
+--- a/dspy/clients/__init__.py
++++ b/dspy/clients/__init__.py
+@@ -33,6 +33,9 @@ def configure_cache(
+     disk_size_limit_bytes: Optional[int] = DISK_CACHE_LIMIT,
+     memory_max_entries: Optional[int] = 1000000,
+     enable_litellm_cache: bool = False,
++    compress: Optional[str] = None,
++    cull_limit: Optional[int] = None,
++    eviction_policy: Optional[str] = None,
+ ):
+     """Configure the cache for DSPy.
+ 
+@@ -43,6 +46,9 @@ def configure_cache(
+         disk_size_limit_bytes: The size limit of the on-disk cache.
+         memory_max_entries: The maximum number of entries in the in-memory cache.
+         enable_litellm_cache: Whether to enable LiteLLM cache.
++        compress: Compression codec for on-disk values: "gzip", "zlib", or None (default).
++        cull_limit: How many entries DiskCache may cull per write. Defaults to DiskCache's own default.
++        eviction_policy: DiskCache eviction policy, e.g. "least-recently-stored". Defaults to DiskCache's own default.
+     """
+     if enable_disk_cache and enable_litellm_cache:
+         raise ValueError(
+@@ -72,6 +78,9 @@ def configure_cache(
+         disk_cache_dir,
+         disk_size_limit_bytes,
+         memory_max_entries,
++        compress=compress,
++        cull_limit=cull_limit,
++        eviction_policy=eviction_policy,
+     )
+ 
+ 
+diff --git a/dspy/clients/cache.py b/dspy/clients/cache.py
+index bfa7dbde..717a0c51 100644
+--- a/dspy/clients/cache.py
++++ b/dspy/clients/cache.py
+@@ -1,10 +1,13 @@
+ import copy
++import gzip
+ import inspect
+ import logging
+ import threading
++import zlib
++from collections import Counter
+ from functools import wraps
+ from hashlib import sha256
+-from typing import Any, Dict, Optional
++from typing import Any, Dict, Literal, Optional
+ 
+ import cloudpickle
+ import pydantic
+@@ -12,8 +15,87 @@ import ujson
+ from cachetools import LRUCache
+ from diskcache import FanoutCache
+ 
++from dspy.dsp.utils.settings import settings
++
+ logger = logging.getLogger(__name__)
+ 
++# Cache events tracked by `Cache.stats()` and by per-call usage tracking.
++CACHE_STAT_KEYS = ("hits", "mem_hits", "disk_hits", "misses")
++
++# On-disk blob layout: b"DSPC" + 1 codec byte + payload (possibly compressed pickle).
++CACHE_MAGIC = b"DSPC"
++CODEC_NONE = 0x00
++CODEC_GZIP = 0x01
++CODEC_ZLIB = 0x02
++
++_CODEC_TO_ID = {"gzip": CODEC_GZIP, "zlib": CODEC_ZLIB}
++_ID_TO_CODEC = {codec_id: codec for codec, codec_id in _CODEC_TO_ID.items()}
++
++CompressionCodec = Literal["gzip", "zlib", None]
++
++
++def _normalize_codec(codec: Optional[str]) -> Optional[str]:
++    """Validate and canonicalize a compression codec name."""
++    if codec is None:
++        return None
++    if not isinstance(codec, str):
++        raise ValueError(f"Unsupported compression codec: {codec!r}. Use 'gzip', 'zlib', or None.")
++    normalized = codec.strip().lower()
++    if normalized in ("", "none"):
++        return None
++    if normalized not in _CODEC_TO_ID:
++        raise ValueError(f"Unsupported compression codec: {codec!r}. Use 'gzip', 'zlib', or None.")
++    return normalized
++
++
++def _compress(payload: bytes, codec: Optional[str]) -> bytes:
++    if codec == "gzip":
++        return gzip.compress(payload)
++    if codec == "zlib":
++        return zlib.compress(payload)
++    return payload
++
++
++def _decompress(payload: bytes, codec: Optional[str]) -> bytes:
++    if codec == "gzip":
++        return gzip.decompress(payload)
++    if codec == "zlib":
++        return zlib.decompress(payload)
++    return payload
++
++
++def encode_cache_value(value: Any, codec: Optional[str] = None) -> bytes:
++    """Serialize `value` into a magic-header-prefixed blob for the disk layer."""
++    codec = _normalize_codec(codec)
++    payload = cloudpickle.dumps(value)
++    codec_id = _CODEC_TO_ID[codec] if codec is not None else CODEC_NONE
++    return CACHE_MAGIC + bytes([codec_id]) + _compress(payload, codec)
++
++
++def decode_cache_value(blob: Any) -> Any:
++    """Deserialize a disk-layer blob, transparently handling legacy raw pickles."""
++    if isinstance(blob, (bytes, bytearray, memoryview)):
++        data = bytes(blob)
++        if len(data) >= 5 and data[:4] == CACHE_MAGIC:
++            codec_id = data[4]
++            if codec_id == CODEC_NONE:
++                codec = None
++            elif codec_id in _ID_TO_CODEC:
++                codec = _ID_TO_CODEC[codec_id]
++            else:
++                raise ValueError(f"Unknown DSPy cache codec id: {codec_id}")
++            return cloudpickle.loads(_decompress(data[5:], codec))
++        # No magic header: pre-feature entry holding a raw pickle. Pickles always start with the
++        # PROTO opcode, so anything else is a plain `bytes` value that must be returned untouched.
++        if data[:1] == b"\x80":
++            try:
++                return cloudpickle.loads(data)
++            except Exception:
++                return blob
++        return blob
++    # Pre-feature entries were stored as live objects by the disk layer.
++    return blob
++
+ 
+ class Cache:
+     """DSPy Cache
+@@ -30,7 +112,9 @@ class Cache:
+         disk_cache_dir: str,
+         disk_size_limit_bytes: Optional[int] = 1024 * 1024 * 10,
+         memory_max_entries: Optional[int] = 1000000,
+-
++        compress: CompressionCodec = None,
++        cull_limit: Optional[int] = None,
++        eviction_policy: Optional[str] = None,
+     ):
+         """
+         Args:
+@@ -39,25 +123,64 @@ class Cache:
+             disk_cache_dir: The directory where the disk cache is stored.
+             disk_size_limit_bytes: The maximum size of the disk cache (in bytes).
+             memory_max_entries: The maximum size of the in-memory cache (in number of items).
++            compress: Compression codec for on-disk values: "gzip", "zlib", or None (default).
++            cull_limit: How many entries DiskCache may cull per write. Defaults to DiskCache's own default.
++            eviction_policy: DiskCache eviction policy, e.g. "least-recently-stored". Defaults to DiskCache's own default.
+         """
+ 
+         self.enable_disk_cache = enable_disk_cache
+         self.enable_memory_cache = enable_memory_cache
++        self.compress = _normalize_codec(compress)
++        self.cull_limit = cull_limit
++        self.eviction_policy = eviction_policy
+         if self.enable_memory_cache:
+             self.memory_cache = LRUCache(maxsize=memory_max_entries)
+         else:
+             self.memory_cache = {}
+         if self.enable_disk_cache:
++            disk_cache_kwargs = {}
++            if cull_limit is not None:
++                disk_cache_kwargs["cull_limit"] = cull_limit
++            if eviction_policy is not None:
++                disk_cache_kwargs["eviction_policy"] = eviction_policy
+             self.disk_cache = FanoutCache(
+                 shards=16,
+                 timeout=10,
+                 directory=disk_cache_dir,
+                 size_limit=disk_size_limit_bytes,
++                **disk_cache_kwargs,
+             )
+         else:
+             self.disk_cache = {}
+ 
+         self._lock = threading.RLock()
++        self._stats = Counter(dict.fromkeys(CACHE_STAT_KEYS, 0))
++
++    def set_compression(self, codec: CompressionCodec) -> None:
++        """Change the on-disk compression codec used for subsequent writes."""
++        self.compress = _normalize_codec(codec)
++
++    def stats(self) -> Dict[str, int]:
++        """Return a snapshot of the cache hit/miss counters."""
++        with self._lock:
++            return {key: self._stats[key] for key in CACHE_STAT_KEYS}
++
++    def reset_stats(self) -> None:
++        """Reset all cache hit/miss counters to zero."""
++        with self._lock:
++            self._stats.clear()
++            self._stats.update(dict.fromkeys(CACHE_STAT_KEYS, 0))
++
++    def _record(self, event: str) -> None:
++        """Record a cache event in the global counters and in the active usage tracker, if any."""
++        with self._lock:
++            self._stats[event] += 1
++            if event in ("mem_hits", "disk_hits"):
++                self._stats["hits"] += 1
++
++        usage_tracker = settings.usage_tracker
++        if usage_tracker is not None:
++            usage_tracker.add_cache_usage(event)
+ 
+     def __contains__(self, key: str) -> bool:
+         """Check if a key is in the cache."""
+@@ -106,13 +229,16 @@ class Cache:
+         if self.enable_memory_cache and key in self.memory_cache:
+             with self._lock:
+                 response = self.memory_cache[key]
++            self._record("mem_hits")
+         elif self.enable_disk_cache and key in self.disk_cache:
+             # Found on disk but not in memory cache, add to memory cache
+-            response = self.disk_cache[key]
++            response = decode_cache_value(self.disk_cache[key])
+             if self.enable_memory_cache:
+                 with self._lock:
+                     self.memory_cache[key] = response
++            self._record("disk_hits")
+         else:
++            self._record("misses")
+             return None
+ 
+         response = copy.deepcopy(response)
+@@ -140,7 +266,7 @@ class Cache:
+ 
+         if self.enable_disk_cache:
+             try:
+-                self.disk_cache[key] = value
++                self.disk_cache[key] = encode_cache_value(value, self.compress)
+             except Exception as e:
+                 # Disk cache writing can fail for different reasons, e.g. disk full or the `value` is not picklable.
+                 logger.debug(f"Failed to put value in disk cache: {value}, {e}")
+diff --git a/dspy/primitives/prediction.py b/dspy/primitives/prediction.py
+index 670b816b..f9a52e54 100644
+--- a/dspy/primitives/prediction.py
++++ b/dspy/primitives/prediction.py
+@@ -10,6 +10,7 @@ class Prediction(Example):
+ 
+         self._completions = None
+         self._lm_usage = None
++        self._cache_usage = None
+ 
+     def get_lm_usage(self):
+         return self._lm_usage
+@@ -17,6 +18,12 @@ class Prediction(Example):
+     def set_lm_usage(self, value):
+         self._lm_usage = value
+ 
++    def get_cache_usage(self):
++        return self._cache_usage
++
++    def set_cache_usage(self, value):
++        self._cache_usage = value
++
+     @classmethod
+     def from_completions(cls, list_or_dict, signature=None):
+         obj = cls()
+diff --git a/dspy/primitives/program.py b/dspy/primitives/program.py
+index 39457c36..63d3e3fe 100644
+--- a/dspy/primitives/program.py
++++ b/dspy/primitives/program.py
+@@ -59,6 +59,7 @@ class Module(BaseModule, metaclass=ProgramMeta):
+                 with track_usage() as usage_tracker:
+                     output = self.forward(*args, **kwargs)
+                 output.set_lm_usage(usage_tracker.get_total_tokens())
++                output.set_cache_usage(usage_tracker.get_cache_usage())
+                 return output
+ 
+             return self.forward(*args, **kwargs)
+@@ -74,6 +75,7 @@ class Module(BaseModule, metaclass=ProgramMeta):
+                 with track_usage() as usage_tracker:
+                     output = await self.aforward(*args, **kwargs)
+                     output.set_lm_usage(usage_tracker.get_total_tokens())
++                    output.set_cache_usage(usage_tracker.get_cache_usage())
+                     return output
+ 
+             return await self.aforward(*args, **kwargs)
+diff --git a/dspy/utils/usage_tracker.py b/dspy/utils/usage_tracker.py
+index 5199f3ad..6ec0b140 100644
+--- a/dspy/utils/usage_tracker.py
++++ b/dspy/utils/usage_tracker.py
+@@ -1,11 +1,13 @@
+ """Usage tracking utilities for DSPy."""
+ 
+-from collections import defaultdict
++from collections import Counter, defaultdict
+ from contextlib import contextmanager
+-from typing import Any
++from typing import Any, Dict
+ 
+ from dspy.dsp.utils.settings import settings
+ 
++CACHE_STAT_KEYS = ("hits", "mem_hits", "disk_hits", "misses")
++
+ 
+ class UsageTracker:
+     """Tracks LM usage data within a context."""
+@@ -19,6 +21,8 @@ class UsageTracker:
+         #     ],
+         # }
+         self.usage_data = defaultdict(list)
++        # Cache events observed within this context, e.g. {"hits": 1, "mem_hits": 1, "misses": 2}.
++        self.cache_usage = Counter({key: 0 for key in CACHE_STAT_KEYS})
+ 
+     def _flatten_usage_entry(self, usage_entry) -> dict[str, dict[str, Any]]:
+         result = dict(usage_entry)
+@@ -59,6 +63,16 @@ class UsageTracker:
+             total_usage_by_lm[lm] = total_usage
+         return total_usage_by_lm
+ 
++    def add_cache_usage(self, event: str) -> None:
++        """Record a cache event (``mem_hits``, ``disk_hits`` or ``misses``)."""
++        self.cache_usage[event] += 1
++        if event in ("mem_hits", "disk_hits"):
++            self.cache_usage["hits"] += 1
++
++    def get_cache_usage(self) -> Dict[str, int]:
++        """Return the cache events tracked so far."""
++        return {key: self.cache_usage[key] for key in CACHE_STAT_KEYS}
++
+ 
+ @contextmanager
+ def track_usage():
+diff --git a/tests/clients/test_cache.py b/tests/clients/test_cache.py
+index edff1485..0d06422a 100644
+--- a/tests/clients/test_cache.py
++++ b/tests/clients/test_cache.py
+@@ -127,6 +127,76 @@ def test_cache_miss(cache):
+     assert result is None
+ 
+ 
++def test_stats_track_mem_hits_disk_hits_and_misses(cache):
++    """Test that cache statistics track memory hits, disk hits and misses."""
++    request = {"prompt": "Hello", "model": "openai/gpt-4o-mini"}
++    value = DummyResponse(message="response", usage={"prompt_tokens": 1})
++
++    assert cache.stats() == {"hits": 0, "mem_hits": 0, "disk_hits": 0, "misses": 0}
++
++    # Miss on an empty cache
++    assert cache.get(request) is None
++    assert cache.stats() == {"hits": 0, "mem_hits": 0, "disk_hits": 0, "misses": 1}
++
++    cache.put(request, value)
++
++    # Memory hit
++    assert cache.get(request).message == "response"
++    assert cache.stats() == {"hits": 1, "mem_hits": 1, "disk_hits": 0, "misses": 1}
++
++    # Disk hit (memory cache cleared, item is promoted back to memory)
++    cache.reset_memory_cache()
++    assert cache.get(request).message == "response"
++    assert cache.stats() == {"hits": 2, "mem_hits": 1, "disk_hits": 1, "misses": 1}
++    assert cache.cache_key(request) in cache.memory_cache
++
++    # The promoted item is now a memory hit
++    assert cache.get(request).message == "response"
++    assert cache.stats() == {"hits": 3, "mem_hits": 2, "disk_hits": 1, "misses": 1}
++
++    # Reset clears all counters
++    cache.reset_stats()
++    assert cache.stats() == {"hits": 0, "mem_hits": 0, "disk_hits": 0, "misses": 0}
++
++
++def test_stats_are_isolated_per_cache_instance(cache, tmp_path):
++    """Test that each cache instance keeps its own counters."""
++    other_cache = Cache(
++        enable_disk_cache=False,
++        enable_memory_cache=True,
++        disk_cache_dir=str(tmp_path),
++        disk_size_limit_bytes=0,
++        memory_max_entries=10,
++    )
++
++    cache.get({"prompt": "miss"})
++    assert cache.stats()["misses"] == 1
++    assert other_cache.stats()["misses"] == 0
++
++
++def test_stats_are_thread_safe(cache):
++    """Test that concurrent cache operations do not lose counter updates."""
++    import threading
++
++    request = {"prompt": "Hello", "model": "openai/gpt-4o-mini"}
++    cache.put(request, DummyResponse(message="response", usage={}))
++
++    def worker():
++        for _ in range(100):
++            cache.get(request)
++
++    threads = [threading.Thread(target=worker) for _ in range(8)]
++    for thread in threads:
++        thread.start()
++    for thread in threads:
++        thread.join()
++
++    stats = cache.stats()
++    assert stats["mem_hits"] == 800
++    assert stats["hits"] == 800
++    assert stats["misses"] == 0
++
++
+ def test_cache_key_error_handling(cache):
+     """Test error handling for unserializable objects."""
+ 
+@@ -280,3 +350,219 @@ async def test_request_cache_decorator_async(cache):
+         # Call with different arguments should compute again
+         result3 = await test_function(prompt="Different", model="openai/gpt-4o-mini")
+         assert result3 == "Response for Different with openai/gpt-4o-mini"
++
++
++@pytest.mark.parametrize("codec", ["gzip", "zlib", None])
++def test_compression_round_trip(tmp_path, codec):
++    """Values written with any codec must round-trip through the disk layer unchanged."""
++    cache = Cache(
++        enable_disk_cache=True,
++        enable_memory_cache=False,
++        disk_cache_dir=str(tmp_path),
++        disk_size_limit_bytes=1024 * 1024,
++        memory_max_entries=0,
++        compress=codec,
++    )
++    assert cache.compress == codec
++
++    request = {"prompt": "Hello", "model": "openai/gpt-4o-mini"}
++    value = DummyResponse(message="This is a test response", usage={"prompt_tokens": 10})
++    cache.put(request, value)
++
++    result = cache.get(request)
++    assert isinstance(result, DummyResponse)
++    assert result.message == value.message
++    assert result.usage == {}
++
++
++def test_compression_reduces_disk_size(tmp_path):
++    """Compressed blobs must be measurably smaller than uncompressed ones for large payloads."""
++    payload = {"text": "the quick brown fox jumps over the lazy dog " * 2000}
++    request = {"prompt": "large"}
++
++    sizes = {}
++    for codec in (None, "gzip", "zlib"):
++        cache = Cache(
++            enable_disk_cache=True,
++            enable_memory_cache=False,
++            disk_cache_dir=str(tmp_path / str(codec)),
++            disk_size_limit_bytes=1024 * 1024 * 10,
++            memory_max_entries=0,
++            compress=codec,
++        )
++        cache.put(request, payload)
++        key = cache.cache_key(request)
++        sizes[codec] = len(cache.disk_cache[key])
++        assert cache.get(request) == payload
++
++    assert sizes["gzip"] < sizes[None]
++    assert sizes["zlib"] < sizes[None]
++
++
++def test_legacy_uncompressed_entries_still_load(tmp_path):
++    """Entries written before the magic header existed must keep loading."""
++    import cloudpickle
++
++    cache = Cache(
++        enable_disk_cache=True,
++        enable_memory_cache=False,
++        disk_cache_dir=str(tmp_path),
++        disk_size_limit_bytes=1024 * 1024,
++        memory_max_entries=0,
++        compress="gzip",
++    )
++    request = {"prompt": "legacy"}
++    key = cache.cache_key(request)
++    # Simulate a pre-feature entry: a raw pickle with no magic header.
++    cache.disk_cache[key] = cloudpickle.dumps({"legacy": True})
++
++    assert cache.get(request) == {"legacy": True}
++
++
++def test_magic_header_layout(tmp_path):
++    """The on-disk blob must start with b"DSPC" followed by the codec byte."""
++    from dspy.clients.cache import CODEC_GZIP, CODEC_NONE, CODEC_ZLIB
++
++    expected = {None: CODEC_NONE, "gzip": CODEC_GZIP, "zlib": CODEC_ZLIB}
++    for codec, codec_id in expected.items():
++        cache = Cache(
++            enable_disk_cache=True,
++            enable_memory_cache=False,
++            disk_cache_dir=str(tmp_path / str(codec)),
++            disk_size_limit_bytes=1024 * 1024,
++            memory_max_entries=0,
++            compress=codec,
++        )
++        request = {"prompt": "header"}
++        cache.put(request, "value")
++        blob = cache.disk_cache[cache.cache_key(request)]
++        assert blob[:4] == b"DSPC"
++        assert blob[4] == codec_id
++
++
++def test_set_compression_switches_codec(tmp_path):
++    """`set_compression` changes the codec for subsequent writes while old entries still load."""
++    cache = Cache(
++        enable_disk_cache=True,
++        enable_memory_cache=False,
++        disk_cache_dir=str(tmp_path),
++        disk_size_limit_bytes=1024 * 1024,
++        memory_max_entries=0,
++    )
++    first = {"prompt": "first"}
++    cache.put(first, "uncompressed")
++
++    cache.set_compression("zlib")
++    assert cache.compress == "zlib"
++    second = {"prompt": "second"}
++    cache.put(second, "compressed")
++
++    assert cache.get(first) == "uncompressed"
++    assert cache.get(second) == "compressed"
++
++
++def test_invalid_compression_codec_rejected(tmp_path):
++    with pytest.raises(ValueError):
++        Cache(
++            enable_disk_cache=True,
++            enable_memory_cache=False,
++            disk_cache_dir=str(tmp_path),
++            disk_size_limit_bytes=1024 * 1024,
++            memory_max_entries=0,
++            compress="lzma",
++        )
++
++
++def test_eviction_knobs_are_applied(tmp_path):
++    """`cull_limit` and `eviction_policy` must reach the underlying DiskCache."""
++    cache = Cache(
++        enable_disk_cache=True,
++        enable_memory_cache=False,
++        disk_cache_dir=str(tmp_path),
++        disk_size_limit_bytes=1024 * 1024,
++        memory_max_entries=0,
++        cull_limit=3,
++        eviction_policy="least-frequently-used",
++    )
++    assert cache.cull_limit == 3
++    assert cache.eviction_policy == "least-frequently-used"
++    assert cache.disk_cache.cull_limit == 3
++    assert cache.disk_cache.eviction_policy == "least-frequently-used"
++
++
++def test_eviction_knobs_default_unchanged(tmp_path):
++    """Omitting the eviction knobs must keep DiskCache's own defaults."""
++    cache = Cache(
++        enable_disk_cache=True,
++        enable_memory_cache=False,
++        disk_cache_dir=str(tmp_path),
++        disk_size_limit_bytes=1024 * 1024,
++        memory_max_entries=0,
++    )
++    assert cache.cull_limit is None
++    assert cache.eviction_policy is None
++    assert cache.disk_cache.cull_limit == 10
++    assert cache.disk_cache.eviction_policy == "least-recently-stored"
++
++
++def test_configure_cache_applies_compression_and_eviction(tmp_path):
++    """`configure_cache` must forward the new knobs to the global cache."""
++    import dspy
++    from dspy.clients import configure_cache
++
++    original_cache = dspy.cache
++    try:
++        configure_cache(
++            enable_disk_cache=True,
++            enable_memory_cache=True,
++            disk_cache_dir=str(tmp_path),
++            disk_size_limit_bytes=1024 * 1024,
++            memory_max_entries=10,
++            compress="gzip",
++            cull_limit=4,
++            eviction_policy="least-frequently-used",
++        )
++        assert dspy.cache.compress == "gzip"
++        assert dspy.cache.cull_limit == 4
++        assert dspy.cache.eviction_policy == "least-frequently-used"
++        assert dspy.cache.disk_cache.cull_limit == 4
++        assert dspy.cache.disk_cache.eviction_policy == "least-frequently-used"
++
++        request = {"prompt": "configured"}
++        dspy.cache.put(request, {"answer": 42})
++        dspy.cache.reset_memory_cache()
++        assert dspy.cache.get(request) == {"answer": 42}
++    finally:
++        dspy.cache = original_cache
++
++
++def test_legacy_live_object_entries_still_load(tmp_path):
++    """Pre-feature entries stored as live objects (DiskCache's own pickle) must keep loading."""
++    cache = Cache(
++        enable_disk_cache=True,
++        enable_memory_cache=False,
++        disk_cache_dir=str(tmp_path),
++        disk_size_limit_bytes=1024 * 1024,
++        memory_max_entries=0,
++        compress="zlib",
++    )
++    request = {"prompt": "legacy-object"}
++    cache.disk_cache[cache.cache_key(request)] = {"legacy": "object"}
++
++    assert cache.get(request) == {"legacy": "object"}
++
++
++def test_legacy_raw_bytes_value_round_trips(tmp_path):
++    """A legacy entry whose value was plain bytes must not be mistaken for a pickle."""
++    cache = Cache(
++        enable_disk_cache=True,
++        enable_memory_cache=False,
++        disk_cache_dir=str(tmp_path),
++        disk_size_limit_bytes=1024 * 1024,
++        memory_max_entries=0,
++        compress="gzip",
++    )
++    request = {"prompt": "legacy-bytes"}
++    cache.disk_cache[cache.cache_key(request)] = b"not a pickle"
++
++    assert cache.get(request) == b"not a pickle"
+diff --git a/tests/predict/test_predict.py b/tests/predict/test_predict.py
+index e60cd14e..95107b2f 100644
+--- a/tests/predict/test_predict.py
++++ b/tests/predict/test_predict.py
+@@ -572,6 +572,65 @@ async def test_lm_usage_with_async():
+             assert results[3].get_lm_usage()["openai/gpt-4o-mini"]["total_tokens"] == 10
+ 
+ 
++def _fake_litellm_completion(request, num_retries=None, cache=None):
++    return ModelResponse(
++        choices=[{"message": {"content": "[[ ## answer ## ]]\nParis"}}],
++        usage={"total_tokens": 10},
++    )
++
++
++def test_cache_usage_with_track_usage(tmp_path):
++    program = Predict("question -> answer")
++    original_cache = dspy.cache
++    dspy.clients.configure_cache(
++        enable_disk_cache=True,
++        enable_memory_cache=True,
++        enable_litellm_cache=False,
++        disk_cache_dir=tmp_path / ".disk_cache",
++    )
++    dspy.settings.configure(lm=dspy.LM("openai/gpt-4o-mini", cache=True), track_usage=True)
++
++    try:
++        with patch("dspy.clients.lm.litellm_completion", new=_fake_litellm_completion):
++            # First call misses the cache
++            result = program(question="What is the capital of France?")
++            assert result.answer == "Paris"
++            assert result.get_cache_usage() == {"hits": 0, "mem_hits": 0, "disk_hits": 0, "misses": 1}
++
++            # Second call hits the memory cache
++            result = program(question="What is the capital of France?")
++            assert result.answer == "Paris"
++            assert result.get_cache_usage() == {"hits": 1, "mem_hits": 1, "disk_hits": 0, "misses": 0}
++
++        # Global stats accumulate independently of per-call stats
++        stats = dspy.cache.stats()
++        assert stats["hits"] == 1
++        assert stats["mem_hits"] == 1
++        assert stats["misses"] == 1
++    finally:
++        dspy.cache = original_cache
++
++
++def test_cache_usage_is_none_without_track_usage(tmp_path):
++    program = Predict("question -> answer")
++    original_cache = dspy.cache
++    dspy.clients.configure_cache(
++        enable_disk_cache=False,
++        enable_memory_cache=True,
++        enable_litellm_cache=False,
++        disk_cache_dir=tmp_path / ".disk_cache",
++    )
++    dspy.settings.configure(lm=dspy.LM("openai/gpt-4o-mini", cache=True), track_usage=False)
++
++    try:
++        with patch("dspy.clients.lm.litellm_completion", new=_fake_litellm_completion):
++            result = program(question="What is the capital of France?")
++
++        assert result.get_cache_usage() is None
++    finally:
++        dspy.cache = original_cache
++
++
+ def test_positional_arguments():
+     program = Predict("question -> answer")
+     with pytest.raises(ValueError) as e:
+diff --git a/tests/utils/test_usage_tracker.py b/tests/utils/test_usage_tracker.py
+index 70244b32..fb25e02e 100644
+--- a/tests/utils/test_usage_tracker.py
++++ b/tests/utils/test_usage_tracker.py
+@@ -229,3 +229,38 @@ def test_merge_usage_entries_with_none_values():
+     assert total_usage["gpt-4o-mini"]["completion_tokens_details"]["audio_tokens"] == 1
+     assert total_usage["gpt-4o-mini"]["completion_tokens_details"]["accepted_prediction_tokens"] == 1
+     assert total_usage["gpt-4o-mini"]["completion_tokens_details"]["rejected_prediction_tokens"] == 1
++
++
++def test_cache_usage_tracking():
++    """Test that cache events are tracked per usage tracker."""
++    tracker = UsageTracker()
++    assert tracker.get_cache_usage() == {"hits": 0, "mem_hits": 0, "disk_hits": 0, "misses": 0}
++
++    tracker.add_cache_usage("misses")
++    tracker.add_cache_usage("mem_hits")
++    tracker.add_cache_usage("disk_hits")
++
++    assert tracker.get_cache_usage() == {"hits": 2, "mem_hits": 1, "disk_hits": 1, "misses": 1}
++
++
++def test_cache_usage_is_tracked_in_context(tmp_path):
++    """Test that cache events are recorded in the active usage tracker."""
++    from dspy.clients.cache import Cache
++
++    cache = Cache(
++        enable_disk_cache=False,
++        enable_memory_cache=True,
++        disk_cache_dir=str(tmp_path),
++        disk_size_limit_bytes=0,
++        memory_max_entries=10,
++    )
++    request = {"prompt": "Hello"}
++
++    with track_usage() as tracker:
++        cache.get(request)
++        cache.put(request, "value")
++        cache.get(request)
++
++    assert tracker.get_cache_usage() == {"hits": 1, "mem_hits": 1, "disk_hits": 0, "misses": 1}
++    # Global stats are tracked independently of the per-call tracker
++    assert cache.stats() == {"hits": 1, "mem_hits": 1, "disk_hits": 0, "misses": 1}

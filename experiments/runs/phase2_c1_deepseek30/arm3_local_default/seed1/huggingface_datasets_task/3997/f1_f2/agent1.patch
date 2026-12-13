@@ -1,0 +1,82 @@
+diff --git a/tests/features/test_features.py b/tests/features/test_features.py
+index 9a563f96d..75889b1ed 100644
+--- a/tests/features/test_features.py
++++ b/tests/features/test_features.py
+@@ -1,3 +1,5 @@
++import copy
++import pickle
+ from dataclasses import asdict
+ from unittest import TestCase
+ from unittest.mock import patch
+@@ -8,7 +10,7 @@ import pyarrow as pa
+ import pytest
+ 
+ from datasets.arrow_dataset import Dataset
+-from datasets.features import ClassLabel, Features, Sequence, Value
++from datasets.features import Audio, ClassLabel, Features, Image, Sequence, Value
+ from datasets.features.features import (
+     _arrow_to_datasets_dtype,
+     _cast_to_python_objects,
+@@ -233,6 +235,62 @@ class FeaturesTest(TestCase):
+         assert flattened_features == {"foo.bar": [{"my_value": Value("int32")}]}
+         assert features == _features, "calling flatten shouldn't alter the current features"
+ 
++    def test_column_requires_decoding_is_synced_with_features(self):
++        features = Features({"text": Value("string"), "image": Image()})
++        assert features._column_requires_decoding == {"text": False, "image": True}
++
++        features["audio"] = Audio()
++        assert features._column_requires_decoding == {"text": False, "image": True, "audio": True}
++
++        features["text"] = Image()
++        assert features._column_requires_decoding == {"text": True, "image": True, "audio": True}
++
++        del features["image"]
++        assert features._column_requires_decoding == {"text": True, "audio": True}
++
++        features.update({"label": ClassLabel(names=["a", "b"]), "text": Value("string")})
++        assert features._column_requires_decoding == {"text": False, "audio": True, "label": False}
++
++        features.update([("other", Image())], extra=Value("int32"))
++        assert features._column_requires_decoding == {
++            "text": False,
++            "audio": True,
++            "label": False,
++            "other": True,
++            "extra": False,
++        }
++
++        popped = features.pop("audio")
++        assert isinstance(popped, Audio)
++        assert features._column_requires_decoding == {"text": False, "label": False, "other": True, "extra": False}
++
++        key, value = features.popitem()
++        assert key == "extra" and value == Value("int32")
++        assert features._column_requires_decoding == {"text": False, "label": False, "other": True}
++
++        assert features.setdefault("new", Image()) == Image()
++        assert features.setdefault("text", Image()) == Value("string")
++        assert features._column_requires_decoding == {"text": False, "label": False, "other": True, "new": True}
++
++        features.clear()
++        assert features._column_requires_decoding == {}
++
++    def test_column_requires_decoding_is_synced_after_copy_and_pickle(self):
++        features = Features({"text": Value("string"), "image": Image()})
++
++        for other in (features.copy(), copy.deepcopy(features), pickle.loads(pickle.dumps(features))):
++            assert other == features
++            assert other._column_requires_decoding == {"text": False, "image": True}
++            other["audio"] = Audio()
++            assert other._column_requires_decoding == {"text": False, "image": True, "audio": True}
++            assert features._column_requires_decoding == {"text": False, "image": True}
++
++    def test_column_requires_decoding_is_synced_after_flatten(self):
++        features = Features({"foo": {"bar": Image()}, "text": Value("string")})
++        flattened_features = features.flatten()
++        assert flattened_features == {"foo.bar": Image(), "text": Value("string")}
++        assert flattened_features._column_requires_decoding == {"foo.bar": True, "text": False}
++
+ 
+ def test_classlabel_init(tmp_path_factory):
+     names = ["negative", "positive"]

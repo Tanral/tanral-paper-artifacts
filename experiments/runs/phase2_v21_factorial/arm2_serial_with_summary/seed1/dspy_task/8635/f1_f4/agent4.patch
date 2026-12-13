@@ -1,0 +1,545 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..01790e64
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,20 @@
++# Repository Notes
++
++## Layout
++- `dspy/` library code; `tests/` mirrors it (`tests/propose`, `tests/teleprompt`, ...).
++- Proposer logic lives in `dspy/propose/grounded_proposer.py` (signatures + `GroundedProposer`).
++
++## Conventions
++- Lint/format: `python -m ruff check <paths>` and `python -m ruff format --diff <paths>`.
++  Note: the repo is not fully `ruff format`-clean; only format the lines you touch.
++- Tests: `python -m pytest tests/propose tests/teleprompt -q`.
++- `tests/signatures/test_adapter_image.py` requires network access and fails offline.
++
++## Gotchas
++- DSPy cache keys depend on prompt text + LM kwargs. Prefer varying prompt text
++  (e.g. an ignorable `cache_salt` input field) over mutating `lm.kwargs`.
++- `GroundedProposer.rng` is seeded upstream; use it for reproducible randomness.
++- `GroundedProposer(max_description_chars=..., truncate_description=True)` caps
++  program/module descriptions via `_truncate_description_at_sentence_boundary`
++  (sentence boundaries `. `, `! `, `? `); `max_description_chars=None` or
++  `truncate_description=False` disables truncation.
+diff --git a/dspy/propose/grounded_proposer.py b/dspy/propose/grounded_proposer.py
+index 13722b4b..5aec4643 100644
+--- a/dspy/propose/grounded_proposer.py
++++ b/dspy/propose/grounded_proposer.py
+@@ -25,6 +25,24 @@ TIPS = {
+ 
+ ### SIGNATURES USED TO HELP WITH INSTRUCTION GENERATION ###
+ 
++SENTENCE_BOUNDARIES = (". ", "! ", "? ")
++
++
++def _truncate_at_sentence_boundary(description: str, max_chars: int | None) -> str:
++    """Trim `description` to the last complete sentence that fits under `max_chars`."""
++    if max_chars is None or len(description) <= max_chars:
++        return description
++
++    # A boundary at index i yields `description[:i + 2] + "…"` (length i + 3), so only
++    # boundaries starting at or before `max_chars - 4` keep the result strictly under the cap.
++    window = description[: max(max_chars - 2, 0)]
++    boundary_start = max(window.rfind(boundary) for boundary in SENTENCE_BOUNDARIES)
++    if boundary_start != -1:
++        # Keep the boundary's trailing space before appending the ellipsis.
++        return description[: boundary_start + 2] + "…"
++    return description[: max(max_chars - 1, 0)] + "…"
++
++
+ class DescribeProgram(dspy.Signature):
+     (
+         """Below is some pseudo-code for a pipeline that solves tasks with calls to language models. Please describe what type of task this program appears to be designed to solve, and how it appears to work."""
+@@ -43,6 +61,11 @@ class DescribeProgram(dspy.Signature):
+         desc="Describe what task the program is designed to solve, and how it goes about solving this task.",
+         prefix="SUMMARY OF PROGRAM ABOVE:",
+     )
++    cache_salt = dspy.InputField(
++        format=str,
++        desc="For caching only. Ignored by the model.",
++        prefix="CACHE SALT (IGNORE):",
++    )
+ 
+ 
+ class DescribeModule(dspy.Signature):
+@@ -70,6 +93,11 @@ class DescribeModule(dspy.Signature):
+         desc="Description of the module's role in the broader program.",
+         prefix="MODULE DESCRIPTION:",
+     )
++    cache_salt = dspy.InputField(
++        format=str,
++        desc="For caching only. Ignored by the model.",
++        prefix="CACHE SALT (IGNORE):",
++    )
+ 
+ 
+ def generate_instruction_class(
+@@ -128,6 +156,11 @@ def generate_instruction_class(
+             desc="Propose an instruction that will be used to prompt a Language Model to perform this task.",
+             prefix="PROPOSED INSTRUCTION:",
+         )
++        cache_salt = dspy.InputField(
++            format=str,
++            desc="For caching only. Ignored by the model.",
++            prefix="CACHE SALT (IGNORE):",
++        )
+ 
+     return dspy.Predict(GenerateSingleModuleInstruction)
+ 
+@@ -143,6 +176,8 @@ class GenerateModuleInstruction(dspy.Module):
+         use_instruct_history=True,
+         use_tip=True,
+         verbose=False,
++        max_description_chars: int | None = 2000,
++        truncate_description: bool = True,
+     ):
+         super().__init__()
+         self.use_dataset_summary = use_dataset_summary
+@@ -151,6 +186,8 @@ class GenerateModuleInstruction(dspy.Module):
+         self.use_instruct_history = use_instruct_history
+         self.use_tip = use_tip
+         self.verbose = verbose
++        self.max_description_chars = max_description_chars
++        self.truncate_description = truncate_description
+ 
+         self.program_code_string = program_code_string
+         self.describe_program = dspy.Predict(DescribeProgram)
+@@ -173,6 +210,7 @@ class GenerateModuleInstruction(dspy.Module):
+         data_summary,
+         num_demos_in_context=3,
+         tip=None,
++        cache_salt=None,
+     ):
+         def gather_examples_from_sets(candidate_sets, max_examples):
+             """Helper function to gather up to augmented examples from given sets."""
+@@ -214,9 +252,16 @@ class GenerateModuleInstruction(dspy.Module):
+             try:
+                 program_description = strip_prefix(
+                     self.describe_program(
+-                        program_code=self.program_code_string, program_example=task_demos,
++                        program_code=self.program_code_string,
++                        program_example=task_demos,
++                        cache_salt=cache_salt,
+                     ).program_description,
+                 )
++                if self.truncate_description and self.max_description_chars is not None:
++                    program_description = _truncate_at_sentence_boundary(
++                        program_description,
++                        self.max_description_chars,
++                    )
+                 if self.verbose:
+                     print(f"PROGRAM DESCRIPTION: {program_description}")
+ 
+@@ -240,7 +285,13 @@ class GenerateModuleInstruction(dspy.Module):
+                     program_example=task_demos,
+                     module=module_code,
+                     max_depth=10,
++                    cache_salt=cache_salt,
+                 ).module_description
++                if self.truncate_description and self.max_description_chars is not None:
++                    module_description = _truncate_at_sentence_boundary(
++                        module_description,
++                        self.max_description_chars,
++                    )
+             except Exception as e:
+                 if self.verbose:
+                     print(f"Error getting program description. Running without program aware proposer. Error: {e}")
+@@ -260,6 +311,7 @@ class GenerateModuleInstruction(dspy.Module):
+             tip=tip,
+             basic_instruction=basic_instruction,
+             previous_instructions=previous_instructions,
++            cache_salt=cache_salt,
+         )
+ 
+         proposed_instruction = strip_prefix(instruct.proposed_instruction)
+@@ -284,7 +336,9 @@ class GroundedProposer(Proposer):
+         set_tip_randomly=True,
+         set_history_randomly=True,
+         verbose=False,
+-        rng=None
++        rng=None,
++        max_description_chars: int | None = 2000,
++        truncate_description: bool = True,
+     ):
+         super().__init__()
+         self.program_aware = program_aware
+@@ -297,6 +351,8 @@ class GroundedProposer(Proposer):
+         self.set_history_randomly=set_history_randomly
+         self.verbose = verbose
+         self.rng = rng or random
++        self.max_description_chars = max_description_chars
++        self.truncate_description = truncate_description
+ 
+         self.prompt_model = get_prompt_model(prompt_model)
+ 
+@@ -323,6 +379,36 @@ class GroundedProposer(Proposer):
+                 self.use_dataset_summary = False
+                 print("")
+ 
++    def _cache_salt(self, pred_i: int, demo_set_i: int) -> str:
++        # Deterministic given self.rng (seeded upstream) + stable IDs
++        try:
++            base = self.rng.getrandbits(64)
++            if not isinstance(base, int):
++                raise TypeError("getrandbits did not return an int")
++        except Exception:
++            # Fallback for RNGs without a usable getrandbits (e.g. simple mocks)
++            base = (
++                (int(pred_i) * 0x9E3779B97F4A7C15)
++                ^ (int(demo_set_i) * 0xBF58476D1CE4E5B9)
++            ) & 0xFFFFFFFFFFFFFFFF
++        n = base ^ ((pred_i & 0xFFFF) << 16) ^ (demo_set_i & 0xFFFF)
++        # Base32 (no padding) for compact ASCII salt
++        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
++        out = []
++        x = n
++        for _ in range(13):  # 13*5=65 bits coverage
++            out.append(alphabet[x & 31])
++            x >>= 5
++        return "".join(out)
++
++    def _truncate_description_at_sentence_boundary(self, description: str, max_chars: int | None = None) -> str:
++        """Trim a description to the last complete sentence that fits under `max_chars`."""
++        if not self.truncate_description:
++            return description
++        if max_chars is None:
++            max_chars = self.max_description_chars
++        return _truncate_at_sentence_boundary(description, max_chars)
++
+     def propose_instructions_for_program(
+         self,
+         trainset,
+@@ -390,7 +476,7 @@ class GroundedProposer(Proposer):
+         program,
+         predictor,
+         pred_i,
+-        T, # noqa: N803
++        T,  # noqa: N803 - kept for API compatibility; no kwarg modulation
+         demo_candidates,
+         demo_set_i,
+         trial_logs,
+@@ -411,17 +497,16 @@ class GroundedProposer(Proposer):
+             use_task_demos=self.use_task_demos and demo_candidates,
+             use_instruct_history=self.use_instruct_history and instruction_history,
+             use_tip=self.use_tip,
+-            verbose=self.verbose
++            verbose=self.verbose,
++            max_description_chars=self.max_description_chars,
++            truncate_description=self.truncate_description,
+         )
+ 
+-        # Generate a new instruction for our predictor, using the temperature specified for this round
+-        original_temp = self.prompt_model.kwargs["temperature"]
+-
+-        epsilon = self.rng.uniform(0.01, 0.05)
+-        modified_temp = T + epsilon
++        # Generate a new instruction for our predictor. `T` is kept for API
++        # compatibility; no kwarg modulation.
++        cache_salt = self._cache_salt(pred_i=pred_i, demo_set_i=demo_set_i)
+ 
+         with dspy.settings.context(lm=self.prompt_model):
+-            self.prompt_model.kwargs["temperature"] = modified_temp
+             proposed_instruction = instruction_generator(
+                 demo_candidates=demo_candidates,
+                 pred_i=pred_i,
+@@ -431,8 +516,8 @@ class GroundedProposer(Proposer):
+                 previous_instructions=instruction_history,
+                 num_demos_in_context = self.num_demos_in_context,
+                 tip=tip,
++                cache_salt=cache_salt,
+             ).proposed_instruction
+-        self.prompt_model.kwargs["temperature"] = original_temp
+ 
+         # Log the trace used to generate the new instruction, along with the new instruction itself
+         if self.verbose:
+diff --git a/tests/propose/test_grounded_proposer.py b/tests/propose/test_grounded_proposer.py
+index 252afe8a..d8b8511b 100644
+--- a/tests/propose/test_grounded_proposer.py
++++ b/tests/propose/test_grounded_proposer.py
+@@ -1,10 +1,20 @@
++import random
++import re
++
+ import pytest
+ 
+ import dspy
+ from dspy.predict import Predict
+-from dspy.propose.grounded_proposer import GroundedProposer
++from dspy.propose.grounded_proposer import (
++    DescribeModule,
++    DescribeProgram,
++    GroundedProposer,
++    generate_instruction_class,
++)
+ from dspy.utils.dummies import DummyLM
+ 
++SALT_ALPHABET = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
++
+ 
+ @pytest.mark.parametrize(
+     "demo_candidates",
+@@ -52,3 +62,261 @@ def test_propose_instruction_for_predictor(demo_candidates):
+         tip=None,
+     )
+     assert result == "instruction"
++
++
++def _make_proposer(seed=0, rng=None):
++    prompt_model = DummyLM([{"proposed_instruction": "instruction"}] * 20)
++    program = Predict("question -> answer")
++    proposer = GroundedProposer(
++        prompt_model=prompt_model,
++        program=program,
++        trainset=[],
++        verbose=False,
++        rng=rng if rng is not None else random.Random(seed),
++    )
++    return proposer, program
++
++
++def test_cache_salt_is_deterministic_ascii_and_index_dependent():
++    proposer, _ = _make_proposer(seed=42)
++
++    salt = proposer._cache_salt(pred_i=0, demo_set_i=0)
++    assert len(salt) == 13
++    assert salt.isascii()
++    assert set(salt) <= SALT_ALPHABET
++
++    # Deterministic for the same seeded RNG and indices
++    same_seed_proposer, _ = _make_proposer(seed=42)
++    assert same_seed_proposer._cache_salt(pred_i=0, demo_set_i=0) == salt
++
++    # Different indices produce different salts
++    assert proposer._cache_salt(pred_i=1, demo_set_i=0) != salt
++    assert proposer._cache_salt(pred_i=0, demo_set_i=1) != salt
++
++
++def test_cache_salt_falls_back_without_getrandbits():
++    class SimpleRng:
++        def random(self):
++            return 0.9
++
++        def choice(self, seq):
++            return seq[0]
++
++    proposer, _ = _make_proposer(rng=SimpleRng())
++
++    salt = proposer._cache_salt(pred_i=0, demo_set_i=0)
++    assert len(salt) == 13
++    assert set(salt) <= SALT_ALPHABET
++    assert proposer._cache_salt(pred_i=0, demo_set_i=0) == salt
++    assert proposer._cache_salt(pred_i=1, demo_set_i=0) != salt
++
++
++def test_cache_salt_fields_exist_on_all_signatures():
++    assert "cache_salt" in DescribeProgram.input_fields
++    assert "cache_salt" in DescribeModule.input_fields
++    assert "cache_salt" in generate_instruction_class().signature.input_fields
++
++
++def test_propose_instruction_does_not_modify_temperature_and_uses_consistent_salt():
++    def run(seed):
++        captured = []
++
++        class CapturingLM(DummyLM):
++            def __call__(self, prompt=None, messages=None, **kwargs):
++                captured.append(str(prompt if prompt is not None else messages))
++                return super().__call__(prompt=prompt, messages=messages, **kwargs)
++
++        prompt_model = CapturingLM([{"proposed_instruction": "instruction"}] * 20)
++        program = Predict("question -> answer")
++        proposer = GroundedProposer(
++            prompt_model=prompt_model, program=program, trainset=[], verbose=False, rng=random.Random(seed)
++        )
++
++        kwargs_before = dict(prompt_model.kwargs)
++        result = proposer.propose_instruction_for_predictor(
++            program=program,
++            predictor=None,
++            pred_i=0,
++            T=0.5,
++            demo_candidates=None,
++            demo_set_i=0,
++            trial_logs={},
++            tip=None,
++        )
++
++        assert result == "instruction"
++        assert prompt_model.kwargs == kwargs_before
++        return captured
++
++    captured = run(7)
++    salts = re.findall(r"cache_salt ## \]\]\\n([A-Z2-7]{13})", "\n".join(captured))
++    assert len(salts) == 3
++    assert len(set(salts)) == 1
++
++    # Same seed reproduces the same salt; a different seed changes it.
++    assert run(7) == captured
++    other_salts = re.findall(r"cache_salt ## \]\]\\n([A-Z2-7]{13})", "\n".join(run(8)))
++    assert other_salts and other_salts[0] != salts[0]
++
++
++def test_truncate_description_under_cap_is_unchanged():
++    proposer, _ = _make_proposer()
++    text = "Short description. It fits."
++    assert proposer._truncate_description_at_sentence_boundary(text, 2000) == text
++    assert proposer._truncate_description_at_sentence_boundary(text, len(text)) == text
++
++
++def test_truncate_description_at_sentence_boundary():
++    proposer, _ = _make_proposer()
++    text = "First sentence. Second sentence. Third sentence that is quite long."
++    truncated = proposer._truncate_description_at_sentence_boundary(text, 40)
++
++    assert truncated.endswith("…")
++    assert truncated[:-1].endswith(". ")
++    assert len(truncated) < 40
++    assert text.startswith(truncated[:-1])
++
++
++def test_truncate_description_hard_cut_without_boundary():
++    proposer, _ = _make_proposer()
++    text = "a" * 100
++    truncated = proposer._truncate_description_at_sentence_boundary(text, 10)
++
++    assert truncated == "a" * 9 + "…"
++
++
++def test_truncate_description_disabled_when_none():
++    proposer, _ = _make_proposer()
++    text = "a" * 100
++    assert proposer._truncate_description_at_sentence_boundary(text, None) == text
++
++    proposer.max_description_chars = None
++    assert proposer._truncate_description_at_sentence_boundary(text) == text
++
++
++def test_propose_instruction_truncates_long_descriptions():
++    long_program_description = "Program sentence one. " + "Program sentence two. " * 200
++    long_module_description = "Module sentence one. " + "Module sentence two. " * 200
++
++    captured = []
++
++    class CapturingLM(DummyLM):
++        def __call__(self, prompt=None, messages=None, **kwargs):
++            captured.append(str(prompt if prompt is not None else messages))
++            return super().__call__(prompt=prompt, messages=messages, **kwargs)
++
++    prompt_model = CapturingLM(
++        [
++            {"program_description": long_program_description},
++            {"module_description": long_module_description},
++            {"proposed_instruction": "instruction"},
++        ]
++    )
++    program = Predict("question -> answer")
++    proposer = GroundedProposer(
++        prompt_model=prompt_model,
++        program=program,
++        trainset=[],
++        verbose=False,
++        rng=random.Random(0),
++        use_dataset_summary=False,
++        max_description_chars=100,
++    )
++
++    result = proposer.propose_instruction_for_predictor(
++        program=program,
++        predictor=None,
++        pred_i=0,
++        T=0.5,
++        demo_candidates=None,
++        demo_set_i=0,
++        trial_logs={},
++        tip=None,
++    )
++
++    assert result == "instruction"
++    assert len(captured) == 3
++    assert long_program_description not in captured[1]
++    assert long_module_description not in captured[2]
++    assert "…" in captured[1]
++    assert "…" in captured[2]
++
++
++def test_propose_instruction_keeps_descriptions_when_truncation_disabled():
++    long_program_description = "Program sentence one. " + "Program sentence two. " * 200
++    long_module_description = "Module sentence one. " + "Module sentence two. " * 200
++
++    captured = []
++
++    class CapturingLM(DummyLM):
++        def __call__(self, prompt=None, messages=None, **kwargs):
++            captured.append(str(prompt if prompt is not None else messages))
++            return super().__call__(prompt=prompt, messages=messages, **kwargs)
++
++    prompt_model = CapturingLM(
++        [
++            {"program_description": long_program_description},
++            {"module_description": long_module_description},
++            {"proposed_instruction": "instruction"},
++        ]
++    )
++    program = Predict("question -> answer")
++    proposer = GroundedProposer(
++        prompt_model=prompt_model,
++        program=program,
++        trainset=[],
++        verbose=False,
++        rng=random.Random(0),
++        use_dataset_summary=False,
++        max_description_chars=None,
++    )
++
++    result = proposer.propose_instruction_for_predictor(
++        program=program,
++        predictor=None,
++        pred_i=0,
++        T=0.5,
++        demo_candidates=None,
++        demo_set_i=0,
++        trial_logs={},
++        tip=None,
++    )
++
++    assert result == "instruction"
++    assert long_program_description.strip() in captured[1]
++    assert long_module_description.strip() in captured[2]
++
++
++def test_truncate_description_handles_all_sentence_boundaries():
++    proposer, _ = _make_proposer()
++
++    for boundary in (". ", "! ", "? "):
++        text = f"First sentence{boundary}Second sentence{boundary}Third sentence that is long."
++        truncated = proposer._truncate_description_at_sentence_boundary(text, 40)
++
++        assert truncated.endswith("…")
++        assert truncated[:-1].endswith(boundary)
++        assert len(truncated) < 40
++
++
++def test_truncate_description_result_is_strictly_under_cap():
++    proposer, _ = _make_proposer()
++
++    for cap in (20, 40, 100):
++        text = "Sentence one. " * 50
++        truncated = proposer._truncate_description_at_sentence_boundary(text, cap)
++        assert truncated.endswith("…")
++        assert truncated[:-1].endswith(". ")
++        assert len(truncated) < cap
++
++
++def test_max_description_chars_defaults_to_2000():
++    prompt_model = DummyLM([{"proposed_instruction": "instruction"}] * 10)
++    proposer = GroundedProposer(
++        prompt_model=prompt_model,
++        program=Predict("question -> answer"),
++        trainset=[],
++        verbose=False,
++    )
++
++    assert proposer.max_description_chars == 2000

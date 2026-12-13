@@ -1,0 +1,131 @@
+diff --git a/src/MatrixClientPeg.ts b/src/MatrixClientPeg.ts
+index e6eb94924d..fad038284c 100644
+--- a/src/MatrixClientPeg.ts
++++ b/src/MatrixClientPeg.ts
+@@ -38,9 +38,11 @@ import { crossSigningCallbacks, tryToUnlockSecretStorageWithDehydrationKey } fro
+ import SecurityCustomisations from "./customisations/Security";
+ import { SlidingSyncManager } from "./SlidingSyncManager";
+ import CryptoStoreTooNewDialog from "./components/views/dialogs/CryptoStoreTooNewDialog";
++import ErrorDialog from "./components/views/dialogs/ErrorDialog";
+ import { _t } from "./languageHandler";
+ import { SettingLevel } from "./settings/SettingLevel";
+ import MatrixClientBackedController from "./settings/controllers/MatrixClientBackedController";
++import PlatformPeg from "./PlatformPeg";
+ 
+ export interface IMatrixClientCreds {
+     homeserverUrl: string;
+@@ -139,12 +141,19 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+     // used if we tear it down & recreate it with a different store
+     private currentClientCreds: IMatrixClientCreds;
+ 
++    // the store which currently has a recovery listener attached, so that we only ever
++    // register a single listener for a given store
++    private storeWithCloseListener: MatrixClient["store"] | null = null;
++    private storeCloseHandled = false;
++
+     public get(): MatrixClient {
+         return this.matrixClient;
+     }
+ 
+     public unset(): void {
+         this.matrixClient = null;
++        this.storeWithCloseListener = null;
++        this.storeCloseHandled = false;
+ 
+         MatrixActionCreators.stop();
+     }
+@@ -237,6 +246,16 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+ 
+         opts.intentionalMentions = SettingsStore.getValue("feature_intentional_mentions");
+ 
++        // Persistent stores (IndexedDB in particular) can be closed out from under us by
++        // browser storage pressure or administrative eviction. Register one listener per
++        // assigned store so a closure is handled exactly once.
++        const store = this.matrixClient?.store;
++        if (store && store !== this.storeWithCloseListener) {
++            this.storeWithCloseListener = store;
++            this.storeCloseHandled = false;
++            store.once("closed", () => this.handleStoreClosed(opts));
++        }
++
+         // Connect the matrix client to the dispatcher and setting handlers
+         MatrixActionCreators.start(this.matrixClient);
+         MatrixClientBackedSettingsHandler.matrixClient = this.matrixClient;
+@@ -245,6 +264,64 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+         return opts;
+     }
+ 
++    /**
++     * Handle the unexpected closure of the client's backing store. Guests are reloaded
++     * immediately, while authenticated sessions get an error dialog and fall back to an
++     * in-memory store using the options which were produced by {@link assign}.
++     *
++     * @param opts The options used to start the client.
++     */
++    private async handleStoreClosed(opts: IStartClientOpts): Promise<void> {
++        const client = this.matrixClient;
++        if (!client?.store || this.storeCloseHandled) {
++            return;
++        }
++        this.storeCloseHandled = true;
++
++        logger.log("MatrixClientPeg: MatrixClient store closed");
++
++        if (client.isGuest()) {
++            PlatformPeg.get()?.reload();
++            return;
++        }
++
++        const stopClient = async (): Promise<void> => {
++            try {
++                await client.stopClient();
++            } catch (err) {
++                logger.error("MatrixClientPeg: Error stopping MatrixClient after store closure", err);
++            }
++        };
++        const stopClientPromise = stopClient();
++
++        Modal.createDialog(ErrorDialog, {
++            title: _t("Error"),
++            description: _t(
++                "Your browser's storage was closed unexpectedly. Please reload the app to continue.",
++            ),
++            button: _t("Reload"),
++            onFinished: () => PlatformPeg.get()?.reload(),
++        });
++
++        await stopClientPromise;
++
++        try {
++            // Keep the authenticated session usable while the user acknowledges the dialog by
++            // replacing the failed store with an in-memory one and restarting the client.
++            const store = new MemoryStore({ localStorage });
++            await store.startup();
++            if (this.matrixClient !== client) {
++                return;
++            }
++            client.store = store;
++
++            await client.startClient(opts);
++            logger.log("MatrixClientPeg: MatrixClient restarted with a memory store");
++        } catch (err) {
++            logger.error("MatrixClientPeg: Failed to restart MatrixClient with a memory store", err);
++        }
++    }
++
+     /**
+      * Attempt to initialize the crypto layer on a newly-created MatrixClient
+      */
+diff --git a/src/i18n/strings/en_EN.json b/src/i18n/strings/en_EN.json
+index c070fa40d3..97c8e24bb5 100644
+--- a/src/i18n/strings/en_EN.json
++++ b/src/i18n/strings/en_EN.json
+@@ -102,6 +102,8 @@
+     "Try again": "Try again",
+     "Your homeserver was unreachable and was not able to log you in. Please try again. If this continues, please contact your homeserver administrator.": "Your homeserver was unreachable and was not able to log you in. Please try again. If this continues, please contact your homeserver administrator.",
+     "Your homeserver rejected your log in attempt. This could be due to things just taking too long. Please try again. If this continues, please contact your homeserver administrator.": "Your homeserver rejected your log in attempt. This could be due to things just taking too long. Please try again. If this continues, please contact your homeserver administrator.",
++    "Your browser's storage was closed unexpectedly. Please reload the app to continue.": "Your browser's storage was closed unexpectedly. Please reload the app to continue.",
++    "Reload": "Reload",
+     "Empty room": "Empty room",
+     "%(user1)s and %(user2)s": "%(user1)s and %(user2)s",
+     "%(user)s and %(count)s others|other": "%(user)s and %(count)s others",

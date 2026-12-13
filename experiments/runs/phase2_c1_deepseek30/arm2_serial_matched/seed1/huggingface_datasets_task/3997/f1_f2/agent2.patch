@@ -1,0 +1,186 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 000000000..33da86b5f
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,26 @@
++# Repository notes
++
++## Project
++HuggingFace `datasets` (version `2.0.1.dev0`), source under `src/datasets/`.
++
++## Environment quirks
++- Python 3.12 with numpy 2 / pandas / soundfile incompatibilities: many tests in
++  `tests/test_arrow_dataset.py`, `tests/test_formatting.py` fail regardless of changes.
++  Always capture a baseline (`git stash`) before judging failures.
++- `absl` and `Pillow` are not installed. `tests/test_arrow_dataset.py` needs
++  `absl.testing.parameterized`; a shim can be placed in `/tmp/shim` and used via
++  `PYTHONPATH=/tmp/shim`. Image/Audio tests are skipped or error without Pillow.
++- No `black`/`flake8`/`isort` available; follow existing style (line length 119).
++
++## Features
++- `Features` (in `src/datasets/features/features.py`) is a `dict` subclass with a
++  secondary `_column_requires_decoding` dict. It is kept in sync by the
++  `keep_features_dicts_synced` decorator, which recomputes the whole dict after any
++  mutating method (`__setitem__`, `__delitem__`, `update`, `setdefault`, `pop`,
++  `popitem`, `clear`). `__ior__` delegates to `update`.
++- `require_decoding(feature)` decides whether a feature needs decoding; for
++  `Image`/`Audio` it respects the `decode` attribute, so `Image(decode=False)`
++  must never be decoded.
++- When adding new mutating methods to `Features`, decorate them too, otherwise
++  `_column_requires_decoding` goes stale and `decode_example`/`decode_batch`/
++  formatting break.
+diff --git a/src/datasets/features/features.py b/src/datasets/features/features.py
+index 6a0da6401..89f3b9c04 100644
+--- a/src/datasets/features/features.py
++++ b/src/datasets/features/features.py
+@@ -20,7 +20,7 @@ import re
+ import sys
+ from collections.abc import Iterable
+ from dataclasses import InitVar, _asdict_inner, dataclass, field, fields
+-from functools import reduce
++from functools import reduce, wraps
+ from operator import mul
+ from typing import Any, ClassVar, Dict, List, Optional
+ from typing import Sequence as Sequence_
+@@ -1198,6 +1198,23 @@ def require_decoding(feature: FeatureType, ignore_decode_attribute: bool = False
+         return hasattr(feature, "decode_example") and (feature.decode if not ignore_decode_attribute else True)
+ 
+ 
++def keep_features_dicts_synced(fn):
++    """Decorator used to keep the `_column_requires_decoding` dictionary in sync with the `Features` dictionary.
++
++    This decorator is used to wrap the `Features` methods that modify the dictionary.
++    """
++
++    @wraps(fn)
++    def _inner(self, *args, **kwargs):
++        result = fn(self, *args, **kwargs)
++        self._column_requires_decoding = {
++            column_name: require_decoding(feature) for column_name, feature in self.items()
++        }
++        return result
++
++    return _inner
++
++
+ class Features(dict):
+     """A special dictionary that defines the internal structure of a dataset.
+ 
+@@ -1237,23 +1254,37 @@ class Features(dict):
+             col: require_decoding(feature) for col, feature in self.items()
+         }
+ 
++    @keep_features_dicts_synced
+     def __setitem__(self, column_name: str, feature: FeatureType):
+         super().__setitem__(column_name, feature)
+-        self._column_requires_decoding[column_name] = require_decoding(feature)
+ 
++    @keep_features_dicts_synced
+     def __delitem__(self, column_name: str):
+         super().__delitem__(column_name)
+-        del self._column_requires_decoding[column_name]
+ 
+-    def update(self, iterable, **kwds):
+-        if hasattr(iterable, "keys"):
+-            for key in iterable.keys():
+-                self[key] = iterable[key]
+-        else:
+-            for key, value in iterable:
+-                self[key] = value
+-        for key in kwds:
+-            self[key] = kwds[key]
++    @keep_features_dicts_synced
++    def update(self, *args, **kwargs):
++        super().update(*args, **kwargs)
++
++    @keep_features_dicts_synced
++    def setdefault(self, key, default=None):
++        return super().setdefault(key, default)
++
++    @keep_features_dicts_synced
++    def pop(self, *args):
++        return super().pop(*args)
++
++    @keep_features_dicts_synced
++    def popitem(self):
++        return super().popitem()
++
++    @keep_features_dicts_synced
++    def clear(self):
++        super().clear()
++
++    def __ior__(self, other):
++        self.update(other)
++        return self
+ 
+     def __reduce__(self):
+         return Features, (dict(self),)
+diff --git a/tests/features/test_features.py b/tests/features/test_features.py
+index 9a563f96d..5114f14c0 100644
+--- a/tests/features/test_features.py
++++ b/tests/features/test_features.py
+@@ -8,7 +8,7 @@ import pyarrow as pa
+ import pytest
+ 
+ from datasets.arrow_dataset import Dataset
+-from datasets.features import ClassLabel, Features, Sequence, Value
++from datasets.features import Audio, ClassLabel, Features, Image, Sequence, Value
+ from datasets.features.features import (
+     _arrow_to_datasets_dtype,
+     _cast_to_python_objects,
+@@ -233,6 +233,54 @@ class FeaturesTest(TestCase):
+         assert flattened_features == {"foo.bar": [{"my_value": Value("int32")}]}
+         assert features == _features, "calling flatten shouldn't alter the current features"
+ 
++    def test_column_requires_decoding_is_synced_with_features(self):
++        features = Features({"a": Value("int64"), "b": Image()})
++        assert features._column_requires_decoding == {"a": False, "b": True}
++
++        features["c"] = Audio()
++        assert features._column_requires_decoding == {"a": False, "b": True, "c": True}
++
++        features["b"] = Image(decode=False)
++        assert features._column_requires_decoding == {"a": False, "b": False, "c": True}
++
++        del features["c"]
++        assert features._column_requires_decoding == {"a": False, "b": False}
++
++        features.update({"d": Image(), "e": Value("string")})
++        assert features._column_requires_decoding == {"a": False, "b": False, "d": True, "e": False}
++
++        features.update([("f", Audio(decode=False))])
++        assert features._column_requires_decoding == {"a": False, "b": False, "d": True, "e": False, "f": False}
++
++        features.setdefault("g", Image())
++        assert features._column_requires_decoding == {
++            "a": False,
++            "b": False,
++            "d": True,
++            "e": False,
++            "f": False,
++            "g": True,
++        }
++
++        features.pop("g")
++        assert features._column_requires_decoding == {"a": False, "b": False, "d": True, "e": False, "f": False}
++
++        features.popitem()
++        assert features._column_requires_decoding == {"a": False, "b": False, "d": True, "e": False}
++
++        features |= {"h": Image()}
++        assert features._column_requires_decoding == {"a": False, "b": False, "d": True, "e": False, "h": True}
++
++        features.clear()
++        assert features._column_requires_decoding == {}
++
++    def test_column_requires_decoding_is_synced_with_nested_features(self):
++        features = Features({"a": Sequence(Image())})
++        assert features._column_requires_decoding == {"a": True}
++
++        features["a"] = Sequence(Image(decode=False))
++        assert features._column_requires_decoding == {"a": False}
++
+ 
+ def test_classlabel_init(tmp_path_factory):
+     names = ["negative", "positive"]

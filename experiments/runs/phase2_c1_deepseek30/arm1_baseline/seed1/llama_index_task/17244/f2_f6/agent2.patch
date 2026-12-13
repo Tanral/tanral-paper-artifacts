@@ -1,0 +1,83 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 000000000..92e4790dc
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,24 @@
++# Repository Notes
++
++## Layout
++- Monorepo: `llama-index-core/` holds the core package; integrations live under
++  `llama-index-integrations/`, packs under `llama-index-packs/`.
++- Core source: `llama-index-core/llama_index/core/`
++- Core tests: `llama-index-core/tests/`
++
++## Running tests
++```bash
++cd llama-index-core && python -m pytest tests/base/llms/ -q
++```
++
++## Content blocks
++- `TextBlock` / `ImageBlock` are defined in
++  `llama-index-core/llama_index/core/base/llms/types.py` and are discriminated by
++  `block_type` in the `ContentBlock` union.
++- `ImageBlock.image_to_base64` is a pydantic `model_validator(mode="after")` that
++  base64-encodes `image` and guesses `image_mimetype` via `filetype.guess`.
++  - `skip_mimetype_guess=True` bypasses the `filetype.guess` call.
++  - `encoding="raw"` stores `image` as raw bytes instead of base64.
++- `resolve_image()` must handle both raw and base64 stored images.
++- When patching the mimetype guess in tests, patch
++  `llama_index.core.base.llms.types.filetype.guess`.
+diff --git a/llama-index-core/llama_index/core/base/llms/types.py b/llama-index-core/llama_index/core/base/llms/types.py
+index 00e30cf23..7a1b2ca44 100644
+--- a/llama-index-core/llama_index/core/base/llms/types.py
++++ b/llama-index-core/llama_index/core/base/llms/types.py
+@@ -55,6 +55,8 @@ class ImageBlock(BaseModel):
+     url: AnyUrl | str | None = None
+     image_mimetype: str | None = None
+     detail: str | None = None
++    skip_mimetype_guess: bool = False
++    encoding: Literal["base64", "raw"] | None = None
+ 
+     @field_validator("url", mode="after")
+     @classmethod
+@@ -71,15 +73,20 @@ class ImageBlock(BaseModel):
+         In case the model was built passing image data but without a mimetype,
+         we try to guess it using the filetype library. To avoid resource-intense
+         operations, we won't load the path or the URL to guess the mimetype.
++        Set `skip_mimetype_guess` to True to bypass the guess entirely.
++
++        When `encoding` is set to "raw", the image bytes are stored as-is
++        instead of being base64-encoded.
+         """
+         if not self.image:
+             return self
+ 
+-        if not self.image_mimetype:
++        if not self.image_mimetype and not self.skip_mimetype_guess:
+             guess = filetype.guess(self.image)
+             self.image_mimetype = guess.mime if guess else None
+ 
+-        self.image = base64.b64encode(self.image)
++        if self.encoding != "raw":
++            self.image = base64.b64encode(self.image)
+ 
+         return self
+ 
+@@ -90,9 +97,14 @@ class ImageBlock(BaseModel):
+             as_base64 (bool): whether the resolved image should be returned as base64-encoded bytes
+         """
+         if self.image is not None:
++            img_bytes = (
++                self.image
++                if self.encoding == "raw"
++                else base64.b64decode(self.image)
++            )
+             if as_base64:
+-                return BytesIO(self.image)
+-            return BytesIO(base64.b64decode(self.image))
++                return BytesIO(base64.b64encode(img_bytes))
++            return BytesIO(img_bytes)
+         elif self.path is not None:
+             img_bytes = self.path.read_bytes()
+             if as_base64:

@@ -1,0 +1,48 @@
+diff --git a/Tests/test_image.py b/Tests/test_image.py
+index c2e850c36..0a7b93484 100644
+--- a/Tests/test_image.py
++++ b/Tests/test_image.py
+@@ -258,6 +258,27 @@ class TestImage:
+             assert im.readonly
+             im.save(temp_file)
+ 
++    def test_readonly_save_after_frombuffer(self, tmp_path: Path) -> None:
++        temp_file = tmp_path / "temp.bmp"
++        im_data = bytearray([255])
++        im = Image.frombuffer("L", (1, 1), im_data)
++        assert im.readonly
++
++        im.save(temp_file)
++        assert im.readonly
++
++        im_data[0] = 128
++        assert im.getdata()[0] == 128
++
++    def test_readonly_save_to_other_file(self, tmp_path: Path) -> None:
++        temp_file = tmp_path / "temp.bmp"
++        shutil.copy("Tests/images/rgb32bf-rgba.bmp", temp_file)
++
++        with Image.open(temp_file) as im:
++            assert im.readonly
++            im.save(tmp_path / "other.bmp")
++            assert im.readonly
++
+     def test_dump(self, tmp_path: Path) -> None:
+         im = Image.new("L", (10, 10))
+         im._dump(str(tmp_path / "temp_L.ppm"))
+diff --git a/src/PIL/Image.py b/src/PIL/Image.py
+index 233df592c..675311ea2 100644
+--- a/src/PIL/Image.py
++++ b/src/PIL/Image.py
+@@ -2541,7 +2541,10 @@ class Image:
+                 raise ValueError(msg) from e
+ 
+         # may mutate self!
+-        self._ensure_mutable()
++        if filename and getattr(self, "filename", "") == filename:
++            self._ensure_mutable()
++        else:
++            self.load()
+ 
+         save_all = params.pop("save_all", None)
+         self.encoderinfo = {**getattr(self, "encoderinfo", {}), **params}

@@ -1,0 +1,466 @@
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..c74dac0 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -1196,6 +1196,9 @@ class Command:
+         for param in iter_params_for_processing(param_order, self.get_params(ctx)):
+             value, args = param.handle_parse_result(ctx, opts, args)
+ 
++        self._check_conflicts(ctx)
++        self._resolve_dynamic_defaults(ctx)
++
+         if args and not ctx.allow_extra_args and not ctx.resilient_parsing:
+             ctx.fail(
+                 ngettext(
+@@ -1209,6 +1212,80 @@ class Command:
+         ctx._opt_prefixes.update(parser._opt_prefixes)
+         return args
+ 
++    def _find_param(self, ctx: Context, name: str) -> Parameter | None:
++        """Find a parameter by its name, an option declaration, or a
++        secondary option declaration.
++        """
++        for param in self.get_params(ctx):
++            if name == param.name or name in param.opts or name in param.secondary_opts:
++                return param
++
++        return None
++
++    def _check_conflicts(self, ctx: Context) -> None:
++        if ctx.resilient_parsing:
++            return
++
++        explicit = (ParameterSource.COMMANDLINE, ParameterSource.PROMPT)
++
++        for param in self.get_params(ctx):
++            conflicts = getattr(param, "conflicts_with", None)
++
++            if not conflicts:
++                continue
++
++            if ctx.get_parameter_source(param.name) not in explicit:
++                continue
++
++            for other_name in conflicts:
++                other = self._find_param(ctx, other_name)
++                other_param_name = other.name if other is not None else other_name
++
++                if ctx.get_parameter_source(other_param_name) not in explicit:
++                    continue
++
++                if other is not None and other.opts:
++                    other_opt = other.opts[0]
++                else:
++                    other_opt = other_name
++
++                param_opt = param.opts[0] if param.opts else param.name
++                raise UsageError(
++                    f"Option '{param_opt}' cannot be used together with"
++                    f" '{other_opt}'.",
++                    ctx=ctx,
++                )
++
++    def _resolve_dynamic_defaults(self, ctx: Context) -> None:
++        if ctx.resilient_parsing:
++            return
++
++        for param in self.get_params(ctx):
++            if not param._dynamic_default:
++                continue
++
++            if ctx.get_parameter_source(param.name) != ParameterSource.DEFAULT:
++                continue
++
++            resolved: t.Any = None
++
++            for source_opt, mapping in param.default.items():
++                source_param = self._find_param(ctx, source_opt)
++
++                if source_param is None or source_param.name not in ctx.params:
++                    continue
++
++                key = str(ctx.params[source_param.name])
++
++                if key in mapping:
++                    resolved = mapping[key]
++
++            with augment_usage_errors(ctx, param=param):
++                resolved = param.process_value(ctx, resolved)
++
++            if param.expose_value:
++                ctx.params[param.name] = resolved
++
+     def invoke(self, ctx: Context) -> t.Any:
+         """Given a context, this invokes the attached callback (if it exists)
+         in the right way.
+@@ -2114,6 +2191,7 @@ class Parameter:
+         self.multiple = multiple
+         self.expose_value = expose_value
+         self.default = default
++        self._dynamic_default = False
+         self.is_eager = is_eager
+         self.metavar = metavar
+         self.envvar = envvar
+@@ -2255,6 +2333,11 @@ class Parameter:
+         value = ctx.lookup_default(self.name, call=False)  # type: ignore
+ 
+         if value is None:
++            if self._dynamic_default:
++                # A dynamic default is resolved after all parameters have
++                # been parsed, so it is not available here.
++                return None
++
+             value = self.default
+ 
+         if call and callable(value):
+@@ -2413,7 +2496,12 @@ class Parameter:
+             ctx.set_parameter_source(self.name, source)  # type: ignore
+ 
+             try:
+-                value = self.process_value(ctx, value)
++                if source == ParameterSource.DEFAULT and self._dynamic_default:
++                    # Dynamic defaults are resolved after all parameters
++                    # have been parsed.
++                    value = None
++                else:
++                    value = self.process_value(ctx, value)
+             except Exception:
+                 if not ctx.resilient_parsing:
+                     raise
+@@ -2506,6 +2594,10 @@ class Option(Parameter):
+                                context.
+     :param help: the help string.
+     :param hidden: hide this option from help outputs.
++    :param conflicts_with: A list of parameter names that cannot be used
++        together with this option. If any of the conflicting parameters are
++        provided on the command line or via a prompt, a
++        :class:`~click.UsageError` is raised.
+     :param attrs: Other command arguments described in :class:`Parameter`.
+ 
+     .. versionchanged:: 8.2
+@@ -2549,6 +2641,7 @@ class Option(Parameter):
+         show_choices: bool = True,
+         show_envvar: bool = False,
+         deprecated: bool | str = False,
++        conflicts_with: cabc.Sequence[str] | None = None,
+         **attrs: t.Any,
+     ) -> None:
+         if help:
+@@ -2559,6 +2652,16 @@ class Option(Parameter):
+             param_decls, type=type, multiple=multiple, deprecated=deprecated, **attrs
+         )
+ 
++        if isinstance(self.default, dict):
++            for key, value in self.default.items():
++                if not isinstance(key, str):
++                    raise TypeError("Dynamic default keys must be strings")
++
++                if not isinstance(value, dict):
++                    raise TypeError("Dynamic default values must be dictionaries")
++
++            self._dynamic_default = True
++
+         if prompt is True:
+             if self.name is None:
+                 raise TypeError("'name' is required with 'prompt=True'.")
+@@ -2636,6 +2739,9 @@ class Option(Parameter):
+         self.show_default = show_default
+         self.show_choices = show_choices
+         self.show_envvar = show_envvar
++        self.conflicts_with: list[str] = (
++            list(conflicts_with) if conflicts_with is not None else []
++        )
+ 
+         if __debug__:
+             if deprecated and prompt:
+@@ -2671,6 +2777,7 @@ class Option(Parameter):
+             flag_value=self.flag_value,
+             count=self.count,
+             hidden=self.hidden,
++            conflicts_with=self.conflicts_with,
+         )
+         return info_dict
+ 
+@@ -2861,13 +2968,17 @@ class Option(Parameter):
+         elif ctx.show_default is not None:
+             show_default = ctx.show_default
+ 
+-        if show_default_is_str or (show_default and (default_value is not None)):
++        if show_default_is_str or (
++            show_default and (default_value is not None or self._dynamic_default)
++        ):
+             if show_default_is_str:
+                 default_string = f"({self.show_default})"
+             elif isinstance(default_value, (list, tuple)):
+                 default_string = ", ".join(str(d) for d in default_value)
+             elif inspect.isfunction(default_value):
+                 default_string = _("(dynamic)")
++            elif default_value is None and self._dynamic_default:
++                default_string = _("(dynamic)")
+             elif self.is_bool_flag and self.secondary_opts:
+                 # For boolean flags that have distinct True/False opts,
+                 # use the opt without prefix instead of the value.
+diff --git a/src/click/types.py b/src/click/types.py
+index 684cb3b..5aa2d3c 100644
+--- a/src/click/types.py
++++ b/src/click/types.py
+@@ -1073,7 +1073,24 @@ def convert_type(ty: t.Any | None, default: t.Any | None = None) -> ParamType:
+     guessed_type = False
+ 
+     if ty is None and default is not None:
+-        if isinstance(default, (tuple, list)):
++        if isinstance(default, dict) and all(
++            isinstance(k, str) and isinstance(v, dict) for k, v in default.items()
++        ):
++            # A dynamic default maps the values of other options to the
++            # default for this option. Infer the type from the first
++            # mapped value.
++            for mapping in default.values():
++                if mapping:
++                    value = next(iter(mapping.values()))
++
++                    if isinstance(value, (tuple, list)):
++                        if value:
++                            ty = type(value[0])
++                    else:
++                        ty = type(value)
++
++                    break
++        elif isinstance(default, (tuple, list)):
+             # If the default is empty, ty will remain None and will
+             # return STRING.
+             if default:
+diff --git a/tests/test_defaults.py b/tests/test_defaults.py
+index 3f293e8..37a9e13 100644
+--- a/tests/test_defaults.py
++++ b/tests/test_defaults.py
+@@ -1,3 +1,5 @@
++import pytest
++
+ import click
+ 
+ 
+@@ -84,3 +86,108 @@ def test_flag_default_map(runner):
+ 
+     result = runner.invoke(cli, ["foo", "--help"], default_map={"foo": {"name": True}})
+     assert "default: name" in result.output
++
++
++def test_dynamic_default_basic(runner):
++    @click.command()
++    @click.option("--protocol", type=click.Choice(["http", "https"]), default="http")
++    @click.option("--port", default={"--protocol": {"http": 80, "https": 443}})
++    def cli(protocol, port):
++        click.echo(f"{protocol}://localhost:{port}")
++
++    result = runner.invoke(cli, [])
++    assert result.exit_code == 0
++    assert result.output == "http://localhost:80\n"
++
++    result = runner.invoke(cli, ["--protocol", "https"])
++    assert result.exit_code == 0
++    assert result.output == "https://localhost:443\n"
++
++
++def test_dynamic_default_explicit_value_wins(runner):
++    @click.command()
++    @click.option("--protocol", type=click.Choice(["http", "https"]), default="http")
++    @click.option("--port", default={"--protocol": {"http": 80, "https": 443}})
++    def cli(protocol, port):
++        click.echo(f"{protocol}://localhost:{port}")
++
++    result = runner.invoke(cli, ["--protocol", "https", "--port", "8080"])
++    assert result.exit_code == 0
++    assert result.output == "https://localhost:8080\n"
++
++
++def test_dynamic_default_multiple_dependencies(runner):
++    @click.command()
++    @click.option("--env", type=click.Choice(["dev", "staging", "prod"]), default="dev")
++    @click.option("--debug", is_flag=True)
++    @click.option(
++        "--log-level",
++        default={
++            "--env": {"dev": "DEBUG", "staging": "INFO", "prod": "ERROR"},
++            "--debug": {"True": "DEBUG"},
++        },
++    )
++    def cli(env, debug, log_level):
++        click.echo(f"{env} {log_level} {debug}")
++
++    result = runner.invoke(cli, [])
++    assert result.output == "dev DEBUG False\n"
++
++    result = runner.invoke(cli, ["--env", "prod"])
++    assert result.output == "prod ERROR False\n"
++
++    # Later entries take precedence over earlier ones.
++    result = runner.invoke(cli, ["--env", "prod", "--debug"])
++    assert result.output == "prod DEBUG True\n"
++
++
++def test_dynamic_default_envvar(runner):
++    @click.command()
++    @click.option("--protocol", envvar="PROTOCOL", default="http")
++    @click.option("--port", default={"--protocol": {"http": 80, "https": 443}})
++    def cli(protocol, port):
++        click.echo(f"{protocol}://localhost:{port}")
++
++    result = runner.invoke(cli, [], env={"PROTOCOL": "https"})
++    assert result.exit_code == 0
++    assert result.output == "https://localhost:443\n"
++
++
++def test_dynamic_default_no_match(runner):
++    @click.command()
++    @click.option("--protocol", default="ftp")
++    @click.option("--port", default={"--protocol": {"http": 80, "https": 443}})
++    def cli(protocol, port):
++        click.echo(f"{protocol} {port}")
++
++    result = runner.invoke(cli, [])
++    assert result.exit_code == 0
++    assert result.output == "ftp None\n"
++
++
++def test_dynamic_default_help(runner):
++    @click.command()
++    @click.option("--protocol", default="http")
++    @click.option(
++        "--port",
++        default={"--protocol": {"http": 80, "https": 443}},
++        show_default=True,
++    )
++    def cli(protocol, port):
++        pass
++
++    result = runner.invoke(cli, ["--help"])
++    assert result.exit_code == 0
++    assert "[default: (dynamic)]" in result.output
++
++
++def test_dynamic_default_invalid_key_type():
++    with pytest.raises(TypeError, match="Dynamic default keys must be strings"):
++        click.Option(["--port"], default={1: {"http": 80}})
++
++
++def test_dynamic_default_invalid_value_type():
++    with pytest.raises(
++        TypeError, match="Dynamic default values must be dictionaries"
++    ):
++        click.Option(["--port"], default={"--protocol": 80})
+diff --git a/tests/test_info_dict.py b/tests/test_info_dict.py
+index 20fe68c..a62646f 100644
+--- a/tests/test_info_dict.py
++++ b/tests/test_info_dict.py
+@@ -25,6 +25,7 @@ HELP_OPTION = (
+         "flag_value": True,
+         "count": False,
+         "hidden": False,
++        "conflicts_with": [],
+     },
+ )
+ NAME_ARGUMENT = (
+@@ -61,6 +62,7 @@ NUMBER_OPTION = (
+         "flag_value": None,
+         "count": False,
+         "hidden": False,
++        "conflicts_with": [],
+     },
+ )
+ HELLO_COMMAND = (
+@@ -202,6 +204,7 @@ HELLO_GROUP = (
+                 "flag_value": True,
+                 "count": False,
+                 "hidden": False,
++                "conflicts_with": [],
+             },
+             id="Flag Option",
+         ),
+diff --git a/tests/test_options.py b/tests/test_options.py
+index 5c30418..24fdbd2 100644
+--- a/tests/test_options.py
++++ b/tests/test_options.py
+@@ -1139,3 +1139,82 @@ def test_duplicate_names_warning(runner, opts_one, opts_two):
+ 
+     with pytest.warns(UserWarning):
+         runner.invoke(cli, [])
++
++
++def test_conflicts_with(runner):
++    @click.command()
++    @click.option("--input-file", conflicts_with=["input_text"])
++    @click.option("--input-text", conflicts_with=["input_file"])
++    def cli(input_file, input_text):
++        click.echo(f"{input_file} {input_text}")
++
++    result = runner.invoke(cli, ["--input-file", "a", "--input-text", "b"])
++    assert result.exit_code == 2
++    assert (
++        "Option '--input-file' cannot be used together with '--input-text'."
++        in result.output
++    )
++
++    result = runner.invoke(cli, ["--input-file", "a"])
++    assert result.exit_code == 0
++    assert result.output == "a None\n"
++
++
++def test_conflicts_with_multiple(runner):
++    @click.command()
++    @click.option("--json", is_flag=True, conflicts_with=["xml", "yaml"])
++    @click.option("--xml", is_flag=True, conflicts_with=["json", "yaml"])
++    @click.option("--yaml", is_flag=True, conflicts_with=["json", "xml"])
++    def cli(json, xml, yaml):
++        pass
++
++    result = runner.invoke(cli, ["--json", "--yaml"])
++    assert result.exit_code == 2
++    assert "cannot be used together with" in result.output
++
++    result = runner.invoke(cli, ["--json"])
++    assert result.exit_code == 0
++
++
++def test_conflicts_with_default_does_not_trigger(runner):
++    @click.command()
++    @click.option("--json", is_flag=True, default=True, conflicts_with=["xml"])
++    @click.option("--xml", is_flag=True)
++    def cli(json, xml):
++        click.echo(f"{json} {xml}")
++
++    result = runner.invoke(cli, ["--xml"])
++    assert result.exit_code == 0
++    assert result.output == "True True\n"
++
++
++def test_conflicts_with_envvar_does_not_trigger(runner):
++    @click.command()
++    @click.option("--json", is_flag=True, envvar="JSON", conflicts_with=["xml"])
++    @click.option("--xml", is_flag=True)
++    def cli(json, xml):
++        click.echo(f"{json} {xml}")
++
++    result = runner.invoke(cli, ["--xml"], env={"JSON": "1"})
++    assert result.exit_code == 0
++    assert result.output == "True True\n"
++
++
++def test_conflicts_with_default_map_does_not_trigger(runner):
++    @click.command()
++    @click.option("--json", is_flag=True, conflicts_with=["xml"])
++    @click.option("--xml", is_flag=True)
++    def cli(json, xml):
++        click.echo(f"{json} {xml}")
++
++    result = runner.invoke(cli, ["--xml"], default_map={"json": True})
++    assert result.exit_code == 0
++    assert result.output == "True True\n"
++
++
++def test_conflicts_with_info_dict():
++    opt = click.Option(["--json"], conflicts_with=["xml"])
++    assert opt.to_info_dict()["conflicts_with"] == ["xml"]
++
++    opt = click.Option(["--json"])
++    assert opt.to_info_dict()["conflicts_with"] == []

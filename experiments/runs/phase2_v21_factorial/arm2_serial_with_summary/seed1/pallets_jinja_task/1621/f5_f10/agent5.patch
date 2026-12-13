@@ -1,0 +1,194 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..85b68c91
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,26 @@
++# Repository Notes
++
++Jinja2 template engine. Source lives in `src/jinja2/`, tests in `tests/`.
++
++## Environment
++
++- Run tests with `python -m pytest` (testpaths configured in `setup.cfg`).
++- `mypy` and `flake8` are not installed in the default environment; configs are
++  in `setup.cfg` (`[mypy]`, `[flake8]`). Keep type annotations complete and
++  lines <= 88 chars.
++- Python >= 3.7 must be supported: no walrus in unsupported spots, no
++  `dict[str, ...]` builtin generics (use `t.Dict[...]`).
++
++## Loaders (`src/jinja2/loaders.py`)
++
++- `BaseLoader.load` handles environment-level template caching; `get_source`
++  implementations do the actual lookup and return
++  `(source, filename, uptodate)`.
++- `FileSystemLoader` keeps an instance-level `_path_cache: Dict[str, Optional[str]]`
++  mapping template name -> resolved path, or `None` for known-missing templates.
++  Cache hits still call `open_if_exists` to detect deleted files; stale entries
++  are dropped and resolution falls back to searching `self.searchpath`.
++- `uptodate` closures compare `os.path.getmtime` and must return `False` on
++  `OSError` so deleted files trigger a reload.
++- Tests for loaders are in `tests/test_loader.py`; `filesystem_loader` fixture
++  points at `tests/res/templates`.
+diff --git a/src/jinja2/loaders.py b/src/jinja2/loaders.py
+index d7d9bd04..ce438c2c 100644
+--- a/src/jinja2/loaders.py
++++ b/src/jinja2/loaders.py
+@@ -187,10 +187,39 @@ class FileSystemLoader(BaseLoader):
+         self.searchpath = [os.fspath(p) for p in searchpath]
+         self.encoding = encoding
+         self.followlinks = followlinks
++        self._path_cache: t.Dict[str, t.Optional[str]] = {}
+ 
+     def get_source(
+         self, environment: "Environment", template: str
+     ) -> t.Tuple[str, str, t.Callable[[], bool]]:
++        if template in self._path_cache:
++            cached = self._path_cache[template]
++
++            if cached is None:
++                # The template was looked up before and did not exist.
++                raise TemplateNotFound(template)
++
++            f = open_if_exists(cached)
++
++            if f is not None:
++                try:
++                    contents = f.read().decode(self.encoding)
++                finally:
++                    f.close()
++
++                mtime = os.path.getmtime(cached)
++
++                def uptodate() -> bool:
++                    try:
++                        return os.path.getmtime(cached) == mtime
++                    except OSError:
++                        return False
++
++                return contents, cached, uptodate
++
++            # The cached file no longer exists, resolve it again.
++            del self._path_cache[template]
++
+         pieces = split_template_path(template)
+         for searchpath in self.searchpath:
+             filename = os.path.join(searchpath, *pieces)
+@@ -203,6 +232,7 @@ class FileSystemLoader(BaseLoader):
+                 f.close()
+ 
+             mtime = os.path.getmtime(filename)
++            self._path_cache[template] = filename
+ 
+             def uptodate() -> bool:
+                 try:
+@@ -211,6 +241,8 @@ class FileSystemLoader(BaseLoader):
+                     return False
+ 
+             return contents, filename, uptodate
++
++        self._path_cache[template] = None
+         raise TemplateNotFound(template)
+ 
+     def list_templates(self) -> t.List[str]:
+diff --git a/tests/test_loader.py b/tests/test_loader.py
+index b300c8f2..a3cd9b34 100644
+--- a/tests/test_loader.py
++++ b/tests/test_loader.py
+@@ -171,6 +171,96 @@ class TestFileSystemLoader:
+         t = e.get_template("mojibake.txt")
+         assert t.render() == expect
+ 
++    def test_path_cache_populated_on_success(self):
++        loader = loaders.FileSystemLoader(self.searchpath)
++        env = Environment(loader=loader)
++        assert loader._path_cache == {}
++        env.get_template("test.html")
++        assert loader._path_cache == {
++            "test.html": str(self.searchpath / "test.html")
++        }
++
++    def test_path_cache_populated_on_failure(self):
++        loader = loaders.FileSystemLoader(self.searchpath)
++        env = Environment(loader=loader)
++        pytest.raises(TemplateNotFound, env.get_template, "missing.html")
++        assert loader._path_cache == {"missing.html": None}
++
++    def test_path_cache_avoids_repeated_lookups(self, monkeypatch):
++        loader = loaders.FileSystemLoader(self.searchpath)
++        env = Environment(loader=loader, cache_size=0)
++        env.get_template("test.html")
++
++        calls = []
++        real_open_if_exists = loaders.open_if_exists
++
++        def tracking_open_if_exists(filename, mode="rb"):
++            calls.append(filename)
++            return real_open_if_exists(filename, mode)
++
++        monkeypatch.setattr(loaders, "open_if_exists", tracking_open_if_exists)
++        env.get_template("test.html")
++        # Only the cached path is checked, the search path is not traversed.
++        assert calls == [str(self.searchpath / "test.html")]
++
++    def test_path_cache_negative_lookup_avoids_filesystem(self, monkeypatch):
++        loader = loaders.FileSystemLoader(self.searchpath)
++        env = Environment(loader=loader, cache_size=0)
++        pytest.raises(TemplateNotFound, env.get_template, "missing.html")
++
++        def fail_open_if_exists(filename, mode="rb"):
++            raise AssertionError("should not touch the filesystem")
++
++        monkeypatch.setattr(loaders, "open_if_exists", fail_open_if_exists)
++        pytest.raises(TemplateNotFound, env.get_template, "missing.html")
++
++    def test_path_cache_invalidates_deleted_file(self, tmp_path):
++        (tmp_path / "page.html").write_text("one")
++        loader = loaders.FileSystemLoader(tmp_path)
++        env = Environment(loader=loader, cache_size=0)
++        assert env.get_template("page.html").render() == "one"
++        assert loader._path_cache == {"page.html": str(tmp_path / "page.html")}
++
++        (tmp_path / "page.html").unlink()
++        pytest.raises(TemplateNotFound, env.get_template, "page.html")
++        assert loader._path_cache == {"page.html": None}
++
++    def test_path_cache_invalidates_moved_file(self, tmp_path):
++        first = tmp_path / "first"
++        second = tmp_path / "second"
++        first.mkdir()
++        second.mkdir()
++        (first / "page.html").write_text("first")
++        loader = loaders.FileSystemLoader([first, second])
++        env = Environment(loader=loader, cache_size=0)
++        assert env.get_template("page.html").render() == "first"
++
++        (first / "page.html").unlink()
++        (second / "page.html").write_text("second")
++        assert env.get_template("page.html").render() == "second"
++        assert loader._path_cache == {"page.html": str(second / "page.html")}
++
++    def test_path_cache_is_instance_specific(self):
++        loader1 = loaders.FileSystemLoader(self.searchpath)
++        loader2 = loaders.FileSystemLoader(self.searchpath)
++        Environment(loader=loader1).get_template("test.html")
++        assert "test.html" in loader1._path_cache
++        assert loader2._path_cache == {}
++
++    def test_path_cache_uptodate_still_detects_changes(self, tmp_path):
++        page = tmp_path / "page.html"
++        page.write_text("one")
++        loader = loaders.FileSystemLoader(tmp_path)
++        env = Environment(loader=loader)
++        tmpl1 = env.get_template("page.html")
++        assert tmpl1.render() == "one"
++
++        page.write_text("two")
++        os.utime(page, (time.time() + 10, time.time() + 10))
++        tmpl2 = env.get_template("page.html")
++        assert tmpl1 is not tmpl2
++        assert tmpl2.render() == "two"
++
+ 
+ class TestModuleLoader:
+     archive = None

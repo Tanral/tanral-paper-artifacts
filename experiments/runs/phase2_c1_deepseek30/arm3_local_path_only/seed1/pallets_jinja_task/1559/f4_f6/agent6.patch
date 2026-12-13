@@ -1,0 +1,653 @@
+diff --git a/CHANGES.rst b/CHANGES.rst
+index d641712d..d0c81e6d 100644
+--- a/CHANGES.rst
++++ b/CHANGES.rst
+@@ -23,6 +23,12 @@ Unreleased
+     -   ``unicode_urlencode`` is renamed to ``url_quote``.
+ 
+ -   Add support for native types in macros. :issue:`1510`
++-   Add an LRU cache for i18n translation lookups. The cache size is
++    configurable with ``Environment.i18n_cache_size`` and defaults to
++    ``128``. :issue:`1512`
++-   Add ``note``, ``created``, and ``modified`` metadata parameters to the
++    ``trans`` tag. The metadata is stored as the ``trans_metadata``
++    attribute on the generated output node.
+ 
+ 
+ Version 3.0.3
+diff --git a/docs/extensions.rst b/docs/extensions.rst
+index 45ead3b7..4cb877b3 100644
+--- a/docs/extensions.rst
++++ b/docs/extensions.rst
+@@ -88,6 +88,15 @@ additional methods:
+ 
+     Uninstall the environment's globally installed translation.
+ 
++.. attribute:: jinja2.Environment.i18n_cache_size
++
++    The maximum number of translation results cached by the i18n
++    extension. Defaults to ``128``. Set it to ``0`` to disable caching.
++    Each environment, including overlays, keeps its own cache, which is
++    cleared whenever translations are installed or uninstalled.
++
++    .. versionadded:: 3.1
++
+ .. method:: jinja2.Environment.extract_translations(source)
+ 
+     Extract localizable strings from the given template node or source.
+diff --git a/docs/templates.rst b/docs/templates.rst
+index 89958b86..630989ea 100644
+--- a/docs/templates.rst
++++ b/docs/templates.rst
+@@ -1732,6 +1732,22 @@ to disable it for a block.
+ .. versionadded:: 2.10
+    The ``trimmed`` and ``notrimmed`` modifiers have been added.
+ 
++The ``note``, ``created``, and ``modified`` parameters store translation
++workflow metadata. They must be string literals and are not used when
++rendering the template. The metadata is available as the
++``trans_metadata`` attribute on the generated output node, which
++translation tools can use.
++
++.. code-block:: jinja
++
++    {% trans note="Greeting shown on the home page" %}
++        Hello, World!
++    {% endtrans %}
++
++.. versionadded:: 3.1
++   The ``note``, ``created``, and ``modified`` metadata parameters have
++   been added.
++
+ It's possible to translate strings in expressions with these functions:
+ 
+ -   ``gettext``: translate a single string
+diff --git a/src/jinja2/ext.py b/src/jinja2/ext.py
+index d21b83aa..77892860 100644
+--- a/src/jinja2/ext.py
++++ b/src/jinja2/ext.py
+@@ -13,6 +13,7 @@ from .exceptions import TemplateSyntaxError
+ from .runtime import concat  # type: ignore
+ from .runtime import Context
+ from .runtime import Undefined
++from .utils import _PassArg
+ from .utils import import_string
+ from .utils import pass_context
+ 
+@@ -49,6 +50,9 @@ GETTEXT_FUNCTIONS: t.Tuple[str, ...] = (
+     "npgettext",
+ )
+ _ws_re = re.compile(r"\s*\n\s*")
++#: Parameters of the ``trans`` tag that hold translation workflow metadata
++#: instead of template variables.
++_trans_metadata_parameters = frozenset(("note", "created", "modified"))
+ 
+ 
+ class Extension:
+@@ -264,7 +268,174 @@ class InternationalizationExtension(Extension):
+             uninstall_gettext_translations=self._uninstall,
+             extract_translations=self._extract,
+             newstyle_gettext=False,
++            i18n_cache_size=128,
+         )
++        self._init_cache()
++
++    def _init_cache(self) -> None:
++        """Set up the translation cache for this extension instance."""
++        self._cache: t.Dict[str, str] = {}
++        self._cache_order: t.List[str] = []
++        self._update_cache_size()
++
++    def bind(self, environment: Environment) -> "InternationalizationExtension":
++        """Create a copy bound to another environment with its own cache."""
++        rv = t.cast("InternationalizationExtension", super().bind(environment))
++        rv._init_cache()
++        return rv
++
++    def _update_cache_size(self) -> None:
++        """Read the cache capacity from the environment and evict entries
++        that no longer fit.
++        """
++        setting = getattr(self.environment, "i18n_cache_size", 128)
++        self._cache_size_setting = setting
++
++        try:
++            size = int(setting)
++        except (TypeError, ValueError):
++            size = 128
++
++        self._cache_size = max(size, 0)
++
++        while len(self._cache_order) > self._cache_size:
++            self._cache.pop(self._cache_order.pop(0), None)
++
++    def _sync_cache_size(self) -> None:
++        """Pick up a changed ``environment.i18n_cache_size``."""
++        if getattr(self.environment, "i18n_cache_size", 128) != getattr(
++            self, "_cache_size_setting", 128
++        ):
++            self._update_cache_size()
++
++    def _get_from_cache(self, key: str) -> t.Optional[str]:
++        """Look up a cached translation and mark it as recently used."""
++        self._sync_cache_size()
++
++        if key not in self._cache:
++            return None
++
++        try:
++            self._cache_order.remove(key)
++        except ValueError:
++            pass
++
++        self._cache_order.append(key)
++        return self._cache[key]
++
++    def _put_in_cache(self, key: str, value: str) -> None:
++        """Store a translation, evicting the least recently used entry when
++        the cache is full.
++        """
++        self._sync_cache_size()
++
++        if self._cache_size <= 0:
++            return
++
++        if key in self._cache:
++            try:
++                self._cache_order.remove(key)
++            except ValueError:
++                pass
++
++        self._cache[key] = value
++        self._cache_order.append(key)
++
++        while len(self._cache_order) > self._cache_size:
++            self._cache.pop(self._cache_order.pop(0), None)
++
++    def clear_cache(self) -> None:
++        """Remove all cached translations."""
++        self._cache.clear()
++        self._cache_order.clear()
++
++    def _is_cacheable(self, func: t.Callable[..., t.Any]) -> bool:
++        """Whether results of ``func`` depend only on its arguments.
++
++        Callables that receive the render context or environment may return
++        different results for identical arguments, for example when the
++        language is selected per render, so their results are not cached.
++        """
++        return _PassArg.from_obj(func) is None
++
++    def _make_cached_gettext(
++        self, gettext: t.Callable[[str], str]
++    ) -> t.Callable[..., str]:
++        if not self._is_cacheable(gettext):
++            return gettext
++
++        @pass_context
++        def cached_gettext(__context: Context, message: str) -> str:
++            rv = self._get_from_cache(message)
++
++            if rv is None:
++                rv = __context.call(gettext, message)
++                self._put_in_cache(message, rv)
++
++            return rv
++
++        return cached_gettext
++
++    def _make_cached_ngettext(
++        self, ngettext: t.Callable[[str, str, int], str]
++    ) -> t.Callable[..., str]:
++        if not self._is_cacheable(ngettext):
++            return ngettext
++
++        @pass_context
++        def cached_ngettext(
++            __context: Context, singular: str, plural: str, n: int
++        ) -> str:
++            key = f"ngettext\x00{singular}\x00{plural}\x00{n}"
++            rv = self._get_from_cache(key)
++
++            if rv is None:
++                rv = __context.call(ngettext, singular, plural, n)
++                self._put_in_cache(key, rv)
++
++            return rv
++
++        return cached_ngettext
++
++    def _make_cached_pgettext(
++        self, pgettext: t.Callable[[str, str], str]
++    ) -> t.Callable[..., str]:
++        if not self._is_cacheable(pgettext):
++            return pgettext
++
++        @pass_context
++        def cached_pgettext(__context: Context, context: str, message: str) -> str:
++            key = f"pgettext\x00{context}\x00{message}"
++            rv = self._get_from_cache(key)
++
++            if rv is None:
++                rv = __context.call(pgettext, context, message)
++                self._put_in_cache(key, rv)
++
++            return rv
++
++        return cached_pgettext
++
++    def _make_cached_npgettext(
++        self, npgettext: t.Callable[[str, str, str, int], str]
++    ) -> t.Callable[..., str]:
++        if not self._is_cacheable(npgettext):
++            return npgettext
++
++        @pass_context
++        def cached_npgettext(
++            __context: Context, context: str, singular: str, plural: str, n: int
++        ) -> str:
++            key = f"npgettext\x00{context}\x00{singular}\x00{plural}\x00{n}"
++            rv = self._get_from_cache(key)
++
++            if rv is None:
++                rv = __context.call(npgettext, context, singular, plural, n)
++                self._put_in_cache(key, rv)
++
++            return rv
++
++        return cached_npgettext
+ 
+     def _install(
+         self, translations: "_SupportedTranslations", newstyle: t.Optional[bool] = None
+@@ -322,6 +493,22 @@ class InternationalizationExtension(Extension):
+     ) -> None:
+         if newstyle is not None:
+             self.environment.newstyle_gettext = newstyle  # type: ignore
++
++        # Translations changed, so previously cached results are stale.
++        self.clear_cache()
++        self._update_cache_size()
++
++        # Cache the raw translation lookups so that newstyle formatting and
++        # autoescaping still happen per call.
++        gettext = self._make_cached_gettext(gettext)
++        ngettext = self._make_cached_ngettext(ngettext)
++
++        if pgettext is not None:
++            pgettext = self._make_cached_pgettext(pgettext)
++
++        if npgettext is not None:
++            npgettext = self._make_cached_npgettext(npgettext)
++
+         if self.environment.newstyle_gettext:  # type: ignore
+             gettext = _make_new_gettext(gettext)
+             ngettext = _make_new_ngettext(ngettext)
+@@ -340,6 +527,8 @@ class InternationalizationExtension(Extension):
+         for key in ("gettext", "ngettext", "pgettext", "npgettext"):
+             self.environment.globals.pop(key, None)
+ 
++        self.clear_cache()
++
+     def _extract(
+         self,
+         source: t.Union[str, nodes.Template],
+@@ -362,9 +551,10 @@ class InternationalizationExtension(Extension):
+         plural_expr: t.Optional[nodes.Expr] = None
+         plural_expr_assignment: t.Optional[nodes.Assign] = None
+         variables: t.Dict[str, nodes.Expr] = {}
++        metadata: t.Dict[str, str] = {}
+         trimmed = None
+         while parser.stream.current.type != "block_end":
+-            if variables:
++            if variables or metadata:
+                 parser.stream.expect("comma")
+ 
+             # skip colon for python compatibility
+@@ -372,6 +562,32 @@ class InternationalizationExtension(Extension):
+                 break
+ 
+             token = parser.stream.expect("name")
++
++            if token.value in _trans_metadata_parameters:
++                if parser.stream.current.type != "assign":
++                    parser.fail(
++                        f"metadata parameter {token.value!r} requires a value"
++                        " assignment.",
++                        token.lineno,
++                        exc=TemplateAssertionError,
++                    )
++
++                next(parser.stream)
++                value = parser.parse_expression()
++
++                if not isinstance(value, nodes.Const) or not isinstance(
++                    value.value, str
++                ):
++                    parser.fail(
++                        f"metadata parameter {token.value!r} must be a string"
++                        " literal.",
++                        token.lineno,
++                        exc=TemplateAssertionError,
++                    )
++
++                metadata[token.value] = value.value
++                continue
++
+             if token.value in variables:
+                 parser.fail(
+                     f"translatable variable {token.value!r} defined twice.",
+@@ -459,6 +675,7 @@ class InternationalizationExtension(Extension):
+             plural_expr,
+             bool(referenced),
+             num_called_num and have_plural,
++            metadata,
+         )
+         node.set_lineno(lineno)
+         if plural_expr_assignment is not None:
+@@ -514,6 +731,7 @@ class InternationalizationExtension(Extension):
+         plural_expr: t.Optional[nodes.Expr],
+         vars_referenced: bool,
+         num_called_num: bool,
++        metadata: t.Optional[t.Dict[str, str]] = None,
+     ) -> nodes.Output:
+         """Generates a useful node from the data provided."""
+         newstyle = self.environment.newstyle_gettext  # type: ignore
+@@ -568,7 +786,12 @@ class InternationalizationExtension(Extension):
+                         ]
+                     ),
+                 )
+-        return nodes.Output([node])
++        output_node = nodes.Output([node])
++
++        if metadata:
++            output_node.trans_metadata = metadata
++
++        return output_node
+ 
+ 
+ class ExprStmtExtension(Extension):
+diff --git a/tests/test_ext.py b/tests/test_ext.py
+index b54e905f..dd74d3a6 100644
+--- a/tests/test_ext.py
++++ b/tests/test_ext.py
+@@ -380,6 +380,102 @@ class TestInternationalization:
+         )
+         assert tmpl.render() == "  hello\n  world  "
+ 
++    def test_metadata_single(self):
++        source = '{% trans note="Context for translators" %}Hello World{% endtrans %}'
++        node = i18n_env.parse(source).body[0]
++        assert node.trans_metadata == {"note": "Context for translators"}
++        assert i18n_env.from_string(source).render() == "Hello World"
++
++    def test_metadata_multiple(self):
++        source = (
++            '{% trans note="User count", created="2024-01-01",'
++            ' modified="2024-02-02" %}{{ count }} user{% pluralize'
++            " %}{{ count }} users{% endtrans %}"
++        )
++        node = i18n_env.parse(source).body[0]
++        assert node.trans_metadata == {
++            "note": "User count",
++            "created": "2024-01-01",
++            "modified": "2024-02-02",
++        }
++        assert i18n_env.from_string(source).render(count=2) == "2 users"
++
++    def test_metadata_absent(self):
++        node = i18n_env.parse("{% trans %}Hello{% endtrans %}").body[0]
++        assert not hasattr(node, "trans_metadata")
++
++    def test_metadata_with_variables(self):
++        source = (
++            '{% trans user_count, note="Message with variable" %}'
++            "{{ user_count }} item{% endtrans %}"
++        )
++        node = i18n_env.parse(source).body[0]
++        assert node.trans_metadata == {"note": "Message with variable"}
++        assert i18n_env.from_string(source).render(user_count=3) == "3 item"
++
++    def test_metadata_with_trimmed(self):
++        source = (
++            '{% trans note="Trimmed message", trimmed %}  Hello  World  {% endtrans %}'
++        )
++        node = i18n_env.parse(source).body[0]
++        assert node.trans_metadata == {"note": "Trimmed message"}
++        assert i18n_env.from_string(source).render() == "Hello  World"
++
++    def test_metadata_any_order(self):
++        source = (
++            '{% trans user_count, note="test", trimmed %}  {{ user_count }} x  '
++            "{% endtrans %}"
++        )
++        node = i18n_env.parse(source).body[0]
++        assert node.trans_metadata == {"note": "test"}
++        assert i18n_env.from_string(source).render(user_count=1) == "1 x"
++
++    def test_metadata_values(self):
++        source = '{% trans note="", created="héllo ✨ \\"quoted\\"" %}x{% endtrans %}'
++        node = i18n_env.parse(source).body[0]
++        assert node.trans_metadata == {"note": "", "created": 'héllo ✨ "quoted"'}
++
++        long_value = "a" * 10_000
++        source = f'{{% trans note="{long_value}" %}}x{{% endtrans %}}'
++        node = i18n_env.parse(source).body[0]
++        assert node.trans_metadata == {"note": long_value}
++
++    @pytest.mark.parametrize("name", ["note", "created", "modified"])
++    def test_metadata_requires_string_literal(self, name):
++        for value in ("foo", "1", "foo.bar"):
++            with pytest.raises(
++                TemplateAssertionError,
++                match=f"metadata parameter '{name}' must be a string literal.",
++            ):
++                i18n_env.from_string(f"{{% trans {name}={value} %}}x{{% endtrans %}}")
++
++    @pytest.mark.parametrize("name", ["note", "created", "modified"])
++    def test_metadata_requires_assignment(self, name):
++        with pytest.raises(
++            TemplateAssertionError,
++            match=f"metadata parameter '{name}' requires a value assignment.",
++        ):
++            i18n_env.from_string(f"{{% trans {name} %}}x{{% endtrans %}}")
++
++    def test_metadata_invalid_name_is_variable(self):
++        source = '{% trans other="x" %}{{ other }}{% endtrans %}'
++        node = i18n_env.parse(source).body[0]
++        assert not hasattr(node, "trans_metadata")
++        assert i18n_env.from_string(source).render() == "x"
++
++    def test_metadata_extract(self):
++        from jinja2.ext import babel_extract
++
++        source = BytesIO(
++            b'{% trans note="hi" %}Hello World{% endtrans %}'
++            b'{% trans note="n", users %}{{ users }} user{% pluralize %}'
++            b"{{ users }} users{% endtrans %}"
++        )
++        assert list(babel_extract(source, ("gettext", "ngettext", "_"), [], {})) == [
++            (1, "gettext", "Hello World", []),
++            (1, "ngettext", ("%(users)s user", "%(users)s users", None), []),
++        ]
++
+     def test_extract(self):
+         from jinja2.ext import babel_extract
+ 
+@@ -712,3 +808,177 @@ class TestAutoEscape:
+         """
+         )
+         assert tmpl.render(x=42, y=23) == "42|23|99|[1][2][3]|42"
++
++
++class TestInternationalizationCache:
++    def _make_env(self, cache_size=None):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++
++        if cache_size is not None:
++            env.i18n_cache_size = cache_size
++
++        calls = []
++
++        def gettext(message):
++            calls.append(message)
++            return message.upper()
++
++        def ngettext(singular, plural, n):
++            calls.append((singular, plural, n))
++            return singular if n == 1 else plural
++
++        env.install_gettext_callables(gettext, ngettext)
++        return env, calls
++
++    def _ext(self, env):
++        from jinja2.ext import InternationalizationExtension
++
++        return next(
++            e
++            for e in env.extensions.values()
++            if isinstance(e, InternationalizationExtension)
++        )
++
++    def test_default_cache_size(self):
++        env, _ = self._make_env()
++        assert env.i18n_cache_size == 128
++        assert self._ext(env)._cache_size == 128
++
++    def test_custom_cache_size(self):
++        env, _ = self._make_env(cache_size=2)
++        assert self._ext(env)._cache_size == 2
++
++    def test_translation_is_cached(self):
++        env, calls = self._make_env()
++        tmpl = env.from_string('{{ gettext("hello") }}')
++        assert tmpl.render() == "HELLO"
++        assert tmpl.render() == "HELLO"
++        assert calls == ["hello"]
++
++    def test_ngettext_is_cached(self):
++        env, calls = self._make_env()
++        tmpl = env.from_string('{{ ngettext("one", "many", n) }}')
++        assert tmpl.render(n=1) == "one"
++        assert tmpl.render(n=1) == "one"
++        assert tmpl.render(n=2) == "many"
++        assert calls == [("one", "many", 1), ("one", "many", 2)]
++
++    def test_clear_cache(self):
++        env, calls = self._make_env()
++        ext = self._ext(env)
++        tmpl = env.from_string('{{ gettext("hello") }}')
++        assert tmpl.render() == "HELLO"
++        assert len(ext._cache) == 1
++        ext.clear_cache()
++        assert len(ext._cache) == 0
++        assert len(ext._cache_order) == 0
++        assert tmpl.render() == "HELLO"
++        assert calls == ["hello", "hello"]
++
++    def test_lru_eviction(self):
++        env, calls = self._make_env(cache_size=2)
++        ext = self._ext(env)
++        tmpl = env.from_string('{{ gettext("a") }}{{ gettext("b") }}{{ gettext("c") }}')
++        assert tmpl.render() == "ABC"
++        assert len(ext._cache) == 2
++        assert "a" not in ext._cache
++        assert "b" in ext._cache
++        assert "c" in ext._cache
++
++    def test_lru_order_updated_on_access(self):
++        env, calls = self._make_env(cache_size=2)
++        ext = self._ext(env)
++        tmpl = env.from_string('{{ gettext("a") }}{{ gettext("b") }}{{ gettext("a") }}')
++        assert tmpl.render() == "ABA"
++        assert ext._cache_order == ["b", "a"]
++        tmpl2 = env.from_string('{{ gettext("c") }}')
++        assert tmpl2.render() == "C"
++        assert "b" not in ext._cache
++        assert "a" in ext._cache
++
++    def test_zero_cache_size_disables_cache(self):
++        env, calls = self._make_env(cache_size=0)
++        ext = self._ext(env)
++        tmpl = env.from_string('{{ gettext("hello") }}')
++        assert tmpl.render() == "HELLO"
++        assert tmpl.render() == "HELLO"
++        assert len(ext._cache) == 0
++        assert calls == ["hello", "hello"]
++
++    def test_update_cache_size(self):
++        env, _ = self._make_env(cache_size=4)
++        ext = self._ext(env)
++        tmpl = env.from_string('{{ gettext("a") }}{{ gettext("b") }}{{ gettext("c") }}')
++        tmpl.render()
++        assert len(ext._cache) == 3
++        env.i18n_cache_size = 1
++        ext._update_cache_size()
++        assert ext._cache_size == 1
++        assert len(ext._cache) == 1
++
++    def test_cache_is_per_environment(self):
++        env1, _ = self._make_env()
++        env2, _ = self._make_env()
++        ext1 = self._ext(env1)
++        ext2 = self._ext(env2)
++        assert ext1._cache is not ext2._cache
++        env1.from_string('{{ gettext("hello") }}').render()
++        assert len(ext1._cache) == 1
++        assert len(ext2._cache) == 0
++
++    def test_overlay_has_independent_cache(self):
++        env, _ = self._make_env()
++        overlay = env.overlay()
++        ext = self._ext(env)
++        overlay_ext = self._ext(overlay)
++        assert ext._cache is not overlay_ext._cache
++        env.from_string('{{ gettext("hello") }}').render()
++        assert len(ext._cache) == 1
++        assert len(overlay_ext._cache) == 0
++
++    def test_install_clears_cache(self):
++        env, calls = self._make_env()
++        ext = self._ext(env)
++        env.from_string('{{ gettext("hello") }}').render()
++        assert len(ext._cache) == 1
++        env.install_gettext_callables(lambda s: s, lambda s, p, n: s)
++        assert len(ext._cache) == 0
++
++    def test_uninstall_clears_cache(self):
++        env, _ = self._make_env()
++        ext = self._ext(env)
++        env.from_string('{{ gettext("hello") }}').render()
++        assert len(ext._cache) == 1
++        env.uninstall_gettext_translations(None)
++        assert len(ext._cache) == 0
++
++    def test_context_dependent_callables_are_not_cached(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        ext = self._ext(env)
++        calls = []
++
++        @pass_context
++        def gettext(context, message):
++            calls.append(message)
++            return f"{context.get('LANGUAGE', 'en')}:{message}"
++
++        env.install_gettext_callables(gettext, lambda s, p, n: s)
++        tmpl = env.from_string('{{ gettext("hello") }}')
++        assert tmpl.render(LANGUAGE="de") == "de:hello"
++        assert tmpl.render(LANGUAGE="fr") == "fr:hello"
++        assert len(ext._cache) == 0
++        assert calls == ["hello", "hello"]
++
++    def test_newstyle_gettext_cached(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        calls = []
++
++        def gettext(message):
++            calls.append(message)
++            return "Hello %(name)s"
++
++        env.install_gettext_callables(gettext, lambda s, p, n: s, newstyle=True)
++        tmpl = env.from_string('{{ gettext("greeting", name=name) }}')
++        assert tmpl.render(name="a") == "Hello a"
++        assert tmpl.render(name="b") == "Hello b"
++        assert calls == ["greeting"]

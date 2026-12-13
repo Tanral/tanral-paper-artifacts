@@ -1,0 +1,136 @@
+diff --git a/Tests/test_image.py b/Tests/test_image.py
+index c2e850c36..83eed2325 100644
+--- a/Tests/test_image.py
++++ b/Tests/test_image.py
+@@ -196,6 +196,53 @@ class TestImage:
+                     pytest.skip("jpg_2000 not available")
+                 im.save(tmp_path / ("temp." + ext))
+ 
++    def test_save_backup(self, tmp_path: Path) -> None:
++        temp_file = tmp_path / "temp.png"
++        shutil.copy("Tests/images/hopper.png", temp_file)
++        original = temp_file.read_bytes()
++
++        im = Image.new("RGB", (1, 1), "#f00")
++        im.save(temp_file, backup=True)
++
++        backup_file = tmp_path / "temp.png.bak"
++        assert backup_file.exists()
++        assert backup_file.read_bytes() == original
++        with Image.open(temp_file) as reloaded:
++            assert reloaded.size == (1, 1)
++
++    def test_save_backup_suffix(self, tmp_path: Path) -> None:
++        temp_file = tmp_path / "temp.png"
++        shutil.copy("Tests/images/hopper.png", temp_file)
++        original = temp_file.read_bytes()
++
++        im = Image.new("RGB", (1, 1), "#f00")
++        im.save(temp_file, backup=True, backup_suffix=".backup")
++
++        backup_file = tmp_path / "temp.png.backup"
++        assert backup_file.exists()
++        assert backup_file.read_bytes() == original
++        assert not (tmp_path / "temp.png.bak").exists()
++
++    def test_save_backup_no_existing_file(self, tmp_path: Path) -> None:
++        temp_file = tmp_path / "temp.png"
++
++        im = Image.new("RGB", (1, 1), "#f00")
++        im.save(temp_file, backup=True)
++
++        assert temp_file.exists()
++        assert not (tmp_path / "temp.png.bak").exists()
++
++    def test_save_backup_not_passed_to_writer(self, tmp_path: Path) -> None:
++        temp_file = tmp_path / "temp.jpg"
++        shutil.copy("Tests/images/hopper.jpg", temp_file)
++
++        im = Image.new("RGB", (1, 1), "#f00")
++        im.save(temp_file, backup=True)
++
++        assert (tmp_path / "temp.jpg.bak").exists()
++        with Image.open(temp_file) as reloaded:
++            assert reloaded.format == "JPEG"
++
+     def test_fp_name(self, tmp_path: Path) -> None:
+         temp_file = tmp_path / "temp.jpg"
+ 
+@@ -258,6 +305,25 @@ class TestImage:
+             assert im.readonly
+             im.save(temp_file)
+ 
++    def test_readonly_save_other_filename(self, tmp_path: Path) -> None:
++        temp_file = tmp_path / "temp.bmp"
++        shutil.copy("Tests/images/rgb32bf-rgba.bmp", temp_file)
++
++        with Image.open(temp_file) as im:
++            assert im.readonly
++            im.save(tmp_path / "other.bmp")
++            assert im.readonly
++
++    def test_frombuffer_save(self, tmp_path: Path) -> None:
++        data = bytearray([255])
++        im = Image.frombuffer("L", (1, 1), data)
++        assert im.readonly
++
++        im.save(tmp_path / "temp.bmp")
++
++        data[0] = 64
++        assert im.getdata()[0] == 64
++
+     def test_dump(self, tmp_path: Path) -> None:
+         im = Image.new("L", (10, 10))
+         im._dump(str(tmp_path / "temp_L.ppm"))
+diff --git a/src/PIL/Image.py b/src/PIL/Image.py
+index 233df592c..0c0b001f3 100644
+--- a/src/PIL/Image.py
++++ b/src/PIL/Image.py
+@@ -34,6 +34,7 @@ import logging
+ import math
+ import os
+ import re
++import shutil
+ import struct
+ import sys
+ import tempfile
+@@ -2490,6 +2491,10 @@ class Image:
+            format to use is determined from the filename extension.
+            If a file object was used instead of a filename, this
+            parameter should always be used.
++        :param backup: If ``True``, create a backup of the existing file
++           before overwriting it. Default is ``False``.
++        :param backup_suffix: The suffix to append to the filename when
++           creating a backup. Default is ``".bak"``.
+         :param params: Extra parameters to the image writer. These can also be
+            set on the image itself through ``encoderinfo``. This is useful when
+            saving multiple images::
+@@ -2541,9 +2546,14 @@ class Image:
+                 raise ValueError(msg) from e
+ 
+         # may mutate self!
+-        self._ensure_mutable()
++        if filename and hasattr(self, "filename") and self.filename == filename:
++            self._ensure_mutable()
++        else:
++            self.load()
+ 
+         save_all = params.pop("save_all", None)
++        backup = params.pop("backup", False)
++        backup_suffix = params.pop("backup_suffix", ".bak")
+         self.encoderinfo = {**getattr(self, "encoderinfo", {}), **params}
+         self.encoderconfig: tuple[Any, ...] = ()
+ 
+@@ -2561,6 +2571,12 @@ class Image:
+         created = False
+         if open_fp:
+             created = not os.path.exists(filename)
++            if backup and not created:
++                if isinstance(filename, bytes):
++                    backup_filename = filename + backup_suffix.encode()
++                else:
++                    backup_filename = filename + backup_suffix
++                shutil.copy2(filename, backup_filename)
+             if params.get("append", False):
+                 # Open also for reading ("+"), because TIFF save_all
+                 # writer needs to go back and edit the written data.

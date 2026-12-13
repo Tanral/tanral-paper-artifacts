@@ -1,0 +1,459 @@
+diff --git a/dspy/streaming/messages.py b/dspy/streaming/messages.py
+index 9a73f19b..7b7c4d7f 100644
+--- a/dspy/streaming/messages.py
++++ b/dspy/streaming/messages.py
+@@ -14,6 +14,7 @@ class StreamResponse:
+     predict_name: str
+     signature_field_name: str
+     chunk: str
++    is_last_chunk: bool = False
+ 
+ 
+ @dataclass
+diff --git a/dspy/streaming/streaming_listener.py b/dspy/streaming/streaming_listener.py
+index 98fd4aca..c6b7abc9 100644
+--- a/dspy/streaming/streaming_listener.py
++++ b/dspy/streaming/streaming_listener.py
+@@ -1,4 +1,5 @@
+ import re
++import time
+ from collections import defaultdict
+ from queue import Queue
+ from typing import TYPE_CHECKING, Any
+@@ -26,6 +27,7 @@ class StreamListener:
+         predict: Any = None,
+         predict_name: str | None = None,
+         allow_reuse: bool = False,
++        idle_timeout_s: float | None = None,
+     ):
+         """
+         Args:
+@@ -36,6 +38,9 @@ class StreamListener:
+                 automatically look for the predictor that has the `signature_field_name` in its signature.
+             allow_reuse: If True, the stream listener can be reused for multiple streams. Please note that this could
+                 hurt the performance because the same stream chunk is sent to multiple listeners.
++            idle_timeout_s: If set, the listener emits a final chunk with an empty `chunk` when no chunk is received
++                for this many seconds after the stream started. This prevents consumers from waiting forever when the
++                upstream stream stalls.
+         """
+         self.signature_field_name = signature_field_name
+         self.predict = predict
+@@ -47,6 +52,8 @@ class StreamListener:
+         self.stream_end = False
+         self.cache_hit = False
+         self.allow_reuse = allow_reuse
++        self.idle_timeout_s = idle_timeout_s
++        self._last_chunk_ts: float | None = None
+ 
+         self.adapter_identifiers = {
+             "ChatAdapter": {
+@@ -86,11 +93,7 @@ class StreamListener:
+         if self.stream_end:
+             if self.allow_reuse:
+                 # Clear up the state for the next stream.
+-                self.stream_end = False
+-                self.cache_hit = False
+-                self.field_start_queue = []
+-                self.field_end_queue = Queue()
+-                self.stream_start = False
++                self._reset_state()
+             else:
+                 return
+ 
+@@ -101,6 +104,9 @@ class StreamListener:
+         except Exception:
+             return
+ 
++        if chunk_message:
++            self._last_chunk_ts = time.time()
++
+         if chunk_message and start_identifier in chunk_message:
+             # If the cache is hit, the chunk_message could be the full response. When it happens we can
+             # directly end the stream listening. In some models like gemini, each stream chunk can be multiple
+@@ -166,7 +172,51 @@ class StreamListener:
+                 token = token.rstrip()  # Remove the trailing \n\n
+ 
+             if token:
+-                return StreamResponse(self.predict_name, self.signature_field_name, token)
++                return StreamResponse(
++                    self.predict_name,
++                    self.signature_field_name,
++                    token,
++                    is_last_chunk=self.stream_end,
++                )
++
++    def _reset_state(self):
++        """Reset the listener so it can listen to a new stream."""
++        self.stream_start = False
++        self.stream_end = False
++        self.cache_hit = False
++        self.field_start_queue = []
++        self.field_end_queue = Queue()
++        self._last_chunk_ts = None
++
++    def tick(self, now_ts: float | None = None) -> StreamResponse | None:
++        """Check whether the stream has been idle for too long and terminate it if so.
++
++        This is meant to be called periodically by the streaming system. When `idle_timeout_s` is set and no chunk
++        has been received for that long after the stream started, a `StreamResponse` with an empty `chunk` is
++        returned to signal the end of the stream, and the listener state is reset.
++
++        Args:
++            now_ts: The current timestamp, defaults to `time.time()`. Exposed for testing.
++
++        Returns:
++            A `StreamResponse` with an empty `chunk` if the stream timed out, otherwise `None`.
++        """
++        if self.idle_timeout_s is None or not self.stream_start or self.stream_end:
++            return None
++
++        now_ts = time.time() if now_ts is None else now_ts
++        if self._last_chunk_ts is None:
++            # The stream started but we never saw a chunk timestamp, start the idle window now.
++            self._last_chunk_ts = now_ts
++            return None
++        if now_ts - self._last_chunk_ts < self.idle_timeout_s:
++            return None
++
++        # The timeout chunk is the last chunk emitted for this field.
++        response = StreamResponse(self.predict_name, self.signature_field_name, "", is_last_chunk=True)
++        # Reset unconditionally so the listener is never left in a started state after a timeout.
++        self._reset_state()
++        return response
+ 
+     def flush(self) -> str:
+         """Flush all tokens in the field end queue.
+diff --git a/tests/streaming/test_streaming.py b/tests/streaming/test_streaming.py
+index fe67bd6d..f295ec41 100644
+--- a/tests/streaming/test_streaming.py
++++ b/tests/streaming/test_streaming.py
+@@ -837,3 +837,207 @@ async def test_stream_listener_returns_correct_chunk_xml_adapter():
+     assert all_chunks[1].predict_name == "predict2"
+     assert all_chunks[1].signature_field_name == "judgement"
+     assert all_chunks[1].chunk == "The answer is humorous."
++
++
++def _stream_response_chunks(chunks):
++    return [chunk for chunk in chunks if isinstance(chunk, dspy.streaming.StreamResponse)]
++
++
++def _assert_only_last_chunk_is_marked(chunks):
++    assert chunks, "expected at least one StreamResponse"
++    assert all(chunk.is_last_chunk is False for chunk in chunks[:-1])
++    assert chunks[-1].is_last_chunk is True
++
++
++@pytest.mark.anyio
++async def test_stream_listener_marks_last_chunk_chat_adapter():
++    class MyProgram(dspy.Module):
++        def __init__(self):
++            super().__init__()
++            self.predict1 = dspy.Predict("question->answer")
++            self.predict2 = dspy.Predict("question,answer->judgement")
++
++        def forward(self, question, **kwargs):
++            answer = self.predict1(question=question, **kwargs).answer
++            judgement = self.predict2(question=question, answer=answer, **kwargs)
++            return judgement
++
++    async def stream_1(*args, **kwargs):
++        for content in ["[[", " ##", " answer", " ##", " ]]\n\n", "To", " get", " to", " the", " other", " side!"]:
++            yield ModelResponseStream(model="gpt-4o-mini", choices=[StreamingChoices(delta=Delta(content=content))])
++        for content in ["\n\n", "[[ ##", " completed", " ##", " ]]"]:
++            yield ModelResponseStream(model="gpt-4o-mini", choices=[StreamingChoices(delta=Delta(content=content))])
++
++    async def stream_2(*args, **kwargs):
++        for content in ["[[ ## judgement ## ]]\n\n", "The", " answer", " is", " humorous."]:
++            yield ModelResponseStream(model="gpt-4o-mini", choices=[StreamingChoices(delta=Delta(content=content))])
++        for content in ["\n\n", "[[ ##", " completed", " ##", " ]]"]:
++            yield ModelResponseStream(model="gpt-4o-mini", choices=[StreamingChoices(delta=Delta(content=content))])
++
++    with mock.patch("litellm.acompletion", new_callable=AsyncMock, side_effect=[stream_1(), stream_2()]):
++        program = dspy.streamify(
++            MyProgram(),
++            stream_listeners=[
++                dspy.streaming.StreamListener(signature_field_name="answer"),
++                dspy.streaming.StreamListener(signature_field_name="judgement"),
++            ],
++        )
++        with dspy.context(lm=dspy.LM("openai/gpt-4o-mini", cache=False), adapter=dspy.ChatAdapter()):
++            chunks = _stream_response_chunks([value async for value in program(question="why?")])
++
++    answer_chunks = [chunk for chunk in chunks if chunk.signature_field_name == "answer"]
++    judgement_chunks = [chunk for chunk in chunks if chunk.signature_field_name == "judgement"]
++    _assert_only_last_chunk_is_marked(answer_chunks)
++    _assert_only_last_chunk_is_marked(judgement_chunks)
++    assert "".join(chunk.chunk for chunk in answer_chunks) == "To get to the other side!"
++    assert "".join(chunk.chunk for chunk in judgement_chunks) == "The answer is humorous."
++
++
++@pytest.mark.anyio
++async def test_stream_listener_marks_last_chunk_json_adapter():
++    class MyProgram(dspy.Module):
++        def __init__(self):
++            super().__init__()
++            self.predict = dspy.Predict("question->answer")
++
++        def forward(self, question, **kwargs):
++            return self.predict(question=question, **kwargs)
++
++    async def stream(*args, **kwargs):
++        for content in ['{"', "answer", '":', "To", " get", " to", " the", " other", " side", '!"', "}\n"]:
++            yield ModelResponseStream(model="gpt-4o-mini", choices=[StreamingChoices(delta=Delta(content=content))])
++
++    with mock.patch("litellm.acompletion", new_callable=AsyncMock, side_effect=[stream()]):
++        program = dspy.streamify(
++            MyProgram(), stream_listeners=[dspy.streaming.StreamListener(signature_field_name="answer")]
++        )
++        with dspy.context(lm=dspy.LM("openai/gpt-4o-mini", cache=False), adapter=dspy.JSONAdapter()):
++            chunks = _stream_response_chunks([value async for value in program(question="why?")])
++
++    _assert_only_last_chunk_is_marked(chunks)
++    assert "".join(chunk.chunk for chunk in chunks) == "To get to the other side!"
++
++
++@pytest.mark.anyio
++async def test_stream_listener_marks_last_chunk_xml_adapter():
++    class MyProgram(dspy.Module):
++        def __init__(self):
++            super().__init__()
++            self.predict = dspy.Predict("question->answer")
++
++        def forward(self, question, **kwargs):
++            return self.predict(question=question, **kwargs)
++
++    async def stream(*args, **kwargs):
++        for content in ["<", "answer", ">", "To", " get", " to", " the", " other", " side!"]:
++            yield ModelResponseStream(model="gpt-4o-mini", choices=[StreamingChoices(delta=Delta(content=content))])
++        for content in ["<", "/answer", ">", "<", "completed", ">"]:
++            yield ModelResponseStream(model="gpt-4o-mini", choices=[StreamingChoices(delta=Delta(content=content))])
++
++    with mock.patch("litellm.acompletion", new_callable=AsyncMock, side_effect=[stream()]):
++        program = dspy.streamify(
++            MyProgram(), stream_listeners=[dspy.streaming.StreamListener(signature_field_name="answer")]
++        )
++        with dspy.context(lm=dspy.LM("openai/gpt-4o-mini", cache=False), adapter=dspy.XMLAdapter()):
++            chunks = _stream_response_chunks([value async for value in program(question="why?")])
++
++    _assert_only_last_chunk_is_marked(chunks)
++    assert "".join(chunk.chunk for chunk in chunks) == "To get to the other side!"
++
++
++@pytest.mark.anyio
++async def test_stream_listener_marks_last_chunk_for_untokenized_stream():
++    class MyProgram(dspy.Module):
++        def __init__(self):
++            super().__init__()
++            self.predict = dspy.Predict("question->answer")
++
++        def forward(self, question, **kwargs):
++            return self.predict(question=question, **kwargs)
++
++    async def stream(*args, **kwargs):
++        yield ModelResponseStream(
++            model="gemini", choices=[StreamingChoices(delta=Delta(content="[[ ## answer ## ]]\n\nTo get there."))]
++        )
++        yield ModelResponseStream(
++            model="gemini", choices=[StreamingChoices(delta=Delta(content="\n\n[[ ## completed ## ]]"))]
++        )
++
++    with mock.patch("litellm.acompletion", new_callable=AsyncMock, side_effect=[stream()]):
++        program = dspy.streamify(
++            MyProgram(), stream_listeners=[dspy.streaming.StreamListener(signature_field_name="answer")]
++        )
++        with dspy.context(lm=dspy.LM("gemini/gemini-2.5-flash", cache=False), adapter=dspy.ChatAdapter()):
++            chunks = _stream_response_chunks([value async for value in program(question="why?")])
++
++    _assert_only_last_chunk_is_marked(chunks)
++    assert "".join(chunk.chunk for chunk in chunks) == "To get there."
++
++
++@pytest.mark.anyio
++async def test_stream_listener_cache_hit_emits_no_chunks():
++    class MyProgram(dspy.Module):
++        def __init__(self):
++            super().__init__()
++            self.predict = dspy.Predict("question->answer")
++
++        def forward(self, question, **kwargs):
++            return self.predict(question=question, **kwargs)
++
++    async def stream(*args, **kwargs):
++        # A single chunk containing the whole response, which is what a cache hit looks like.
++        yield ModelResponseStream(
++            model="gpt-4o-mini",
++            choices=[
++                StreamingChoices(
++                    delta=Delta(content="[[ ## answer ## ]]\n\nTo get to the other side!\n\n[[ ## completed ## ]]")
++                )
++            ],
++        )
++
++    with mock.patch("litellm.acompletion", new_callable=AsyncMock, side_effect=[stream()]):
++        program = dspy.streamify(
++            MyProgram(), stream_listeners=[dspy.streaming.StreamListener(signature_field_name="answer")]
++        )
++        with dspy.context(lm=dspy.LM("openai/gpt-4o-mini", cache=False), adapter=dspy.ChatAdapter()):
++            values = [value async for value in program(question="why?")]
++
++    # A cache hit is surfaced as the final prediction, so no chunk is emitted and nothing needs marking.
++    assert _stream_response_chunks(values) == []
++    assert isinstance(values[-1], dspy.Prediction)
++    assert values[-1].answer == "To get to the other side!"
++
++
++@pytest.mark.anyio
++async def test_stream_listener_marks_last_chunk_for_each_reused_stream():
++    class MyProgram(dspy.Module):
++        def __init__(self):
++            super().__init__()
++            self.predict = dspy.Predict("question->answer")
++
++        def forward(self, question, **kwargs):
++            self.predict(question=question, **kwargs)
++            return self.predict(question=question, **kwargs)
++
++    async def stream(*args, **kwargs):
++        for content in ["[[ ## answer ## ]]\n\n", "To", " get", " to", " the", " other", " side!"]:
++            yield ModelResponseStream(model="gpt-4o-mini", choices=[StreamingChoices(delta=Delta(content=content))])
++        for content in ["\n\n", "[[ ##", " completed", " ##", " ]]"]:
++            yield ModelResponseStream(model="gpt-4o-mini", choices=[StreamingChoices(delta=Delta(content=content))])
++
++    with mock.patch("litellm.acompletion", new_callable=AsyncMock, side_effect=[stream(), stream()]):
++        program = dspy.streamify(
++            MyProgram(),
++            stream_listeners=[dspy.streaming.StreamListener(signature_field_name="answer", allow_reuse=True)],
++        )
++        with dspy.context(lm=dspy.LM("openai/gpt-4o-mini", cache=False), adapter=dspy.ChatAdapter()):
++            chunks = _stream_response_chunks([value async for value in program(question="why?")])
++
++    assert "".join(chunk.chunk for chunk in chunks) == "To get to the other side!To get to the other side!"
++    assert [chunk.is_last_chunk for chunk in chunks].count(True) == 2
++    assert chunks[-1].is_last_chunk is True
++
++
++def test_stream_response_is_last_chunk_defaults_to_false():
++    response = dspy.streaming.StreamResponse(predict_name="self", signature_field_name="answer", chunk="hi")
++    assert response.is_last_chunk is False
+diff --git a/tests/streaming/test_streaming_idle_timeout.py b/tests/streaming/test_streaming_idle_timeout.py
+new file mode 100644
+index 00000000..b4fdcd91
+--- /dev/null
++++ b/tests/streaming/test_streaming_idle_timeout.py
+@@ -0,0 +1,116 @@
++import dataclasses
++
++from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
++
++import dspy
++from dspy.streaming import StreamResponse
++from dspy.streaming.streaming_listener import StreamListener
++
++
++def _chunk(content: str) -> ModelResponseStream:
++    return ModelResponseStream(model="gpt-4o-mini", choices=[StreamingChoices(delta=Delta(content=content))])
++
++
++def _start_stream(listener: StreamListener):
++    """Feed chunks that start the stream of the `answer` field and return the first value chunk."""
++    for content in ["[[", " ##", " answer", " ##", " ]]\n\n", "To"]:
++        listener.receive(_chunk(content))
++
++
++def test_idle_timeout_disabled_by_default():
++    listener = StreamListener(signature_field_name="answer")
++    assert listener.idle_timeout_s is None
++    assert listener._last_chunk_ts is None
++
++    with dspy.context(adapter=dspy.ChatAdapter()):
++        _start_stream(listener)
++        assert listener.stream_start
++        assert listener.tick(now_ts=1e9) is None
++        assert listener.stream_start
++
++
++def test_receive_refreshes_last_chunk_timestamp():
++    listener = StreamListener(signature_field_name="answer", idle_timeout_s=10.0)
++    with dspy.context(adapter=dspy.ChatAdapter()):
++        listener.receive(_chunk("[[ ## answer ## ]]\n\n"))
++        first_ts = listener._last_chunk_ts
++        assert first_ts is not None
++
++        listener.receive(_chunk("Hello"))
++        assert listener._last_chunk_ts >= first_ts
++
++        # Chunks without content do not refresh the timestamp.
++        listener.receive(_chunk(""))
++        assert listener._last_chunk_ts >= first_ts
++
++
++def test_tick_emits_empty_chunk_after_idle_timeout():
++    listener = StreamListener(signature_field_name="answer", idle_timeout_s=5.0)
++    with dspy.context(adapter=dspy.ChatAdapter()):
++        _start_stream(listener)
++        assert listener.stream_start
++        last_ts = listener._last_chunk_ts
++
++        # Not idle long enough yet.
++        assert listener.tick(now_ts=last_ts + 1.0) is None
++        assert listener.stream_start
++
++        response = listener.tick(now_ts=last_ts + 5.0)
++        assert isinstance(response, StreamResponse)
++        assert response.chunk == ""
++        assert response.signature_field_name == "answer"
++        if any(field.name == "is_last_chunk" for field in dataclasses.fields(StreamResponse)):
++            assert response.is_last_chunk is True
++
++        # State is reset unconditionally, even without `allow_reuse`.
++        assert not listener.stream_start
++        assert not listener.stream_end
++        assert listener._last_chunk_ts is None
++        assert listener.field_start_queue == []
++        assert listener.field_end_queue.qsize() == 0
++
++        # A second tick does not emit another timeout chunk.
++        assert listener.tick(now_ts=last_ts + 100.0) is None
++
++
++def test_tick_does_not_fire_before_stream_start_or_after_stream_end():
++    listener = StreamListener(signature_field_name="answer", idle_timeout_s=1.0)
++    with dspy.context(adapter=dspy.ChatAdapter()):
++        # Stream not started yet.
++        assert listener.tick(now_ts=1e9) is None
++
++        _start_stream(listener)
++        listener.stream_end = True
++        assert listener.tick(now_ts=1e9) is None
++
++
++def test_tick_starts_idle_window_when_no_chunk_timestamp():
++    listener = StreamListener(signature_field_name="answer", idle_timeout_s=1.0)
++    listener.stream_start = True
++    assert listener.tick(now_ts=100.0) is None
++    assert listener._last_chunk_ts == 100.0
++    assert listener.tick(now_ts=100.5) is None
++    assert listener.tick(now_ts=101.0) is not None
++
++
++def test_listener_can_be_reused_after_idle_timeout():
++    listener = StreamListener(signature_field_name="answer", idle_timeout_s=1.0, allow_reuse=True)
++    with dspy.context(adapter=dspy.ChatAdapter()):
++        _start_stream(listener)
++        last_ts = listener._last_chunk_ts
++        assert listener.tick(now_ts=last_ts + 2.0) is not None
++
++        # The listener is reusable for a new stream.
++        _start_stream(listener)
++        assert listener.stream_start
++        assert listener._last_chunk_ts is not None
++        assert listener.tick(now_ts=listener._last_chunk_ts + 2.0) is not None
++
++
++def test_tick_uses_current_time_by_default():
++    listener = StreamListener(signature_field_name="answer", idle_timeout_s=0.0)
++    with dspy.context(adapter=dspy.ChatAdapter()):
++        _start_stream(listener)
++        response = listener.tick()
++        assert isinstance(response, StreamResponse)
++        assert response.chunk == ""

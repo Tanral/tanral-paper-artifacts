@@ -1,0 +1,71 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 000000000..bc0d2c51a
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,12 @@
++# Repository notes
++
++- Pillow source lives in `src/PIL`, tests in `Tests`.
++- Run targeted tests with `python -m pytest Tests/test_image.py -q`.
++- Full suite: `python -m pytest Tests/ -q --ignore=Tests/test_imagegrab.py`.
++  Deselect `Tests/test_file_webp.py::TestFileWebp::test_write_encoding_error_message`
++  and `...::test_write_encoding_error_bad_dimension`; they allocate huge images
++  and get OOM-killed in memory-constrained environments.
++- `Image.save()` only calls `_ensure_mutable()` when the image was opened from a
++  file and is saved back to that same path (compared with `os.path.abspath`).
++  Otherwise it just calls `load()`, so `readonly` images created with
++  `Image.frombuffer()` keep reflecting changes to their source buffer.
+diff --git a/Tests/test_image.py b/Tests/test_image.py
+index c2e850c36..682fe74b5 100644
+--- a/Tests/test_image.py
++++ b/Tests/test_image.py
+@@ -257,6 +257,27 @@ class TestImage:
+         with Image.open(temp_file) as im:
+             assert im.readonly
+             im.save(temp_file)
++            assert not im.readonly
++
++    def test_readonly_save_other_filename(self, tmp_path: Path) -> None:
++        temp_file = tmp_path / "temp.bmp"
++        shutil.copy("Tests/images/rgb32bf-rgba.bmp", temp_file)
++
++        with Image.open(temp_file) as im:
++            assert im.readonly
++            im.save(tmp_path / "temp2.bmp")
++            assert im.readonly
++
++    def test_frombuffer_save(self, tmp_path: Path) -> None:
++        data = bytearray([255])
++        im = Image.frombuffer("L", (1, 1), data)
++        assert im.readonly
++
++        im.save(tmp_path / "temp.bmp")
++        assert im.readonly
++
++        data[0] = 64
++        assert im.getdata()[0] == 64
+ 
+     def test_dump(self, tmp_path: Path) -> None:
+         im = Image.new("L", (10, 10))
+diff --git a/src/PIL/Image.py b/src/PIL/Image.py
+index 233df592c..807814c02 100644
+--- a/src/PIL/Image.py
++++ b/src/PIL/Image.py
+@@ -2540,8 +2540,15 @@ class Image:
+                 msg = f"unknown file extension: {ext}"
+                 raise ValueError(msg) from e
+ 
++        from . import ImageFile
++
+         # may mutate self!
+-        self._ensure_mutable()
++        if isinstance(self, ImageFile.ImageFile) and os.path.abspath(
++            filename
++        ) == os.path.abspath(self.filename):
++            self._ensure_mutable()
++        else:
++            self.load()
+ 
+         save_all = params.pop("save_all", None)
+         self.encoderinfo = {**getattr(self, "encoderinfo", {}), **params}

@@ -1,0 +1,63 @@
+diff --git a/openlibrary/core/imports.py b/openlibrary/core/imports.py
+index 25383ef2b..0b7314c6a 100644
+--- a/openlibrary/core/imports.py
++++ b/openlibrary/core/imports.py
+@@ -116,6 +116,20 @@ class ImportItem(web.storage):
+         if result:
+             return ImportItem(result[0])
+ 
++    @staticmethod
++    def promote_staged(batch_id=None):
++        """Move staged import items to the pending workflow.
++
++        :param batch_id: if given, only promote items belonging to this batch.
++        :return: the result of the database update.
++        """
++        where = "status='staged'"
++        vars = {}
++        if batch_id is not None:
++            where += " AND batch_id=$batch_id"
++            vars['batch_id'] = batch_id
++        return db.update("import_item", where=where, vars=vars, status="pending")
++
+     def set_status(self, status, error=None, ol_key=None):
+         id_ = self.ia_id or f"{self.batch_id}:{self.id}"
+         logger.info("set-status %s - %s %s %s", id_, status, error, ol_key)
+diff --git a/scripts/providers/__init__.py b/scripts/providers/__init__.py
+new file mode 100644
+index 000000000..d1d6d42db
+--- /dev/null
++++ b/scripts/providers/__init__.py
+@@ -0,0 +1 @@
++"""Bibliographic data providers used by Open Library import scripts."""
+diff --git a/scripts/providers/isbndb.py b/scripts/providers/isbndb.py
+new file mode 100644
+index 000000000..3644059f0
+--- /dev/null
++++ b/scripts/providers/isbndb.py
+@@ -0,0 +1,25 @@
++"""Helpers for working with ISBNdb data dumps."""
++
++import json
++
++NONBOOK = [
++    'audio',
++    'audiobook',
++    'cassette',
++    'cd',
++    'dvd',
++]
++
++
++def get_line(line: bytes) -> dict | None:
++    """Decode a single ISBNdb data-dump line as JSON."""
++    try:
++        return json.loads(line)
++    except (json.JSONDecodeError, UnicodeDecodeError):
++        return None
++
++
++def is_nonbook(binding: str, nonbook: list[str]) -> bool:
++    """Return whether a binding contains a non-book format term."""
++    nonbook_terms = {term.casefold() for term in nonbook}
++    return any(word.casefold() in nonbook_terms for word in binding.split(' '))

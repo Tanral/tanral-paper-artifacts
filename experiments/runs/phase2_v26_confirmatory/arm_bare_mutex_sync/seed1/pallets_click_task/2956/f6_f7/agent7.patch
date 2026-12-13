@@ -1,0 +1,272 @@
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..ffac971 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -1193,9 +1193,30 @@ class Command:
+         parser = self.make_parser(ctx)
+         opts, args, param_order = parser.parse_args(args=args)
+ 
+-        for param in iter_params_for_processing(param_order, self.get_params(ctx)):
++        params = iter_params_for_processing(param_order, self.get_params(ctx))
++
++        if not ctx.resilient_parsing:
++            # Detect conflicts between options given on the command line
++            # before any prompting or value processing happens.
++            self._check_conflicts(
++                ctx,
++                {
++                    param.name
++                    for param in params
++                    if isinstance(param, Option)
++                    and param.name is not None
++                    and param.name in opts
++                },
++            )
++
++        for param in params:
+             value, args = param.handle_parse_result(ctx, opts, args)
+ 
++        if not ctx.resilient_parsing:
++            # Prompts are also an explicit source of values, so check again
++            # now that all values have been resolved.
++            self._check_conflicts(ctx)
++
+         if args and not ctx.allow_extra_args and not ctx.resilient_parsing:
+             ctx.fail(
+                 ngettext(
+@@ -1209,6 +1230,54 @@ class Command:
+         ctx._opt_prefixes.update(parser._opt_prefixes)
+         return args
+ 
++    def _check_conflicts(
++        self, ctx: Context, provided: set[str] | None = None
++    ) -> None:
++        """Raise a :exc:`UsageError` if options that conflict with each
++        other were both provided by the user.
++
++        Only values the user provided explicitly, on the command line or
++        through a prompt, are considered. Defaults, values from
++        ``default_map``, and environment variables never conflict.
++        """
++        params = self.get_params(ctx)
++
++        if provided is None:
++            explicit_sources = (
++                ParameterSource.COMMANDLINE,
++                ParameterSource.PROMPT,
++            )
++            provided = {
++                param.name
++                for param in params
++                if param.name is not None
++                and ctx.get_parameter_source(param.name) in explicit_sources
++            }
++
++        for param in params:
++            if not isinstance(param, Option) or not param.conflicts_with:
++                continue
++
++            if param.name not in provided:
++                continue
++
++            for other_name in param.conflicts_with:
++                if other_name not in provided:
++                    continue
++
++                other = next((p for p in params if p.name == other_name), None)
++                other_hint = (
++                    other.get_error_hint(ctx)
++                    if other is not None
++                    else f"'{other_name}'"
++                )
++                raise UsageError(
++                    _("Option {param} cannot be used together with {other}.").format(
++                        param=param.get_error_hint(ctx), other=other_hint
++                    ),
++                    ctx=ctx,
++                )
++
+     def invoke(self, ctx: Context) -> t.Any:
+         """Given a context, this invokes the attached callback (if it exists)
+         in the right way.
+@@ -2507,6 +2576,14 @@ class Option(Parameter):
+     :param help: the help string.
+     :param hidden: hide this option from help outputs.
+     :param attrs: Other command arguments described in :class:`Parameter`.
++    :param conflicts_with: A list of parameter names that cannot be used
++        together with this option. If any of them is also provided on the
++        command line or through a prompt, a :exc:`UsageError` is raised
++        before the command is invoked. Values coming from defaults,
++        ``default_map``, or environment variables do not conflict.
++
++    .. versionadded:: 8.3
++        The ``conflicts_with`` parameter.
+ 
+     .. versionchanged:: 8.2
+         ``envvar`` used with ``flag_value`` will always use the ``flag_value``,
+@@ -2549,6 +2626,7 @@ class Option(Parameter):
+         show_choices: bool = True,
+         show_envvar: bool = False,
+         deprecated: bool | str = False,
++        conflicts_with: cabc.Sequence[str] | None = None,
+         **attrs: t.Any,
+     ) -> None:
+         if help:
+@@ -2636,6 +2714,10 @@ class Option(Parameter):
+         self.show_default = show_default
+         self.show_choices = show_choices
+         self.show_envvar = show_envvar
++        if isinstance(conflicts_with, str):
++            conflicts_with = [conflicts_with]
++
++        self.conflicts_with: list[str] = list(conflicts_with or ())
+ 
+         if __debug__:
+             if deprecated and prompt:
+@@ -2671,6 +2753,7 @@ class Option(Parameter):
+             flag_value=self.flag_value,
+             count=self.count,
+             hidden=self.hidden,
++            conflicts_with=self.conflicts_with,
+         )
+         return info_dict
+ 
+diff --git a/tests/test_info_dict.py b/tests/test_info_dict.py
+index 20fe68c..a62646f 100644
+--- a/tests/test_info_dict.py
++++ b/tests/test_info_dict.py
+@@ -25,6 +25,7 @@ HELP_OPTION = (
+         "flag_value": True,
+         "count": False,
+         "hidden": False,
++        "conflicts_with": [],
+     },
+ )
+ NAME_ARGUMENT = (
+@@ -61,6 +62,7 @@ NUMBER_OPTION = (
+         "flag_value": None,
+         "count": False,
+         "hidden": False,
++        "conflicts_with": [],
+     },
+ )
+ HELLO_COMMAND = (
+@@ -202,6 +204,7 @@ HELLO_GROUP = (
+                 "flag_value": True,
+                 "count": False,
+                 "hidden": False,
++                "conflicts_with": [],
+             },
+             id="Flag Option",
+         ),
+diff --git a/tests/test_options.py b/tests/test_options.py
+index 5c30418..613353c 100644
+--- a/tests/test_options.py
++++ b/tests/test_options.py
+@@ -1139,3 +1139,106 @@ def test_duplicate_names_warning(runner, opts_one, opts_two):
+ 
+     with pytest.warns(UserWarning):
+         runner.invoke(cli, [])
++
++
++def test_conflicts_with(runner):
++    @click.command()
++    @click.option("--json", "json_", is_flag=True, conflicts_with=["xml"])
++    @click.option("--xml", is_flag=True, conflicts_with=["json_"])
++    def cli(json_, xml):
++        click.echo(f"json={json_} xml={xml}")
++
++    result = runner.invoke(cli, ["--json", "--xml"])
++    assert result.exit_code == 2
++    assert "Option '--json' cannot be used together with '--xml'." in result.output
++
++    result = runner.invoke(cli, ["--json"])
++    assert result.exit_code == 0
++    assert result.output == "json=True xml=False\n"
++
++    result = runner.invoke(cli, [])
++    assert result.exit_code == 0
++    assert result.output == "json=False xml=False\n"
++
++
++def test_conflicts_with_multiple(runner):
++    @click.command()
++    @click.option("--json", is_flag=True, conflicts_with=["xml", "yaml"])
++    @click.option("--xml", is_flag=True, conflicts_with=["json", "yaml"])
++    @click.option("--yaml", is_flag=True, conflicts_with=["json", "xml"])
++    def cli(json, xml, yaml):
++        pass
++
++    result = runner.invoke(cli, ["--json", "--yaml"])
++    assert result.exit_code == 2
++    assert "Option '--json' cannot be used together with '--yaml'." in result.output
++
++    result = runner.invoke(cli, ["--xml", "--yaml"])
++    assert result.exit_code == 2
++    assert "Option '--xml' cannot be used together with '--yaml'." in result.output
++
++
++def test_conflicts_with_default_does_not_conflict(runner):
++    @click.command()
++    @click.option("--json", is_flag=True, default=True, conflicts_with=["xml"])
++    @click.option("--xml", is_flag=True)
++    def cli(json, xml):
++        click.echo(f"json={json} xml={xml}")
++
++    result = runner.invoke(cli, ["--xml"])
++    assert result.exit_code == 0
++    assert result.output == "json=True xml=True\n"
++
++
++def test_conflicts_with_default_map_does_not_conflict(runner):
++    @click.command()
++    @click.option("--json", is_flag=True, conflicts_with=["xml"])
++    @click.option("--xml", is_flag=True)
++    def cli(json, xml):
++        click.echo(f"json={json} xml={xml}")
++
++    result = runner.invoke(cli, ["--xml"], default_map={"json": True})
++    assert result.exit_code == 0
++    assert result.output == "json=True xml=True\n"
++
++
++def test_conflicts_with_envvar_does_not_conflict(runner):
++    @click.command()
++    @click.option("--json", is_flag=True, envvar="JSON_FLAG", conflicts_with=["xml"])
++    @click.option("--xml", is_flag=True)
++    def cli(json, xml):
++        click.echo(f"json={json} xml={xml}")
++
++    result = runner.invoke(cli, ["--xml"], env={"JSON_FLAG": "1"})
++    assert result.exit_code == 0
++    assert result.output == "json=True xml=True\n"
++
++
++def test_conflicts_with_prompt(runner):
++    @click.command()
++    @click.option("--json", is_flag=True, conflicts_with=["name"])
++    @click.option("--name", prompt=True)
++    def cli(json, name):
++        click.echo(f"json={json} name={name}")
++
++    result = runner.invoke(cli, ["--json"], input="value\n")
++    assert result.exit_code == 2
++    assert "Option '--json' cannot be used together with '--name'." in result.output
++
++
++def test_conflicts_with_unknown_parameter(runner):
++    @click.command()
++    @click.option("--json", is_flag=True, conflicts_with=["missing"])
++    def cli(json):
++        pass
++
++    result = runner.invoke(cli, ["--json"])
++    assert result.exit_code == 0
++
++
++def test_conflicts_with_info_dict():
++    opt = Option(["--json"], is_flag=True, conflicts_with=["xml"])
++    assert opt.to_info_dict()["conflicts_with"] == ["xml"]
++
++    opt = Option(["--json"], is_flag=True)
++    assert opt.to_info_dict()["conflicts_with"] == []

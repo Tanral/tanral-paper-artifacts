@@ -1,0 +1,154 @@
+diff --git a/tests/test_encoding.py b/tests/test_encoding.py
+index f33cf85..f6bfdfd 100644
+--- a/tests/test_encoding.py
++++ b/tests/test_encoding.py
+@@ -254,3 +254,81 @@ def test_hyp_batch_roundtrip(make_enc: Callable[[], tiktoken.Encoding], batch):
+     assert encoded == [enc.encode(t) for t in batch]
+     decoded = enc.decode_batch(encoded)
+     assert decoded == batch
++
++
++# ====================
++# Chunking
++# ====================
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++def test_chunk_encode(make_enc: Callable[[], tiktoken.Encoding]):
++    enc = make_enc()
++    text = "hello world, this is a longer document that we want to chunk up"
++
++    # Default behaviour is unchanged
++    assert enc.encode(text) == enc.encode(text, chunk_size=None)
++
++    for chunk_size in (1, 2, 5, 7, 16, len(text), len(text) + 10):
++        chunks = enc.encode(text, chunk_size=chunk_size)
++        assert isinstance(chunks, list)
++        assert all(isinstance(chunk, list) for chunk in chunks)
++        assert chunks == [
++            enc.encode(text[i : i + chunk_size]) for i in range(0, len(text), chunk_size)
++        ]
++        assert enc.decode_batch(chunks) == [
++            text[i : i + chunk_size] for i in range(0, len(text), chunk_size)
++        ]
++        assert "".join(enc.decode_batch(chunks)) == text
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++def test_chunk_encode_empty(make_enc: Callable[[], tiktoken.Encoding]):
++    enc = make_enc()
++    assert enc.encode("", chunk_size=10) == []
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++def test_chunk_encode_special_tokens(make_enc: Callable[[], tiktoken.Encoding]):
++    enc = make_enc()
++    eot = enc.encode_single_token("<|endoftext|>")
++    text = "hello <|endoftext|> world"
++
++    # Special token checks are applied to each chunk independently
++    with pytest.raises(ValueError):
++        enc.encode(text, chunk_size=len(text))
++
++    # A special token that is split across chunks is no longer a special token
++    assert enc.encode(text, chunk_size=5) == [
++        enc.encode(text[i : i + 5], disallowed_special=()) for i in range(0, len(text), 5)
++    ]
++
++    chunks = enc.encode(text, chunk_size=len(text), allowed_special="all")
++    assert chunks == [enc.encode(text, allowed_special="all")]
++    assert eot in [token for chunk in chunks for token in chunk]
++
++    chunks = enc.encode(text, chunk_size=len(text), disallowed_special=())
++    assert eot not in [token for chunk in chunks for token in chunk]
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++def test_chunk_encode_invalid_chunk_size(make_enc: Callable[[], tiktoken.Encoding]):
++    enc = make_enc()
++    with pytest.raises(ValueError):
++        enc.encode("hello world", chunk_size=0)
++    with pytest.raises(ValueError):
++        enc.encode("hello world", chunk_size=-1)
++    with pytest.raises(TypeError):
++        enc.encode("hello world", chunk_size="5")  # type: ignore[arg-type]
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++@hypothesis.given(text=st.text(), chunk_size=st.integers(min_value=1, max_value=64))
++@hypothesis.settings(deadline=None, max_examples=MAX_EXAMPLES)
++def test_hyp_chunk_roundtrip(
++    make_enc: Callable[[], tiktoken.Encoding], text: str, chunk_size: int
++):
++    enc = make_enc()
++    chunks = enc.encode(text, chunk_size=chunk_size)
++    assert "".join(enc.decode_batch(chunks)) == text
++    assert all(len(chunk) <= chunk_size for chunk in enc.decode_batch(chunks))
+diff --git a/tiktoken/core.py b/tiktoken/core.py
+index 6bc9736..a587fba 100644
+--- a/tiktoken/core.py
++++ b/tiktoken/core.py
+@@ -82,7 +82,8 @@ class Encoding:
+         *,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+-    ) -> list[int]:
++        chunk_size: int | None = None,
++    ) -> list[int] | list[list[int]]:
+         """Encodes a string into tokens.
+ 
+         Special tokens are artificial tokens used to unlock capabilities from a model,
+@@ -97,6 +98,11 @@ class Encoding:
+         - Setting `allowed_special` to "all" will cause this function to treat all text
+           corresponding to special tokens to be encoded as special tokens.
+ 
++        If `chunk_size` is set, the text is split into chunks of at most `chunk_size` characters
++        before encoding, and a list of token lists (one per chunk) is returned. This is useful for
++        processing long documents that would otherwise exceed a downstream context limit. All other
++        parameters are applied independently to each chunk.
++
+         ```
+         >>> enc.encode("hello world")
+         [31373, 995]
+@@ -108,16 +114,38 @@ class Encoding:
+         # Raises ValueError
+         >>> enc.encode("<|endoftext|>", disallowed_special=())
+         [27, 91, 437, 1659, 5239, 91, 29]
++        >>> enc.encode("hello world", chunk_size=11)
++        [[31373, 995]]
+         ```
+         """
+         if allowed_special == "all":
+             allowed_special = self.special_tokens_set
+         if disallowed_special == "all":
+             disallowed_special = self.special_tokens_set - allowed_special
++        if disallowed_special and not isinstance(disallowed_special, frozenset):
++            disallowed_special = frozenset(disallowed_special)
++
++        if chunk_size is None:
++            return self._encode_chunk(text, allowed_special, disallowed_special)
++
++        if not isinstance(chunk_size, int):
++            raise TypeError(f"chunk_size must be an int or None, got {type(chunk_size).__name__}")
++        if chunk_size <= 0:
++            raise ValueError(f"chunk_size must be positive, got {chunk_size}")
++
++        return [
++            self._encode_chunk(chunk, allowed_special, disallowed_special)
++            for chunk in (text[i : i + chunk_size] for i in range(0, len(text), chunk_size))
++        ]
++
++    def _encode_chunk(
++        self,
++        text: str,
++        allowed_special: AbstractSet[str],
++        disallowed_special: AbstractSet[str],
++    ) -> list[int]:
+         if disallowed_special:
+-            if not isinstance(disallowed_special, frozenset):
+-                disallowed_special = frozenset(disallowed_special)
+-            if match := _special_token_regex(disallowed_special).search(text):
++            if match := _special_token_regex(frozenset(disallowed_special)).search(text):
+                 raise_disallowed_special_token(match.group())
+ 
+         try:

@@ -1,0 +1,213 @@
+diff --git a/docs/docs/tutorials/streaming/index.md b/docs/docs/tutorials/streaming/index.md
+index 90e10176..022b5975 100644
+--- a/docs/docs/tutorials/streaming/index.md
++++ b/docs/docs/tutorials/streaming/index.md
+@@ -50,12 +50,12 @@ asyncio.run(read_output_stream())
+ This will produce output like:
+ 
+ ```
+-StreamResponse(predict_name='self', signature_field_name='answer', chunk='To')
+-StreamResponse(predict_name='self', signature_field_name='answer', chunk=' get')
+-StreamResponse(predict_name='self', signature_field_name='answer', chunk=' to')
+-StreamResponse(predict_name='self', signature_field_name='answer', chunk=' the')
+-StreamResponse(predict_name='self', signature_field_name='answer', chunk=' other')
+-StreamResponse(predict_name='self', signature_field_name='answer', chunk=' side of the frying pan!')
++StreamResponse(predict_name='self', signature_field_name='answer', chunk='To', is_last_chunk=False)
++StreamResponse(predict_name='self', signature_field_name='answer', chunk=' get', is_last_chunk=False)
++StreamResponse(predict_name='self', signature_field_name='answer', chunk=' to', is_last_chunk=False)
++StreamResponse(predict_name='self', signature_field_name='answer', chunk=' the', is_last_chunk=False)
++StreamResponse(predict_name='self', signature_field_name='answer', chunk=' other', is_last_chunk=False)
++StreamResponse(predict_name='self', signature_field_name='answer', chunk=' side of the frying pan!', is_last_chunk=True)
+ Prediction(
+     answer='To get to the other side of the frying pan!'
+ )
+@@ -98,7 +98,7 @@ print("Final output: ", program_output)
+ 
+ ### Understand `StreamResponse`
+ 
+-`StreamResponse` (`dspy.streaming.StreamResponse`) is the wrapper class of streaming tokens. It comes with 3
++`StreamResponse` (`dspy.streaming.StreamResponse`) is the wrapper class of streaming tokens. It comes with 4
+ fields:
+ 
+ - `predict_name`: the name of the predict that holds the `signature_field_name`. The name is the
+@@ -109,6 +109,8 @@ fields:
+   together form the unique identifier of the field. We will demonstrate how to handle multiple fields streaming
+   and duplicated field name later in this guide.
+ - `chunk`: the value of the stream chunk.
++- `is_last_chunk`: whether this chunk is the last chunk of the field's stream. It is `True` exactly on the final
++  chunk emitted for a field, which lets you deterministically finalize UI updates or close iterators.
+ 
+ ### Streaming with Cache
+ 
+@@ -174,15 +176,15 @@ print("Final output: ", program_output)
+ The output will look like:
+ 
+ ```
+-StreamResponse(predict_name='predict1', signature_field_name='answer', chunk='To')
+-StreamResponse(predict_name='predict1', signature_field_name='answer', chunk=' get')
+-StreamResponse(predict_name='predict1', signature_field_name='answer', chunk=' to')
+-StreamResponse(predict_name='predict1', signature_field_name='answer', chunk=' the')
+-StreamResponse(predict_name='predict1', signature_field_name='answer', chunk=' other side of the recipe!')
+-StreamResponse(predict_name='predict2', signature_field_name='simplified_answer', chunk='To')
+-StreamResponse(predict_name='predict2', signature_field_name='simplified_answer', chunk=' reach')
+-StreamResponse(predict_name='predict2', signature_field_name='simplified_answer', chunk=' the')
+-StreamResponse(predict_name='predict2', signature_field_name='simplified_answer', chunk=' other side of the recipe!')
++StreamResponse(predict_name='predict1', signature_field_name='answer', chunk='To', is_last_chunk=False)
++StreamResponse(predict_name='predict1', signature_field_name='answer', chunk=' get', is_last_chunk=False)
++StreamResponse(predict_name='predict1', signature_field_name='answer', chunk=' to', is_last_chunk=False)
++StreamResponse(predict_name='predict1', signature_field_name='answer', chunk=' the', is_last_chunk=False)
++StreamResponse(predict_name='predict1', signature_field_name='answer', chunk=' other side of the recipe!', is_last_chunk=True)
++StreamResponse(predict_name='predict2', signature_field_name='simplified_answer', chunk='To', is_last_chunk=False)
++StreamResponse(predict_name='predict2', signature_field_name='simplified_answer', chunk=' reach', is_last_chunk=False)
++StreamResponse(predict_name='predict2', signature_field_name='simplified_answer', chunk=' the', is_last_chunk=False)
++StreamResponse(predict_name='predict2', signature_field_name='simplified_answer', chunk=' other side of the recipe!', is_last_chunk=True)
+ Final output:  Prediction(
+     simplified_answer='To reach the other side of the recipe!'
+ )
+diff --git a/dspy/streaming/messages.py b/dspy/streaming/messages.py
+index 9a73f19b..7b7c4d7f 100644
+--- a/dspy/streaming/messages.py
++++ b/dspy/streaming/messages.py
+@@ -14,6 +14,7 @@ class StreamResponse:
+     predict_name: str
+     signature_field_name: str
+     chunk: str
++    is_last_chunk: bool = False
+ 
+ 
+ @dataclass
+diff --git a/dspy/streaming/streaming_listener.py b/dspy/streaming/streaming_listener.py
+index 98fd4aca..851a7919 100644
+--- a/dspy/streaming/streaming_listener.py
++++ b/dspy/streaming/streaming_listener.py
+@@ -166,7 +166,12 @@ class StreamListener:
+                 token = token.rstrip()  # Remove the trailing \n\n
+ 
+             if token:
+-                return StreamResponse(self.predict_name, self.signature_field_name, token)
++                return StreamResponse(
++                    self.predict_name,
++                    self.signature_field_name,
++                    token,
++                    is_last_chunk=self.stream_end,
++                )
+ 
+     def flush(self) -> str:
+         """Flush all tokens in the field end queue.
+diff --git a/tests/streaming/test_streaming.py b/tests/streaming/test_streaming.py
+index fe67bd6d..bc009e0f 100644
+--- a/tests/streaming/test_streaming.py
++++ b/tests/streaming/test_streaming.py
+@@ -422,6 +422,9 @@ async def test_stream_listener_returns_correct_chunk_chat_adapter():
+         assert all_chunks[10].chunk == " and"
+         assert all_chunks[11].chunk == " plays"
+ 
++        # Only the last chunk of each field's stream is marked as the last chunk.
++        assert [chunk.is_last_chunk for chunk in all_chunks] == [False] * 5 + [True] + [False] * 6 + [True]
++
+ 
+ @pytest.mark.anyio
+ async def test_stream_listener_returns_correct_chunk_json_adapter():
+@@ -514,6 +517,9 @@ async def test_stream_listener_returns_correct_chunk_json_adapter():
+         assert all_chunks[6].chunk == " and"
+         assert all_chunks[7].chunk == " plays on the very funny and classic joke format."
+ 
++        # Only the last chunk of each field's stream is marked as the last chunk.
++        assert [chunk.is_last_chunk for chunk in all_chunks] == [False, True] + [False] * 5 + [True]
++
+ 
+ @pytest.mark.anyio
+ async def test_stream_listener_returns_correct_chunk_chat_adapter_untokenized_stream():
+@@ -587,6 +593,9 @@ async def test_stream_listener_returns_correct_chunk_chat_adapter_untokenized_st
+             "mentioned in the question. It is the expected and appropriate response."
+         )
+ 
++        # Each field's value arrives in a single chunk, so both are final chunks.
++        assert [chunk.is_last_chunk for chunk in all_chunks] == [True, True]
++
+ 
+ @pytest.mark.anyio
+ async def test_stream_listener_returns_correct_chunk_json_adapter_untokenized_stream():
+@@ -651,6 +660,9 @@ async def test_stream_listener_returns_correct_chunk_json_adapter_untokenized_st
+         assert all_chunks[1].signature_field_name == "judgement"
+         assert all_chunks[1].chunk == "The answer provides a humorous and relevant punchline to the classic joke setup."
+ 
++        # Each field's value arrives in a single chunk, so both are final chunks.
++        assert [chunk.is_last_chunk for chunk in all_chunks] == [True, True]
++
+ 
+ @pytest.mark.anyio
+ async def test_status_message_non_blocking():
+@@ -763,6 +775,13 @@ async def test_stream_listener_allow_reuse():
+     # The listener functions twice.
+     assert concat_message == "To get to the other side!To get to the other side!"
+ 
++    # Each of the two streams ends exactly once, on its own final chunk.
++    flags = [chunk.is_last_chunk for chunk in all_chunks]
++    assert flags.count(True) == 2
++    assert flags[-1] is True
++    assert flags.index(True) < len(flags) - 1
++
++
+ @pytest.mark.anyio
+ async def test_stream_listener_returns_correct_chunk_xml_adapter():
+     class MyProgram(dspy.Module):
+@@ -837,3 +856,58 @@ async def test_stream_listener_returns_correct_chunk_xml_adapter():
+     assert all_chunks[1].predict_name == "predict2"
+     assert all_chunks[1].signature_field_name == "judgement"
+     assert all_chunks[1].chunk == "The answer is humorous."
++
++    # Only the last chunk of each field's stream is marked as the last chunk.
++    assert [chunk.is_last_chunk for chunk in all_chunks] == [True, True]
++
++
++@pytest.mark.anyio
++async def test_stream_listener_marks_last_chunk():
++    class MyProgram(dspy.Module):
++        def __init__(self):
++            super().__init__()
++            self.predict = dspy.Predict("question->answer")
++
++        def forward(self, question, **kwargs):
++            return self.predict(question=question, **kwargs)
++
++    async def multi_chunk_stream(*args, **kwargs):
++        yield ModelResponseStream(model="gpt-4o-mini", choices=[StreamingChoices(delta=Delta(content="[[ ##"))])
++        yield ModelResponseStream(model="gpt-4o-mini", choices=[StreamingChoices(delta=Delta(content=" answer"))])
++        yield ModelResponseStream(model="gpt-4o-mini", choices=[StreamingChoices(delta=Delta(content=" ## ]]\n\n"))])
++        for token in ["To ", "get ", "to ", "the ", "other ", "side ", "of ", "the ", "dinner ", "plate", "!"]:
++            yield ModelResponseStream(model="gpt-4o-mini", choices=[StreamingChoices(delta=Delta(content=token))])
++        yield ModelResponseStream(model="gpt-4o-mini", choices=[StreamingChoices(delta=Delta(content="\n\n"))])
++        yield ModelResponseStream(model="gpt-4o-mini", choices=[StreamingChoices(delta=Delta(content="[[ ##"))])
++        yield ModelResponseStream(model="gpt-4o-mini", choices=[StreamingChoices(delta=Delta(content=" completed"))])
++        yield ModelResponseStream(model="gpt-4o-mini", choices=[StreamingChoices(delta=Delta(content=" ## ]]"))])
++
++    async def single_value_chunk_stream(*args, **kwargs):
++        # The whole field value arrives in a single chunk.
++        yield ModelResponseStream(
++            model="gpt-4o-mini", choices=[StreamingChoices(delta=Delta(content="[[ ## answer ## ]]\n"))]
++        )
++        yield ModelResponseStream(
++            model="gpt-4o-mini",
++            choices=[StreamingChoices(delta=Delta(content="How are you?\n\n[[ ## completed ## ]]"))],
++        )
++
++    for stream, expected_text in [
++        (multi_chunk_stream, "To get to the other side of the dinner plate!"),
++        (single_value_chunk_stream, "How are you?"),
++    ]:
++        with mock.patch("litellm.acompletion", side_effect=stream):
++            program = dspy.streamify(
++                MyProgram(),
++                stream_listeners=[dspy.streaming.StreamListener(signature_field_name="answer")],
++            )
++            with dspy.context(lm=dspy.LM("openai/gpt-4o-mini", cache=False), adapter=dspy.ChatAdapter()):
++                output = program(question="why did a chicken cross the kitchen?")
++                all_chunks = []
++                async for value in output:
++                    if isinstance(value, dspy.streaming.StreamResponse):
++                        all_chunks.append(value)
++
++        assert "".join(chunk.chunk for chunk in all_chunks) == expected_text
++        assert all(chunk.is_last_chunk is False for chunk in all_chunks[:-1])
++        assert all_chunks[-1].is_last_chunk is True

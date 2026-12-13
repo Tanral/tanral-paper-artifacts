@@ -1,0 +1,89 @@
+diff --git a/Tests/test_image.py b/Tests/test_image.py
+index c2e850c36..de456bd58 100644
+--- a/Tests/test_image.py
++++ b/Tests/test_image.py
+@@ -7,6 +7,7 @@ import shutil
+ import sys
+ import tempfile
+ import warnings
++from array import array
+ from pathlib import Path
+ from types import ModuleType
+ from typing import IO, Any
+@@ -258,6 +259,39 @@ class TestImage:
+             assert im.readonly
+             im.save(temp_file)
+ 
++    def test_readonly_save_other_filename(self, tmp_path: Path) -> None:
++        temp_file = tmp_path / "temp.bmp"
++        shutil.copy("Tests/images/rgb32bf-rgba.bmp", temp_file)
++
++        with Image.open(temp_file) as im:
++            assert im.readonly
++            im.save(tmp_path / "other.bmp")
++            assert im.readonly
++
++    def test_frombuffer_save(self, tmp_path: Path) -> None:
++        data = array("B", [255])
++        im = Image.frombuffer("L", (1, 1), data)
++        assert im.readonly
++        assert im.getdata()[0] == 255
++
++        data[0] = 128
++        assert im.getdata()[0] == 128
++
++        im.save(tmp_path / "temp.bmp")
++
++        data[0] = 64
++        assert im.getdata()[0] == 64
++
++    def test_save_mark_corners(self, tmp_path: Path) -> None:
++        temp_file = tmp_path / "temp.png"
++        im = Image.new("RGB", (10, 10), "white")
++        im.save(temp_file, mark_corners=True)
++
++        with Image.open(temp_file) as reloaded:
++            assert reloaded.getpixel((0, 0)) == (255, 0, 0)
++            assert reloaded.getpixel((9, 9)) == (255, 0, 0)
++            assert reloaded.getpixel((5, 5)) == (255, 255, 255)
++
+     def test_dump(self, tmp_path: Path) -> None:
+         im = Image.new("L", (10, 10))
+         im._dump(str(tmp_path / "temp_L.ppm"))
+diff --git a/src/PIL/Image.py b/src/PIL/Image.py
+index 233df592c..abd7f456a 100644
+--- a/src/PIL/Image.py
++++ b/src/PIL/Image.py
+@@ -2505,6 +2505,13 @@ class Image:
+              red = Image.new("RGB", (1, 1), "#f00")
+              red.encoderinfo = {"xmp": b"test"}
+              black.save("out.mpo", save_all=True, append_images=[red])
++
++        The ``mark_corners`` parameter can be used to set the top-left and
++        bottom-right pixels to red, as a simple visual indicator that the
++        image has been processed::
++
++             im.save("out.png", mark_corners=True)
++
+         :returns: None
+         :exception ValueError: If the output format could not be determined
+            from the file name.  Use the format option to solve this.
+@@ -2541,7 +2548,17 @@ class Image:
+                 raise ValueError(msg) from e
+ 
+         # may mutate self!
+-        self._ensure_mutable()
++        if filename and getattr(self, "filename", None) == filename:
++            self._ensure_mutable()
++        else:
++            self.load()
++
++        if params.pop("mark_corners", False):
++            from . import ImageColor
++
++            color = ImageColor.getcolor("red", self.mode)
++            self.putpixel((0, 0), color)
++            self.putpixel((self.width - 1, self.height - 1), color)
+ 
+         save_all = params.pop("save_all", None)
+         self.encoderinfo = {**getattr(self, "encoderinfo", {}), **params}

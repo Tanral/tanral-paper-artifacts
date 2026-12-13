@@ -1,0 +1,117 @@
+diff --git a/llama-index-core/llama_index/core/base/llms/types.py b/llama-index-core/llama_index/core/base/llms/types.py
+index 00e30cf23..6df3ee94a 100644
+--- a/llama-index-core/llama_index/core/base/llms/types.py
++++ b/llama-index-core/llama_index/core/base/llms/types.py
+@@ -55,6 +55,8 @@ class ImageBlock(BaseModel):
+     url: AnyUrl | str | None = None
+     image_mimetype: str | None = None
+     detail: str | None = None
++    skip_mimetype_guess: bool = False
++    encoding: Literal["base64", "raw"] = "base64"
+ 
+     @field_validator("url", mode="after")
+     @classmethod
+@@ -66,20 +68,23 @@ class ImageBlock(BaseModel):
+ 
+     @model_validator(mode="after")
+     def image_to_base64(self) -> Self:
+-        """Store the image as base64 and guess the mimetype when possible.
++        """Store the image as base64 or raw bytes and guess the mimetype when possible.
+ 
+         In case the model was built passing image data but without a mimetype,
+         we try to guess it using the filetype library. To avoid resource-intense
+         operations, we won't load the path or the URL to guess the mimetype.
++        Guessing can be skipped by setting `skip_mimetype_guess` to True.
++        Base64 encoding can be skipped by setting `encoding` to "raw".
+         """
+         if not self.image:
+             return self
+ 
+-        if not self.image_mimetype:
++        if not self.image_mimetype and not self.skip_mimetype_guess:
+             guess = filetype.guess(self.image)
+             self.image_mimetype = guess.mime if guess else None
+ 
+-        self.image = base64.b64encode(self.image)
++        if self.encoding == "base64":
++            self.image = base64.b64encode(self.image)
+ 
+         return self
+ 
+@@ -91,8 +96,12 @@ class ImageBlock(BaseModel):
+         """
+         if self.image is not None:
+             if as_base64:
+-                return BytesIO(self.image)
+-            return BytesIO(base64.b64decode(self.image))
++                if self.encoding == "base64":
++                    return BytesIO(self.image)
++                return BytesIO(base64.b64encode(self.image))
++            if self.encoding == "base64":
++                return BytesIO(base64.b64decode(self.image))
++            return BytesIO(self.image)
+         elif self.path is not None:
+             img_bytes = self.path.read_bytes()
+             if as_base64:
+diff --git a/llama-index-core/tests/base/llms/test_types.py b/llama-index-core/tests/base/llms/test_types.py
+index 1a7b7479d..c7839d47f 100644
+--- a/llama-index-core/tests/base/llms/test_types.py
++++ b/llama-index-core/tests/base/llms/test_types.py
+@@ -165,3 +165,57 @@ def test_image_block_store_as_anyurl():
+     url_str = "http://example.com"
+     b = ImageBlock(url=url_str)
+     assert b.url == AnyUrl(url=url_str)
++
++
++def test_image_block_guesses_mimetype(png_1px: bytes):
++    b = ImageBlock(image=png_1px)
++    assert b.image_mimetype == "image/png"
++
++
++def test_image_block_skip_mimetype_guess(png_1px: bytes):
++    b = ImageBlock(image=png_1px, skip_mimetype_guess=True)
++    assert b.image_mimetype is None
++    assert b.skip_mimetype_guess is True
++    assert base64.b64decode(b.image) == png_1px
++
++
++def test_image_block_skip_mimetype_guess_keeps_explicit_mimetype(png_1px: bytes):
++    b = ImageBlock(image=png_1px, image_mimetype="image/png", skip_mimetype_guess=True)
++    assert b.image_mimetype == "image/png"
++
++
++def test_image_block_skip_mimetype_guess_does_not_call_filetype(png_1px: bytes):
++    with mock.patch("llama_index.core.base.llms.types.filetype.guess") as mocked_guess:
++        b = ImageBlock(image=png_1px, skip_mimetype_guess=True)
++        mocked_guess.assert_not_called()
++    assert b.image_mimetype is None
++
++
++def test_image_block_encoding_defaults_to_base64(png_1px: bytes, png_1px_b64: bytes):
++    b = ImageBlock(image=png_1px)
++    assert b.encoding == "base64"
++    assert b.image == png_1px_b64
++
++
++def test_image_block_encoding_raw(png_1px: bytes, png_1px_b64: bytes):
++    b = ImageBlock(image=png_1px, encoding="raw")
++    assert b.encoding == "raw"
++    assert b.image == png_1px
++
++    img = b.resolve_image()
++    assert isinstance(img, BytesIO)
++    assert img.read() == png_1px
++
++    img = b.resolve_image(as_base64=True)
++    assert isinstance(img, BytesIO)
++    assert img.read() == png_1px_b64
++
++
++def test_image_block_encoding_raw_guesses_mimetype(png_1px: bytes):
++    b = ImageBlock(image=png_1px, encoding="raw")
++    assert b.image_mimetype == "image/png"
++
++
++def test_image_block_encoding_invalid(png_1px: bytes):
++    with pytest.raises(ValueError):
++        ImageBlock(image=png_1px, encoding="invalid")

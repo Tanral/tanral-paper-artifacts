@@ -1,0 +1,179 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 0000000..5f4e517
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,9 @@
++# Repository notes
++
++- `tiktoken/core.py` holds the Python `Encoding` API; the BPE core is Rust (`src/`).
++- Tests in `tests/` mostly call `tiktoken.get_encoding(...)`, which downloads BPE files from
++  `openaipublic.blob.core.windows.net`. In sandboxes without network access those tests fail with
++  `ProxyError`; write new tests against a locally constructed `tiktoken.Encoding`
++  (byte-level `mergeable_ranks`) so they run offline.
++- `Encoding.encode` supports `return_repeated_pattern=True`, returning
++  `(tokens, top_3_adjacent_token_pair_counts)`.
+diff --git a/tests/test_encoding.py b/tests/test_encoding.py
+index f33cf85..aca4631 100644
+--- a/tests/test_encoding.py
++++ b/tests/test_encoding.py
+@@ -254,3 +254,43 @@ def test_hyp_batch_roundtrip(make_enc: Callable[[], tiktoken.Encoding], batch):
+     assert encoded == [enc.encode(t) for t in batch]
+     decoded = enc.decode_batch(encoded)
+     assert decoded == batch
++
++
++def _byte_encoding() -> tiktoken.Encoding:
++    return tiktoken.Encoding(
++        name="byte_enc",
++        pat_str=r"\s+|\S+",
++        mergeable_ranks={bytes([i]): i for i in range(256)},
++        special_tokens={"<|endoftext|>": 256},
++    )
++
++
++def test_encode_return_repeated_pattern():
++    enc = _byte_encoding()
++
++    tokens, patterns = enc.encode("a a a a b b b", return_repeated_pattern=True)
++    assert tokens == enc.encode("a a a a b b b")
++    assert patterns == {(97, 32): 4, (32, 97): 3, (32, 98): 3}
++
++
++def test_encode_return_repeated_pattern_limits_to_top_three():
++    enc = _byte_encoding()
++
++    tokens, patterns = enc.encode("ab ab ab ab cd cd cd ef ef gh", return_repeated_pattern=True)
++    assert tokens == enc.encode("ab ab ab ab cd cd cd ef ef gh")
++    assert len(patterns) == 3
++    assert patterns == {(97, 98): 4, (98, 32): 4, (32, 97): 3}
++
++
++def test_encode_return_repeated_pattern_short_input():
++    enc = _byte_encoding()
++
++    assert enc.encode("", return_repeated_pattern=True) == ([], {})
++    assert enc.encode("a", return_repeated_pattern=True) == ([97], {})
++
++
++def test_encode_without_repeated_pattern_returns_tokens():
++    enc = _byte_encoding()
++
++    assert enc.encode("hello world") == [104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100]
++    assert enc.encode("hello world", return_repeated_pattern=False) == enc.encode("hello world")
+diff --git a/tiktoken/core.py b/tiktoken/core.py
+index 6bc9736..f5eb8ce 100644
+--- a/tiktoken/core.py
++++ b/tiktoken/core.py
+@@ -1,8 +1,17 @@
+ from __future__ import annotations
+ 
+ import functools
++from collections import Counter
+ from concurrent.futures import ThreadPoolExecutor
+-from typing import TYPE_CHECKING, AbstractSet, Collection, Literal, NoReturn, Sequence
++from typing import (
++    TYPE_CHECKING,
++    AbstractSet,
++    Collection,
++    Literal,
++    NoReturn,
++    Sequence,
++    overload,
++)
+ 
+ import regex
+ 
+@@ -76,13 +85,34 @@ class Encoding:
+             text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+             return self._core_bpe.encode_ordinary(text)
+ 
++    @overload
++    def encode(
++        self,
++        text: str,
++        *,
++        allowed_special: Literal["all"] | AbstractSet[str] = ...,
++        disallowed_special: Literal["all"] | Collection[str] = ...,
++        return_repeated_pattern: Literal[False] = False,
++    ) -> list[int]: ...
++
++    @overload
++    def encode(
++        self,
++        text: str,
++        *,
++        allowed_special: Literal["all"] | AbstractSet[str] = ...,
++        disallowed_special: Literal["all"] | Collection[str] = ...,
++        return_repeated_pattern: Literal[True],
++    ) -> tuple[list[int], dict[tuple[int, int], int]]: ...
++
+     def encode(
+         self,
+         text: str,
+         *,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+-    ) -> list[int]:
++        return_repeated_pattern: bool = False,
++    ) -> list[int] | tuple[list[int], dict[tuple[int, int], int]]:
+         """Encodes a string into tokens.
+ 
+         Special tokens are artificial tokens used to unlock capabilities from a model,
+@@ -97,6 +127,9 @@ class Encoding:
+         - Setting `allowed_special` to "all" will cause this function to treat all text
+           corresponding to special tokens to be encoded as special tokens.
+ 
++        If `return_repeated_pattern` is True, the function additionally returns a dictionary
++        mapping the 3 most frequent adjacent token pairs to their occurrence counts.
++
+         ```
+         >>> enc.encode("hello world")
+         [31373, 995]
+@@ -108,6 +141,8 @@ class Encoding:
+         # Raises ValueError
+         >>> enc.encode("<|endoftext|>", disallowed_special=())
+         [27, 91, 437, 1659, 5239, 91, 29]
++        >>> enc.encode("hello world", return_repeated_pattern=True)
++        ([31373, 995], {(31373, 995): 1})
+         ```
+         """
+         if allowed_special == "all":
+@@ -121,7 +156,7 @@ class Encoding:
+                 raise_disallowed_special_token(match.group())
+ 
+         try:
+-            return self._core_bpe.encode(text, allowed_special)
++            tokens = self._core_bpe.encode(text, allowed_special)
+         except UnicodeEncodeError:
+             # BPE operates on bytes, but the regex operates on unicode. If we pass a str that is
+             # invalid UTF-8 to Rust, it will rightfully complain. Here we do a quick and dirty
+@@ -130,7 +165,11 @@ class Encoding:
+             # string, but given that this is input we want to support, maybe that's okay.
+             # Also we use errors="replace" to handle weird things like lone surrogates.
+             text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+-            return self._core_bpe.encode(text, allowed_special)
++            tokens = self._core_bpe.encode(text, allowed_special)
++
++        if return_repeated_pattern:
++            return tokens, _most_frequent_pairs(tokens)
++        return tokens
+ 
+     def encode_to_numpy(
+         self,
+@@ -428,6 +467,15 @@ def _special_token_regex(tokens: frozenset[str]) -> "regex.Pattern[str]":
+     return regex.compile(f"({inner})")
+ 
+ 
++def _most_frequent_pairs(tokens: Sequence[int], n: int = 3) -> dict[tuple[int, int], int]:
++    """Returns the `n` most frequent adjacent token pairs and their counts.
++
++    Ties are broken by first occurrence so the result is deterministic.
++    """
++    counts = Counter(zip(tokens, tokens[1:]))
++    return dict(counts.most_common(n))
++
++
+ def raise_disallowed_special_token(token: str) -> NoReturn:
+     raise ValueError(
+         f"Encountered text corresponding to disallowed special token {token!r}.\n"

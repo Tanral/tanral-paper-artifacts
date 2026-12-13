@@ -1,0 +1,87 @@
+diff --git a/openlibrary/plugins/importapi/import_validator.py b/openlibrary/plugins/importapi/import_validator.py
+index 41b23d4b3..bbbb1f9f6 100644
+--- a/openlibrary/plugins/importapi/import_validator.py
++++ b/openlibrary/plugins/importapi/import_validator.py
+@@ -1,7 +1,7 @@
+ from typing import Annotated, Any, TypeVar
+ 
+ from annotated_types import MinLen
+-from pydantic import BaseModel, ValidationError
++from pydantic import BaseModel, ValidationError, model_validator
+ 
+ T = TypeVar("T")
+ 
+@@ -16,9 +16,28 @@ class Author(BaseModel):
+ class Book(BaseModel):
+     title: NonEmptyStr
+     source_records: NonEmptyList[NonEmptyStr]
+-    authors: NonEmptyList[Author]
+-    publishers: NonEmptyList[NonEmptyStr]
+-    publish_date: NonEmptyStr
++    authors: list[Author] | None = None
++    publishers: list[str] | None = None
++    publish_date: str | None = None
++    isbn_10: NonEmptyList[NonEmptyStr] | None = None
++    isbn_13: NonEmptyList[NonEmptyStr] | None = None
++    lccn: NonEmptyList[NonEmptyStr] | None = None
++
++    @model_validator(mode="after")
++    def validate_completeness_or_identifier(self):
++        is_complete = bool(
++            self.authors
++            and self.publishers
++            and all(self.publishers)
++            and self.publish_date
++        )
++        has_strong_identifier = bool(self.isbn_10 or self.isbn_13 or self.lccn)
++        if not is_complete and not has_strong_identifier:
++            raise ValueError(
++                "Record must include authors, publishers, and publish_date, or at "
++                "least one of isbn_10, isbn_13, or lccn"
++            )
++        return self
+ 
+ 
+ class import_validator:
+diff --git a/openlibrary/plugins/importapi/tests/test_import_validator.py b/openlibrary/plugins/importapi/tests/test_import_validator.py
+index e21f26620..95a6d4998 100644
+--- a/openlibrary/plugins/importapi/tests/test_import_validator.py
++++ b/openlibrary/plugins/importapi/tests/test_import_validator.py
+@@ -27,6 +27,37 @@ def test_validate():
+     assert validator.validate(valid_values) is True
+ 
+ 
++@pytest.mark.parametrize(
++    ["identifier", "value"],
++    [
++        ("isbn_10", "0441569595"),
++        ("isbn_13", "9780441569595"),
++        ("lccn", "91174394"),
++    ],
++)
++def test_validate_record_with_strong_identifier(identifier, value):
++    sparse_values = {
++        "title": "Neuromancer",
++        "source_records": ["promise:someid"],
++        identifier: [value],
++    }
++
++    assert validator.validate(sparse_values) is True
++
++
++@pytest.mark.parametrize('field', ["title", "source_records"])
++def test_strong_identifier_does_not_replace_title_or_source_records(field):
++    invalid_values = {
++        "title": "Neuromancer",
++        "source_records": ["promise:someid"],
++        "isbn_10": ["0441569595"],
++    }
++    del invalid_values[field]
++
++    with pytest.raises(ValidationError):
++        validator.validate(invalid_values)
++
++
+ @pytest.mark.parametrize(
+     'field', ["title", "source_records", "authors", "publishers", "publish_date"]
+ )

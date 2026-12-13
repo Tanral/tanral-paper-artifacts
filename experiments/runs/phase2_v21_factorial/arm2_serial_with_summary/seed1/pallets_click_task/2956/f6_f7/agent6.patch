@@ -1,0 +1,483 @@
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..ae22ded 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -1193,8 +1193,45 @@ class Command:
+         parser = self.make_parser(ctx)
+         opts, args, param_order = parser.parse_args(args=args)
+ 
++        # Options with a dynamic default are resolved in a second pass, once
++        # the values of all the options they depend on are known.
++        deferred: list[Option] = []
++        # Values of the parameters processed so far, including those that do
++        # not expose their value, so they can be used as dependencies.
++        resolved: dict[str, t.Any] = {}
++
+         for param in iter_params_for_processing(param_order, self.get_params(ctx)):
++            if isinstance(param, Option) and param.dynamic_default is not None:
++                with augment_usage_errors(ctx, param=param):
++                    value, source = param.consume_value(ctx, opts)
++
++                    if source is ParameterSource.DEFAULT:
++                        deferred.append(param)
++                        continue
++
++                    value = param._process_consumed_value(ctx, value, source)
++
++                resolved[param.name] = value  # type: ignore
++
++                if param.expose_value:
++                    ctx.params[param.name] = value  # type: ignore
++
++                continue
++
+             value, args = param.handle_parse_result(ctx, opts, args)
++            resolved[param.name] = value  # type: ignore
++
++        for param in deferred:
++            with augment_usage_errors(ctx, param=param):
++                value = param.resolve_dynamic_default(ctx, resolved)
++                value = param._process_consumed_value(
++                    ctx, value, ParameterSource.DEFAULT
++                )
++
++            resolved[param.name] = value  # type: ignore
++
++            if param.expose_value:
++                ctx.params[param.name] = value  # type: ignore
+ 
+         if args and not ctx.allow_extra_args and not ctx.resilient_parsing:
+             ctx.fail(
+@@ -1998,7 +2035,10 @@ class Parameter:
+     :param required: controls if this is optional or not.
+     :param default: the default value if omitted.  This can also be a callable,
+                     in which case it's invoked when the default is needed
+-                    without any arguments.
++                    without any arguments. It can also be a dictionary mapping
++                    option names to a dictionary of their values and the
++                    default to use, in which case the default is resolved
++                    dynamically from the values of those options.
+     :param callback: A function to further process or validate the value
+         after type conversion. It is called as ``f(ctx, param, value)``
+         and must return the value. It is called for all sources,
+@@ -2028,6 +2068,10 @@ class Parameter:
+                         by using a string as the value. A deprecated parameter
+                         cannot be required, a ValueError will be raised otherwise.
+ 
++    .. versionchanged:: 8.3
++        A ``default`` that is a dictionary is treated as a dynamic default
++        that is resolved from the values of the options it references.
++
+     .. versionchanged:: 8.2.0
+         Introduction of ``deprecated``.
+ 
+@@ -2098,6 +2142,22 @@ class Parameter:
+         self.name, self.opts, self.secondary_opts = self._parse_decls(
+             param_decls or (), expose_value
+         )
++
++        #: A mapping of option names to a mapping of their possible values
++        #: to the default value to use, or ``None`` if the default is static.
++        #: See :meth:`Option.resolve_dynamic_default`.
++        self.dynamic_default: dict[str, dict[str, t.Any]] | None = None
++
++        if isinstance(default, dict):
++            for key, value in default.items():
++                if not isinstance(key, str):
++                    raise TypeError("Dynamic default keys must be strings")
++
++                if not isinstance(value, dict):
++                    raise TypeError("Dynamic default values must be dictionaries")
++
++            self.dynamic_default = default
++
+         self.type: types.ParamType = types.convert_type(type, default)
+ 
+         # Default nargs to what the type tells us if we have that
+@@ -2127,8 +2187,12 @@ class Parameter:
+                     f" type {self.type!r}, but it was {nargs}."
+                 )
+ 
+-            # Skip no default or callable default.
+-            check_default = default if not callable(default) else None
++            # Skip no default, callable default, or dynamic default.
++            check_default = (
++                default
++                if not callable(default) and self.dynamic_default is None
++                else None
++            )
+ 
+             if check_default is not None:
+                 if multiple:
+@@ -2257,11 +2321,54 @@ class Parameter:
+         if value is None:
+             value = self.default
+ 
++            if self.dynamic_default is not None:
++                # The value is resolved from other parameters after parsing.
++                return None
++
+         if call and callable(value):
+             value = value()
+ 
+         return value
+ 
++    def resolve_dynamic_default(
++        self, ctx: Context, values: cabc.Mapping[str, t.Any] | None = None
++    ) -> t.Any:
++        """Resolve the value of a dynamic default based on the values of
++        the options it depends on.
++
++        :param ctx: Current context.
++        :param values: The parsed values to look up dependencies in. Defaults
++            to :attr:`Context.params`.
++
++        Returns ``None`` if the default is not dynamic or if no mapping
++        matches the current values.
++
++        .. versionadded:: 8.3
++        """
++        if self.dynamic_default is None:
++            return None
++
++        if values is None:
++            values = ctx.params
++
++        value: t.Any = None
++
++        for opt_name, mapping in self.dynamic_default.items():
++            for param in ctx.command.params:
++                if not isinstance(param, Option) or (
++                    opt_name not in param.opts and opt_name not in param.secondary_opts
++                ):
++                    continue
++
++                source_value = values.get(param.name)  # type: ignore
++
++                if str(source_value) in mapping:
++                    value = mapping[str(source_value)]
++
++                break
++
++        return value
++
+     def add_to_parser(self, parser: _OptionParser, ctx: Context) -> None:
+         raise NotImplementedError()
+ 
+@@ -2387,43 +2494,52 @@ class Parameter:
+     ) -> tuple[t.Any, list[str]]:
+         with augment_usage_errors(ctx, param=self):
+             value, source = self.consume_value(ctx, opts)
++            value = self._process_consumed_value(ctx, value, source)
+ 
+-            if (
+-                self.deprecated
+-                and value is not None
+-                and source
+-                not in (
+-                    ParameterSource.DEFAULT,
+-                    ParameterSource.DEFAULT_MAP,
+-                )
+-            ):
+-                extra_message = (
+-                    f" {self.deprecated}" if isinstance(self.deprecated, str) else ""
+-                )
+-                message = _(
+-                    "DeprecationWarning: The {param_type} {name!r} is deprecated."
+-                    "{extra_message}"
+-                ).format(
+-                    param_type=self.param_type_name,
+-                    name=self.human_readable_name,
+-                    extra_message=extra_message,
+-                )
+-                echo(style(message, fg="red"), err=True)
++        if self.expose_value:
++            ctx.params[self.name] = value  # type: ignore
+ 
+-            ctx.set_parameter_source(self.name, source)  # type: ignore
++        return value, args
+ 
+-            try:
+-                value = self.process_value(ctx, value)
+-            except Exception:
+-                if not ctx.resilient_parsing:
+-                    raise
++    def _process_consumed_value(
++        self, ctx: Context, value: t.Any, source: ParameterSource
++    ) -> t.Any:
++        """Emit deprecation warnings, record the value's source, and process
++        a value that was already obtained from :meth:`consume_value`.
++        """
++        if (
++            self.deprecated
++            and value is not None
++            and source
++            not in (
++                ParameterSource.DEFAULT,
++                ParameterSource.DEFAULT_MAP,
++            )
++        ):
++            extra_message = (
++                f" {self.deprecated}" if isinstance(self.deprecated, str) else ""
++            )
++            message = _(
++                "DeprecationWarning: The {param_type} {name!r} is deprecated."
++                "{extra_message}"
++            ).format(
++                param_type=self.param_type_name,
++                name=self.human_readable_name,
++                extra_message=extra_message,
++            )
++            echo(style(message, fg="red"), err=True)
+ 
+-                value = None
++        ctx.set_parameter_source(self.name, source)  # type: ignore
+ 
+-        if self.expose_value:
+-            ctx.params[self.name] = value  # type: ignore
++        try:
++            value = self.process_value(ctx, value)
++        except Exception:
++            if not ctx.resilient_parsing:
++                raise
+ 
+-        return value, args
++            value = None
++
++        return value
+ 
+     def get_help_record(self, ctx: Context) -> tuple[str, str] | None:
+         pass
+@@ -2611,7 +2727,7 @@ class Option(Parameter):
+                 self.default = False
+ 
+         if is_flag and flag_value is None:
+-            flag_value = not self.default
++            flag_value = True if self.dynamic_default is not None else not self.default
+ 
+         self.type: types.ParamType
+         if is_flag and type is None:
+@@ -2861,9 +2977,14 @@ class Option(Parameter):
+         elif ctx.show_default is not None:
+             show_default = ctx.show_default
+ 
+-        if show_default_is_str or (show_default and (default_value is not None)):
++        if show_default_is_str or (
++            show_default
++            and (default_value is not None or self.dynamic_default is not None)
++        ):
+             if show_default_is_str:
+                 default_string = f"({self.show_default})"
++            elif self.dynamic_default is not None:
++                default_string = _("(dynamic)")
+             elif isinstance(default_value, (list, tuple)):
+                 default_string = ", ".join(str(d) for d in default_value)
+             elif inspect.isfunction(default_value):
+@@ -2916,7 +3037,7 @@ class Option(Parameter):
+         # we need to look at all flags in the same group to figure out
+         # if we're the default one in which case we return the flag
+         # value as default.
+-        if self.is_flag and not self.is_bool_flag:
++        if self.is_flag and not self.is_bool_flag and self.dynamic_default is None:
+             for param in ctx.command.params:
+                 if param.name == self.name and param.default:
+                     return t.cast(Option, param).flag_value
+diff --git a/src/click/types.py b/src/click/types.py
+index 684cb3b..d9ebc2c 100644
+--- a/src/click/types.py
++++ b/src/click/types.py
+@@ -1073,7 +1073,21 @@ def convert_type(ty: t.Any | None, default: t.Any | None = None) -> ParamType:
+     guessed_type = False
+ 
+     if ty is None and default is not None:
+-        if isinstance(default, (tuple, list)):
++        if isinstance(default, dict):
++            # A dynamic default maps the values of other options to the
++            # default value to use. Infer the type from the mapped values
++            # if they all agree, otherwise fall back to a string.
++            values = [
++                value
++                for mapping in default.values()
++                if isinstance(mapping, dict)
++                for value in mapping.values()
++            ]
++
++            if values and all(type(value) is type(values[0]) for value in values):
++                ty = type(values[0])
++                guessed_type = True
++        elif isinstance(default, (tuple, list)):
+             # If the default is empty, ty will remain None and will
+             # return STRING.
+             if default:
+diff --git a/tests/test_options.py b/tests/test_options.py
+index 5c30418..5e5885c 100644
+--- a/tests/test_options.py
++++ b/tests/test_options.py
+@@ -1139,3 +1139,167 @@ def test_duplicate_names_warning(runner, opts_one, opts_two):
+ 
+     with pytest.warns(UserWarning):
+         runner.invoke(cli, [])
++
++
++def test_dynamic_default_basic(runner):
++    @click.command()
++    @click.option("--protocol", type=click.Choice(["http", "https"]), default="http")
++    @click.option("--port", default={"--protocol": {"http": 80, "https": 443}})
++    def serve(protocol, port):
++        click.echo(f"{protocol}://localhost:{port}")
++
++    result = runner.invoke(serve, [])
++    assert result.exit_code == 0
++    assert result.output == "http://localhost:80\n"
++
++    result = runner.invoke(serve, ["--protocol", "https"])
++    assert result.exit_code == 0
++    assert result.output == "https://localhost:443\n"
++
++    result = runner.invoke(serve, ["--port", "8080"])
++    assert result.exit_code == 0
++    assert result.output == "http://localhost:8080\n"
++
++    result = runner.invoke(serve, ["--protocol", "https", "--port", "8080"])
++    assert result.exit_code == 0
++    assert result.output == "https://localhost:8080\n"
++
++
++def test_dynamic_default_type_inferred(runner):
++    @click.command()
++    @click.option("--protocol", default="http")
++    @click.option("--port", default={"--protocol": {"http": 80}})
++    def cmd(protocol, port):
++        click.echo(f"{port!r}")
++
++    result = runner.invoke(cmd, [])
++    assert result.output == "80\n"
++
++
++def test_dynamic_default_multiple_dependencies(runner):
++    @click.command()
++    @click.option("--env", type=click.Choice(["dev", "staging", "prod"]), default="dev")
++    @click.option("--debug", is_flag=True)
++    @click.option(
++        "--log-level",
++        default={
++            "--env": {"dev": "DEBUG", "staging": "INFO", "prod": "ERROR"},
++            "--debug": {"True": "DEBUG"},
++        },
++    )
++    def deploy(env, debug, log_level):
++        click.echo(f"{env} {log_level} {debug}")
++
++    result = runner.invoke(deploy, [])
++    assert result.output == "dev DEBUG False\n"
++
++    result = runner.invoke(deploy, ["--env", "prod"])
++    assert result.output == "prod ERROR False\n"
++
++    # Later entries take precedence over earlier ones.
++    result = runner.invoke(deploy, ["--env", "prod", "--debug"])
++    assert result.output == "prod DEBUG True\n"
++
++
++def test_dynamic_default_no_match(runner):
++    @click.command()
++    @click.option("--protocol", default="http")
++    @click.option("--port", default={"--protocol": {"http": 80}})
++    def cmd(protocol, port):
++        click.echo(f"{port!r}")
++
++    result = runner.invoke(cmd, ["--protocol", "ftp"])
++    assert result.exit_code == 0
++    assert result.output == "None\n"
++
++
++def test_dynamic_default_envvar(runner, monkeypatch):
++    @click.command()
++    @click.option("--protocol", envvar="PROTOCOL", default="http")
++    @click.option("--port", default={"--protocol": {"http": 80, "https": 443}})
++    def server(protocol, port):
++        click.echo(f"{protocol}://localhost:{port}")
++
++    monkeypatch.setenv("PROTOCOL", "https")
++    result = runner.invoke(server, [])
++    assert result.exit_code == 0
++    assert result.output == "https://localhost:443\n"
++
++
++def test_dynamic_default_default_map(runner):
++    @click.command()
++    @click.option("--protocol", default="http")
++    @click.option("--port", default={"--protocol": {"http": 80, "https": 443}})
++    def cmd(protocol, port):
++        click.echo(f"{port!r}")
++
++    result = runner.invoke(cmd, [], default_map={"port": 1234})
++    assert result.exit_code == 0
++    assert result.output == "1234\n"
++
++
++def test_dynamic_default_source_is_default(runner):
++    @click.command()
++    @click.option("--protocol", default="http")
++    @click.option("--port", default={"--protocol": {"http": 80}})
++    @click.pass_context
++    def cmd(ctx, protocol, port):
++        click.echo(ctx.get_parameter_source("port").name)
++
++    result = runner.invoke(cmd, [])
++    assert result.output == "DEFAULT\n"
++
++    result = runner.invoke(cmd, ["--port", "1"])
++    assert result.output == "COMMANDLINE\n"
++
++
++def test_dynamic_default_help(runner):
++    @click.command()
++    @click.option("--protocol", default="http")
++    @click.option(
++        "--port", default={"--protocol": {"http": 80}}, show_default=True
++    )
++    def cmd(protocol, port):
++        pass
++
++    result = runner.invoke(cmd, ["--help"])
++    assert result.exit_code == 0
++    assert "[default: (dynamic)]" in result.output
++
++
++def test_dynamic_default_help_not_shown(runner):
++    @click.command()
++    @click.option("--protocol", default="http")
++    @click.option("--port", default={"--protocol": {"http": 80}})
++    def cmd(protocol, port):
++        pass
++
++    result = runner.invoke(cmd, ["--help"])
++    assert result.exit_code == 0
++    assert "(dynamic)" not in result.output
++
++
++def test_dynamic_default_invalid_key():
++    with pytest.raises(TypeError, match="Dynamic default keys must be strings"):
++        click.Option(["--port"], default={1: {"http": 80}})
++
++
++def test_dynamic_default_invalid_value():
++    with pytest.raises(TypeError, match="Dynamic default values must be dictionaries"):
++        click.Option(["--port"], default={"--protocol": 80})
++
++
++def test_dynamic_default_subcommand(runner):
++    @click.group()
++    def cli():
++        pass
++
++    @cli.command()
++    @click.option("--protocol", default="http")
++    @click.option("--port", default={"--protocol": {"http": 80, "https": 443}})
++    def serve(protocol, port):
++        click.echo(f"{protocol}://localhost:{port}")
++
++    result = runner.invoke(cli, ["serve", "--protocol", "https"])
++    assert result.exit_code == 0
++    assert result.output == "https://localhost:443\n"

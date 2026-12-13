@@ -1,0 +1,395 @@
+diff --git a/internal/gitfs/gitfs.go b/internal/gitfs/gitfs.go
+index 0f17c96b..f4671f41 100644
+--- a/internal/gitfs/gitfs.go
++++ b/internal/gitfs/gitfs.go
+@@ -270,10 +270,11 @@ func (d *Dir) ReadDir(n int) (dst []fs.DirEntry, err error) {
+ // FileInfo contains metadata about a file including its
+ // name, size, mode and last modified timestamp.
+ type FileInfo struct {
+-	name string
+-	size int64
+-	mode fs.FileMode
+-	mod  time.Time
++	name    string
++	size    int64
++	mode    fs.FileMode
++	mod     time.Time
++	version string
+ }
+ 
+ func fileInfoFromEntry(entry *object.TreeEntry) (FileInfo, error) {
+@@ -283,8 +284,9 @@ func fileInfoFromEntry(entry *object.TreeEntry) (FileInfo, error) {
+ 	}
+ 
+ 	return FileInfo{
+-		name: entry.Name,
+-		mode: mode,
++		name:    entry.Name,
++		mode:    mode,
++		version: entry.Hash.String(),
+ 	}, nil
+ }
+ 
+@@ -312,6 +314,11 @@ func (f FileInfo) Sys() any {
+ 	return nil
+ }
+ 
++// Version returns the content identifier for the file entry.
++func (f FileInfo) Version() string {
++	return f.version
++}
++
+ // DirEntry represents an entry within a file system directory.
+ // The entry could itself be a directory or another type of file.
+ type DirEntry struct {
+diff --git a/internal/oci/file.go b/internal/oci/file.go
+index 4145de41..a75a2caf 100644
+--- a/internal/oci/file.go
++++ b/internal/oci/file.go
+@@ -521,6 +521,11 @@ func (f FileInfo) Sys() any {
+ 	return nil
+ }
+ 
++// Version returns the digest of the underlying feature layer.
++func (f FileInfo) Version() string {
++	return f.desc.Digest.String()
++}
++
+ func parseCreated(annotations map[string]string) (time.Time, error) {
+ 	return time.Parse(time.RFC3339, annotations[v1.AnnotationCreated])
+ }
+diff --git a/internal/storage/fs/object/file.go b/internal/storage/fs/object/file.go
+index 54297cc1..10448a4a 100644
+--- a/internal/storage/fs/object/file.go
++++ b/internal/storage/fs/object/file.go
+@@ -11,6 +11,7 @@ type File struct {
+ 	length       int64
+ 	body         io.ReadCloser
+ 	lastModified time.Time
++	version      string
+ }
+ 
+ // ensure File implements the fs.File interface
+@@ -21,6 +22,7 @@ func (f *File) Stat() (fs.FileInfo, error) {
+ 		name:    f.key,
+ 		size:    f.length,
+ 		modTime: f.lastModified,
++		version: f.version,
+ 	}, nil
+ }
+ 
+@@ -32,11 +34,22 @@ func (f *File) Close() error {
+ 	return f.body.Close()
+ }
+ 
+-func NewFile(key string, length int64, body io.ReadCloser, lastModified time.Time) *File {
++// Version returns the version identifier associated with the file contents.
++func (f *File) Version() string {
++	return f.version
++}
++
++func NewFile(key string, length int64, body io.ReadCloser, lastModified time.Time, version ...string) *File {
++	var v string
++	if len(version) > 0 {
++		v = version[0]
++	}
++
+ 	return &File{
+ 		key:          key,
+ 		length:       length,
+ 		body:         body,
+ 		lastModified: lastModified,
++		version:      v,
+ 	}
+ }
+diff --git a/internal/storage/fs/object/fileinfo.go b/internal/storage/fs/object/fileinfo.go
+index d9c931ab..584f25ae 100644
+--- a/internal/storage/fs/object/fileinfo.go
++++ b/internal/storage/fs/object/fileinfo.go
+@@ -16,6 +16,7 @@ type FileInfo struct {
+ 	size    int64
+ 	modTime time.Time
+ 	isDir   bool
++	version string
+ }
+ 
+ func (fi *FileInfo) Name() string {
+@@ -48,14 +49,26 @@ func (fi *FileInfo) SetDir(v bool) {
+ func (fi *FileInfo) Sys() any {
+ 	return nil
+ }
++
++// Version returns the version identifier associated with the file contents.
++func (fi *FileInfo) Version() string {
++	return fi.version
++}
++
+ func (fi *FileInfo) Info() (fs.FileInfo, error) {
+ 	return fi, nil
+ }
+ 
+-func NewFileInfo(name string, size int64, modTime time.Time) *FileInfo {
++func NewFileInfo(name string, size int64, modTime time.Time, version ...string) *FileInfo {
++	var v string
++	if len(version) > 0 {
++		v = version[0]
++	}
++
+ 	return &FileInfo{
+ 		name:    name,
+ 		size:    size,
+ 		modTime: modTime,
++		version: v,
+ 	}
+ }
+diff --git a/internal/storage/fs/object/store.go b/internal/storage/fs/object/store.go
+index 85df5b01..aa759d6b 100644
+--- a/internal/storage/fs/object/store.go
++++ b/internal/storage/fs/object/store.go
+@@ -2,6 +2,7 @@ package object
+ 
+ import (
+ 	"context"
++	"encoding/hex"
+ 	"errors"
+ 	"io"
+ 	"io/fs"
+@@ -128,11 +129,20 @@ func (s *SnapshotStore) build(ctx context.Context) (*storagefs.Snapshot, error)
+ 			return nil, err
+ 		}
+ 
++		var version string
++		if attrs := rd.Attributes(); attrs != nil {
++			version = attrs.ETag
++			if version == "" && len(attrs.MD5) > 0 {
++				version = hex.EncodeToString(attrs.MD5)
++			}
++		}
++
+ 		files = append(files, NewFile(
+ 			key,
+ 			item.Size,
+ 			rd,
+ 			item.ModTime,
++			version,
+ 		))
+ 	}
+ 
+@@ -162,7 +172,9 @@ func (s *SnapshotStore) getIndex(ctx context.Context) (*storagefs.FliptIndex, er
+ 
+ }
+ 
+-func (s *SnapshotStore) GetVersion(ctx context.Context) (string, error) {
+-	// TODO: implement
+-	return "", nil
++func (s *SnapshotStore) GetVersion(ctx context.Context) (version string, err error) {
++	return version, s.View(ctx, func(snapshot storage.ReadOnlyStore) error {
++		version, err = snapshot.GetVersion(ctx, storage.NewNamespace(storage.DefaultNamespace))
++		return err
++	})
+ }
+diff --git a/internal/storage/fs/snapshot.go b/internal/storage/fs/snapshot.go
+index bbfe0ed9..76e2523e 100644
+--- a/internal/storage/fs/snapshot.go
++++ b/internal/storage/fs/snapshot.go
+@@ -3,6 +3,7 @@ package fs
+ import (
+ 	"bytes"
+ 	"context"
++	"crypto/sha256"
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
+@@ -46,9 +47,21 @@ type namespace struct {
+ 	rollouts     map[string]*flipt.Rollout
+ 	evalRules    map[string][]*storage.EvaluationRule
+ 	evalRollouts map[string][]*storage.EvaluationRollout
++	version      string
++	versionSet   bool
+ }
+ 
+-func newNamespace(key, name string, created *timestamppb.Timestamp) *namespace {
++func newNamespace(key, name string, created *timestamppb.Timestamp, version ...string) *namespace {
++	var v string
++	if len(version) > 0 {
++		v = version[0]
++	}
++
++	versionSet := v != ""
++	if v == "" {
++		v = hashVersion(key)
++	}
++
+ 	return &namespace{
+ 		resource: &flipt.Namespace{
+ 			Key:       key,
+@@ -62,6 +75,8 @@ func newNamespace(key, name string, created *timestamppb.Timestamp) *namespace {
+ 		rollouts:     map[string]*flipt.Rollout{},
+ 		evalRules:    map[string][]*storage.EvaluationRule{},
+ 		evalRollouts: map[string][]*storage.EvaluationRollout{},
++		version:      v,
++		versionSet:   versionSet,
+ 	}
+ }
+ 
+@@ -129,13 +144,15 @@ func SnapshotFromFiles(logger *zap.Logger, files []fs.File, opts ...containers.O
+ 
+ 		logger.Debug("opening state file", zap.String("path", info.Name()))
+ 
+-		docs, err := documentsFromFile(fi, so)
++		docs, contents, err := documentsFromFileWithContents(fi, so)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+ 
++		version := fileVersion(info, contents)
++
+ 		for _, doc := range docs {
+-			if err := s.addDoc(doc); err != nil {
++			if err := s.addDoc(doc, version); err != nil {
+ 				return nil, err
+ 			}
+ 		}
+@@ -178,14 +195,21 @@ func WalkDocuments(logger *zap.Logger, src fs.FS, fn func(*ext.Document) error)
+ 
+ // documentsFromFile parses and validates a document from a single fs.File instance
+ func documentsFromFile(fi fs.File, opts SnapshotOption) ([]*ext.Document, error) {
++	docs, _, err := documentsFromFileWithContents(fi, opts)
++	return docs, err
++}
++
++// documentsFromFileWithContents parses and validates documents from a single
++// fs.File instance and returns the raw contents that were read.
++func documentsFromFileWithContents(fi fs.File, opts SnapshotOption) ([]*ext.Document, []byte, error) {
+ 	validator, err := validation.NewFeaturesValidator(opts.validatorOption...)
+ 	if err != nil {
+-		return nil, err
++		return nil, nil, err
+ 	}
+ 
+ 	stat, err := fi.Stat()
+ 	if err != nil {
+-		return nil, err
++		return nil, nil, err
+ 	}
+ 
+ 	buf := &bytes.Buffer{}
+@@ -202,7 +226,7 @@ func documentsFromFile(fi fs.File, opts SnapshotOption) ([]*ext.Document, error)
+ 	case "", ".json":
+ 		decode = json.NewDecoder(buf).Decode
+ 	default:
+-		return nil, fmt.Errorf("unexpected extension: %q", extn)
++		return nil, nil, fmt.Errorf("unexpected extension: %q", extn)
+ 	}
+ 
+ 	// validate after we have checked supported
+@@ -210,7 +234,7 @@ func documentsFromFile(fi fs.File, opts SnapshotOption) ([]*ext.Document, error)
+ 	// buffers contents to ensure we fill the buffer
+ 	// via the TeeReader
+ 	if err := validator.Validate(stat.Name(), reader); err != nil {
+-		return nil, err
++		return nil, nil, err
+ 	}
+ 
+ 	for {
+@@ -219,7 +243,7 @@ func documentsFromFile(fi fs.File, opts SnapshotOption) ([]*ext.Document, error)
+ 			if errors.Is(err, io.EOF) {
+ 				break
+ 			}
+-			return nil, err
++			return nil, nil, err
+ 		}
+ 
+ 		// set namespace to default if empty in document
+@@ -229,7 +253,7 @@ func documentsFromFile(fi fs.File, opts SnapshotOption) ([]*ext.Document, error)
+ 		docs = append(docs, doc)
+ 	}
+ 
+-	return docs, nil
++	return docs, buf.Bytes(), nil
+ }
+ 
+ // listStateFiles lists all the file paths in a provided fs.FS containing Flipt feature state
+@@ -261,12 +285,21 @@ func listStateFiles(logger *zap.Logger, src fs.FS) ([]string, error) {
+ 	return paths, nil
+ }
+ 
+-func (ss *Snapshot) addDoc(doc *ext.Document) error {
++func (ss *Snapshot) addDoc(doc *ext.Document, version ...string) error {
+ 	ns := ss.ns[doc.Namespace]
+ 	if ns == nil {
+ 		ns = newNamespace(doc.Namespace, doc.Namespace, ss.now)
+ 	}
+ 
++	if len(version) > 0 && version[0] != "" {
++		if !ns.versionSet {
++			ns.version = version[0]
++			ns.versionSet = true
++		} else if ns.version != version[0] {
++			ns.version = hashVersion(doc.Namespace, ns.version, version[0])
++		}
++	}
++
+ 	evalDists := map[string][]*storage.EvaluationDistribution{}
+ 	if len(ss.evalDists) > 0 {
+ 		evalDists = ss.evalDists
+@@ -860,7 +893,39 @@ func (ss *Snapshot) getNamespace(key string) (namespace, error) {
+ 	return *ns, nil
+ }
+ 
+-func (ss *Snapshot) GetVersion(context.Context, storage.NamespaceRequest) (string, error) {
+-	// TODO: implement
+-	return "", nil
++func (ss *Snapshot) GetVersion(_ context.Context, req storage.NamespaceRequest) (string, error) {
++	ns, ok := ss.ns[req.Namespace()]
++	if !ok {
++		return "", errs.ErrNotFoundf("namespace %q", req.Namespace())
++	}
++
++	if ns.version == "" {
++		return hashVersion(req.Namespace()), nil
++	}
++
++	return ns.version, nil
++}
++
++// fileVersion returns the best available version identifier for the supplied
++// file. FileInfo implementations may provide an explicit version (for example,
++// an object store ETag or a VCS content digest). Otherwise, the contents of the
++// file are hashed so that changes to unversioned files are still observable.
++func fileVersion(info fs.FileInfo, contents []byte) string {
++	if versioned, ok := info.(interface{ Version() string }); ok {
++		if version := versioned.Version(); version != "" {
++			return version
++		}
++	}
++
++	return hashVersion(string(contents))
++}
++
++func hashVersion(parts ...string) string {
++	hash := sha256.New()
++	for _, part := range parts {
++		_, _ = hash.Write([]byte(part))
++		_, _ = hash.Write([]byte{0})
++	}
++
++	return fmt.Sprintf("%x", hash.Sum(nil))
+ }
+diff --git a/internal/storage/fs/store.go b/internal/storage/fs/store.go
+index 44729484..59632147 100644
+--- a/internal/storage/fs/store.go
++++ b/internal/storage/fs/store.go
+@@ -316,7 +316,9 @@ func (s *Store) OrderRollouts(ctx context.Context, r *flipt.OrderRolloutsRequest
+ 	return ErrNotImplemented
+ }
+ 
+-func (s *Store) GetVersion(context.Context, storage.NamespaceRequest) (string, error) {
+-	// TODO: implement
+-	return "", nil
++func (s *Store) GetVersion(ctx context.Context, req storage.NamespaceRequest) (version string, err error) {
++	return version, s.viewer.View(ctx, req.Reference, func(ss storage.ReadOnlyStore) error {
++		version, err = ss.GetVersion(ctx, req)
++		return err
++	})
+ }

@@ -1,0 +1,162 @@
+diff --git a/Tests/test_image_quantize.py b/Tests/test_image_quantize.py
+index bd9db362c..9d6fe2cc8 100644
+--- a/Tests/test_image_quantize.py
++++ b/Tests/test_image_quantize.py
+@@ -85,3 +85,72 @@ def test_transparent_colors_equal():
+     converted = im.quantize()
+     converted_px = converted.load()
+     assert converted_px[0, 0] == converted_px[0, 1]
++
++
++def test_lightness_factor_default():
++    image = hopper()
++    assert (
++        image.quantize(lightness_factor=1.0).palette.palette
++        == image.quantize().palette.palette
++    )
++
++
++def test_lightness_factor():
++    image = hopper()
++    converted = image.quantize()
++    brighter = image.quantize(lightness_factor=1.1)
++    darker = image.quantize(lightness_factor=0.9)
++
++    assert_image(brighter, "P", brighter.size)
++    assert_image(darker, "P", darker.size)
++
++    # Only the palette is adjusted, not the image data
++    assert brighter.tobytes() == converted.tobytes()
++    assert darker.tobytes() == converted.tobytes()
++
++    assert brighter.palette.palette == bytes(
++        min(255, int(value * 1.1)) for value in converted.palette.palette
++    )
++    assert darker.palette.palette == bytes(
++        int(value * 0.9) for value in converted.palette.palette
++    )
++
++    assert sum(brighter.convert("L").getdata()) > sum(converted.convert("L").getdata())
++    assert sum(darker.convert("L").getdata()) < sum(converted.convert("L").getdata())
++
++
++def test_lightness_factor_clamped():
++    image = hopper()
++
++    brighter = image.quantize(lightness_factor=10)
++    assert max(brighter.palette.palette) == 255
++
++    darker = image.quantize(lightness_factor=0)
++    assert max(darker.palette.palette) == 0
++
++
++def test_lightness_factor_palette():
++    image = hopper()
++    with Image.open("Tests/images/caption_6_33_22.png") as palette:
++        palette = palette.convert("P")
++
++    converted = image.quantize(palette=palette)
++    brighter = image.quantize(palette=palette, lightness_factor=1.1)
++
++    assert brighter.tobytes() == converted.tobytes()
++    assert brighter.palette.palette == bytes(
++        min(255, int(value * 1.1)) for value in converted.palette.palette
++    )
++    # The reference palette is left untouched
++    assert palette.palette.palette == converted.palette.palette
++
++
++def test_lightness_factor_rgba():
++    image = hopper("RGBA")
++    converted = image.quantize()
++    brighter = image.quantize(lightness_factor=1.1)
++
++    assert brighter.palette.mode == "RGBA"
++    # Alpha values are not adjusted
++    assert brighter.palette.palette[3::4] == converted.palette.palette[3::4]
++    assert brighter.palette.palette[:3] != converted.palette.palette[:3]
+diff --git a/src/PIL/Image.py b/src/PIL/Image.py
+index 0fca3fa5c..b7453bc82 100644
+--- a/src/PIL/Image.py
++++ b/src/PIL/Image.py
+@@ -476,6 +476,35 @@ def _getscaleoffset(expr):
+     raise ValueError("illegal expression")
+ 
+ 
++def _adjust_palette_lightness(im, lightness_factor):
++    """Scale the color channels of an image's palette, clamping to 0-255."""
++    from . import ImagePalette
++
++    mode = im.im.getpalettemode()
++    channels = len(mode)
++    palette = bytearray(im.im.getpalette(mode, mode))
++    for i in range(len(palette)):
++        if mode == "RGBA" and i % channels == channels - 1:
++            # leave the alpha channel untouched
++            continue
++        palette[i] = max(0, min(255, int(palette[i] * lightness_factor)))
++    palette = bytes(palette)
++    if mode == "RGBA":
++        im.im.putpalette(
++            "RGB",
++            bytes(v for i, v in enumerate(palette) if i % channels != channels - 1),
++        )
++        im.im.putpalettealphas(palette[channels - 1 :: channels])
++    else:
++        im.im.putpalette(mode, palette)
++
++    # Keep the number of colors of the original palette
++    length = len(palette)
++    if im.palette is not None and not im.palette.rawmode:
++        length = min(length, len(im.palette.palette))
++    im.palette = ImagePalette.ImagePalette(mode, palette[:length])
++
++
+ # --------------------------------------------------------------------
+ # Implementation wrapper
+ 
+@@ -1048,7 +1077,15 @@ class Image:
+                 new_im.info["transparency"] = trns
+         return new_im
+ 
+-    def quantize(self, colors=256, method=None, kmeans=0, palette=None, dither=1):
++    def quantize(
++        self,
++        colors=256,
++        method=None,
++        kmeans=0,
++        palette=None,
++        dither=1,
++        lightness_factor=1.0,
++    ):
+         """
+         Convert the image to 'P' mode with the specified number
+         of colors.
+@@ -1073,6 +1110,9 @@ class Image:
+            mode "RGB" to "P" or from "RGB" or "L" to "1".
+            Available methods are :data:`NONE` or :data:`FLOYDSTEINBERG` (default).
+            Default: 1 (legacy setting)
++        :param lightness_factor: Brightness adjustment applied to the palette
++           colors after quantization. Values greater than 1.0 brighten the
++           image, values less than 1.0 darken it. Default: 1.0 (no change)
+         :returns: A new image
+ 
+         """
+@@ -1104,6 +1144,8 @@ class Image:
+             im = self.im.convert("P", dither, palette.im)
+             new_im = self._new(im)
+             new_im.palette = palette.palette.copy()
++            if lightness_factor != 1.0:
++                _adjust_palette_lightness(new_im, lightness_factor)
+             return new_im
+ 
+         im = self._new(self.im.quantize(colors, method, kmeans))
+@@ -1112,6 +1154,8 @@ class Image:
+ 
+         mode = im.im.getpalettemode()
+         im.palette = ImagePalette.ImagePalette(mode, im.im.getpalette(mode, mode))
++        if lightness_factor != 1.0:
++            _adjust_palette_lightness(im, lightness_factor)
+ 
+         return im
+ 

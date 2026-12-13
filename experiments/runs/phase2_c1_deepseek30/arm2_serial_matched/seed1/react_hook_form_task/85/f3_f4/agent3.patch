@@ -1,0 +1,223 @@
+diff --git a/reports/api-extractor.md.api.md b/reports/api-extractor.md.api.md
+index 5eb98699..35a72213 100644
+--- a/reports/api-extractor.md.api.md
++++ b/reports/api-extractor.md.api.md
+@@ -43,11 +43,12 @@ export type Control<TFieldValues extends FieldValues = FieldValues, TContext = a
+         mount: boolean;
+         action: boolean;
+         watch: boolean;
++        hasResolvedInitialDefaults: boolean;
+     };
+     _reset: UseFormReset<TFieldValues>;
+     _options: UseFormProps<TFieldValues, TContext>;
+     _getDirty: GetIsDirty;
+-    _resetDefaultValues: Noop;
++    _resetDefaultValues: () => Promise<void> | void;
+     _formState: FormState<TFieldValues>;
+     _updateValid: (shouldUpdateValid?: boolean) => void;
+     _updateFormState: (formState: Partial<FormState<TFieldValues>>) => void;
+@@ -693,6 +694,7 @@ export type UseFormProps<TFieldValues extends FieldValues = FieldValues, TContex
+     progressive: boolean;
+     criteriaMode: CriteriaMode;
+     delayError: number;
++    onDefaultValuesResolved: Noop;
+ }>;
+ 
+ // @public
+@@ -870,7 +872,7 @@ export type WatchObserver<TFieldValues extends FieldValues> = (value: DeepPartia
+ 
+ // Warnings were encountered during analysis:
+ //
+-// src/types/form.ts:445:3 - (ae-forgotten-export) The symbol "Subscription" needs to be exported by the entry point index.d.ts
++// src/types/form.ts:446:3 - (ae-forgotten-export) The symbol "Subscription" needs to be exported by the entry point index.d.ts
+ 
+ // (No @packageDocumentation comment for this package)
+ 
+diff --git a/src/__tests__/useForm.test.tsx b/src/__tests__/useForm.test.tsx
+index ac26da8b..c76de91a 100644
+--- a/src/__tests__/useForm.test.tsx
++++ b/src/__tests__/useForm.test.tsx
+@@ -2040,6 +2040,100 @@ describe('useForm', () => {
+     });
+   });
+ 
++  it('should call onDefaultValuesResolved once with sync defaultValues', async () => {
++    const onDefaultValuesResolved = jest.fn();
++
++    const App = () => {
++      const { register } = useForm<{ test: string }>({
++        defaultValues: { test: 'test' },
++        onDefaultValuesResolved,
++      });
++
++      return (
++        <form>
++          <input {...register('test')} />
++        </form>
++      );
++    };
++
++    render(<App />);
++
++    await waitFor(() => {
++      expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++    });
++
++    expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual(
++      'test',
++    );
++  });
++
++  it('should call onDefaultValuesResolved once after async defaultValues are applied', async () => {
++    const onDefaultValuesResolved = jest.fn();
++
++    const App = () => {
++      const { register } = useForm<{ test: string }>({
++        defaultValues: async () => {
++          await sleep(100);
++
++          return { test: 'test' };
++        },
++        onDefaultValuesResolved,
++      });
++
++      return (
++        <form>
++          <input {...register('test')} />
++        </form>
++      );
++    };
++
++    render(<App />);
++
++    expect(onDefaultValuesResolved).not.toHaveBeenCalled();
++
++    await waitFor(() => {
++      expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++    });
++
++    expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual(
++      'test',
++    );
++  });
++
++  it('should not call onDefaultValuesResolved when values prop updates', async () => {
++    const onDefaultValuesResolved = jest.fn();
++
++    const App = ({ values }: { values?: { test: string } }) => {
++      const { register } = useForm<{ test: string }>({
++        defaultValues: { test: 'default' },
++        values,
++        onDefaultValuesResolved,
++      });
++
++      return (
++        <form>
++          <input {...register('test')} />
++        </form>
++      );
++    };
++
++    const { rerender } = render(<App />);
++
++    await waitFor(() => {
++      expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++    });
++
++    rerender(<App values={{ test: 'updated' }} />);
++
++    await waitFor(() => {
++      expect((screen.getByRole('textbox') as HTMLInputElement).value).toEqual(
++        'updated',
++      );
++    });
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++  });
++
+   it('should update async default values for controlled components', async () => {
+     const App = () => {
+       const { control } = useForm<{
+diff --git a/src/logic/createFormControl.ts b/src/logic/createFormControl.ts
+index fb589b9a..6e9b47d4 100644
+--- a/src/logic/createFormControl.ts
++++ b/src/logic/createFormControl.ts
+@@ -129,6 +129,7 @@ export function createFormControl<
+     action: false,
+     mount: false,
+     watch: false,
++    hasResolvedInitialDefaults: false,
+   };
+   let _names: Names = {
+     mount: new Set(),
+@@ -1390,13 +1391,14 @@ export function createFormControl<
+   };
+ 
+   const _resetDefaultValues = () =>
+-    isFunction(_options.defaultValues) &&
+-    _options.defaultValues().then((values: TFieldValues) => {
+-      reset(values, _options.resetOptions);
+-      _subjects.state.next({
+-        isLoading: false,
+-      });
+-    });
++    isFunction(_options.defaultValues)
++      ? _options.defaultValues().then((values: TFieldValues) => {
++          reset(values, _options.resetOptions);
++          _subjects.state.next({
++            isLoading: false,
++          });
++        })
++      : undefined;
+ 
+   return {
+     control: {
+diff --git a/src/types/form.ts b/src/types/form.ts
+index c25c1387..b8270ecb 100644
+--- a/src/types/form.ts
++++ b/src/types/form.ts
+@@ -124,6 +124,7 @@ export type UseFormProps<
+   progressive: boolean;
+   criteriaMode: CriteriaMode;
+   delayError: number;
++  onDefaultValuesResolved: Noop;
+ }>;
+ 
+ export type FieldNamesMarkedBoolean<TFieldValues extends FieldValues> = DeepMap<
+@@ -777,11 +778,12 @@ export type Control<
+     mount: boolean;
+     action: boolean;
+     watch: boolean;
++    hasResolvedInitialDefaults: boolean;
+   };
+   _reset: UseFormReset<TFieldValues>;
+   _options: UseFormProps<TFieldValues, TContext>;
+   _getDirty: GetIsDirty;
+-  _resetDefaultValues: Noop;
++  _resetDefaultValues: () => Promise<void> | void;
+   _formState: FormState<TFieldValues>;
+   _updateValid: (shouldUpdateValid?: boolean) => void;
+   _updateFormState: (formState: Partial<FormState<TFieldValues>>) => void;
+diff --git a/src/useForm.ts b/src/useForm.ts
+index 27cc6f29..6117933b 100644
+--- a/src/useForm.ts
++++ b/src/useForm.ts
+@@ -123,7 +123,17 @@ export function useForm<
+       _values.current = props.values;
+       updateFormState((state) => ({ ...state }));
+     } else {
+-      control._resetDefaultValues();
++      const defaultValues = control._resetDefaultValues();
++
++      if (!control._state.hasResolvedInitialDefaults) {
++        control._state.hasResolvedInitialDefaults = true;
++
++        if (defaultValues) {
++          defaultValues.then(() => props.onDefaultValuesResolved?.());
++        } else {
++          props.onDefaultValuesResolved?.();
++        }
++      }
+     }
+   }, [props.values, control]);
+ 

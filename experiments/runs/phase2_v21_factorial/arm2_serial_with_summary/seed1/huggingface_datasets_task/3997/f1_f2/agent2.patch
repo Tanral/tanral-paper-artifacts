@@ -1,0 +1,155 @@
+diff --git a/src/datasets/features/features.py b/src/datasets/features/features.py
+index 6a0da6401..6fff2841c 100644
+--- a/src/datasets/features/features.py
++++ b/src/datasets/features/features.py
+@@ -20,7 +20,7 @@ import re
+ import sys
+ from collections.abc import Iterable
+ from dataclasses import InitVar, _asdict_inner, dataclass, field, fields
+-from functools import reduce
++from functools import reduce, wraps
+ from operator import mul
+ from typing import Any, ClassVar, Dict, List, Optional
+ from typing import Sequence as Sequence_
+@@ -1178,24 +1178,61 @@ def list_of_np_array_to_pyarrow_listarray(l_arr: List[np.ndarray], type: pa.Data
+         return pa.array([], type=type)
+ 
+ 
+-def require_decoding(feature: FeatureType, ignore_decode_attribute: bool = False) -> bool:
++def require_decoding(
++    feature: FeatureType,
++    ignore_decode_attribute: bool = False,
++    criteria: Optional[Callable[[FeatureType], Optional[bool]]] = None,
++) -> bool:
+     """Check if a (possibly nested) feature requires decoding.
+ 
+     Args:
+         feature (FeatureType): the feature type to be checked
+         ignore_decode_attribute (:obj:`bool`, default ``False``): Whether to ignore the current value
+             of the `decode` attribute of the decodable feature types.
++        criteria (:obj:`Callable[[FeatureType], Optional[bool]]`, optional): Custom criterion used to decide
++            whether a feature requires decoding. It is applied to every (nested) feature and must return
++            ``True`` or ``False`` to override the default rule, or ``None`` to fall back to it. This makes it
++            possible to base the decision on metadata or on feature-specific logic, e.g.
++            ``lambda feature: getattr(feature, "id", None) == "decode"``.
+     Returns:
+         :obj:`bool`
+     """
++    if criteria is not None:
++        custom_requires_decoding = criteria(feature)
++        if custom_requires_decoding is not None:
++            return bool(custom_requires_decoding)
+     if isinstance(feature, dict):
+-        return any(require_decoding(f) for f in feature.values())
++        return any(require_decoding(f, criteria=criteria) for f in feature.values())
+     elif isinstance(feature, (list, tuple)):
+-        return require_decoding(feature[0])
++        return require_decoding(feature[0], criteria=criteria)
+     elif isinstance(feature, Sequence):
+-        return require_decoding(feature.feature)
++        return require_decoding(feature.feature, criteria=criteria)
+     else:
+-        return hasattr(feature, "decode_example") and (feature.decode if not ignore_decode_attribute else True)
++        return hasattr(feature, "decode_example") and (
++            getattr(feature, "decode", True) if not ignore_decode_attribute else True
++        )
++
++
++def keep_features_dicts_synced(func):
++    """
++    Wrapper to keep the secondary dictionary, which tracks whether keys are decodable, of the :class:`datasets.Features` object
++    in sync with the main dictionary.
++    """
++
++    @wraps(func)
++    def wrapper(*args, **kwargs):
++        if args:
++            self: "Features" = args[0]
++            args = args[1:]
++        else:
++            self: "Features" = kwargs.pop("self")
++        out = func(self, *args, **kwargs)
++        assert hasattr(self, "_column_requires_decoding")
++        self._column_requires_decoding = {col: require_decoding(feature) for col, feature in self.items()}
++        return out
++
++    wrapper._decorator_name_ = "_keep_dicts_synced"
++    return wrapper
+ 
+ 
+ class Features(dict):
+@@ -1237,23 +1274,13 @@ class Features(dict):
+             col: require_decoding(feature) for col, feature in self.items()
+         }
+ 
+-    def __setitem__(self, column_name: str, feature: FeatureType):
+-        super().__setitem__(column_name, feature)
+-        self._column_requires_decoding[column_name] = require_decoding(feature)
+-
+-    def __delitem__(self, column_name: str):
+-        super().__delitem__(column_name)
+-        del self._column_requires_decoding[column_name]
+-
+-    def update(self, iterable, **kwds):
+-        if hasattr(iterable, "keys"):
+-            for key in iterable.keys():
+-                self[key] = iterable[key]
+-        else:
+-            for key, value in iterable:
+-                self[key] = value
+-        for key in kwds:
+-            self[key] = kwds[key]
++    __setitem__ = keep_features_dicts_synced(dict.__setitem__)
++    __delitem__ = keep_features_dicts_synced(dict.__delitem__)
++    update = keep_features_dicts_synced(dict.update)
++    setdefault = keep_features_dicts_synced(dict.setdefault)
++    pop = keep_features_dicts_synced(dict.pop)
++    popitem = keep_features_dicts_synced(dict.popitem)
++    clear = keep_features_dicts_synced(dict.clear)
+ 
+     def __reduce__(self):
+         return Features, (dict(self),)
+diff --git a/tests/features/test_features.py b/tests/features/test_features.py
+index 9a563f96d..54b4a6cb5 100644
+--- a/tests/features/test_features.py
++++ b/tests/features/test_features.py
+@@ -8,7 +8,7 @@ import pyarrow as pa
+ import pytest
+ 
+ from datasets.arrow_dataset import Dataset
+-from datasets.features import ClassLabel, Features, Sequence, Value
++from datasets.features import ClassLabel, Features, Image, Sequence, Value
+ from datasets.features.features import (
+     _arrow_to_datasets_dtype,
+     _cast_to_python_objects,
+@@ -233,6 +233,30 @@ class FeaturesTest(TestCase):
+         assert flattened_features == {"foo.bar": [{"my_value": Value("int32")}]}
+         assert features == _features, "calling flatten shouldn't alter the current features"
+ 
++    def test_features_dicts_are_synced(self):
++        def assert_features_dicts_are_synced(features: Features):
++            assert (
++                hasattr(features, "_column_requires_decoding")
++                and features.keys() == features._column_requires_decoding.keys()
++            )
++
++        features = Features({"foo": Sequence({"bar": {"my_value": Value("int32")}})})
++        assert_features_dicts_are_synced(features)
++        features["barfoo"] = Image()
++        assert_features_dicts_are_synced(features)
++        del features["barfoo"]
++        assert_features_dicts_are_synced(features)
++        features.update({"foobar": Value("string")})
++        assert_features_dicts_are_synced(features)
++        features.pop("foobar")
++        assert_features_dicts_are_synced(features)
++        features.popitem()
++        assert_features_dicts_are_synced(features)
++        features.setdefault("xyz", Value("bool"))
++        assert_features_dicts_are_synced(features)
++        features.clear()
++        assert_features_dicts_are_synced(features)
++
+ 
+ def test_classlabel_init(tmp_path_factory):
+     names = ["negative", "positive"]

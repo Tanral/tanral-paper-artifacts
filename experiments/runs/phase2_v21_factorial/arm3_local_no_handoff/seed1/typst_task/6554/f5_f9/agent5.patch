@@ -1,0 +1,122 @@
+diff --git a/crates/typst/src/foundations/str.rs b/crates/typst/src/foundations/str.rs
+index d90b6f206..9e92a7032 100644
+--- a/crates/typst/src/foundations/str.rs
++++ b/crates/typst/src/foundations/str.rs
+@@ -179,23 +179,60 @@ impl Str {
+     /// Extracts the first grapheme cluster of the string.
+     /// Fails with an error if the string is empty.
+     #[func]
+-    pub fn first(&self) -> StrResult<Str> {
+-        self.0
+-            .graphemes(true)
+-            .next()
+-            .map(Into::into)
+-            .ok_or_else(string_is_empty)
++    pub fn first(
++        &self,
++        /// The number of characters to extract. If omitted, returns a single
++        /// string. If specified, returns an array of strings.
++        #[named]
++        count: Option<usize>,
++    ) -> StrResult<Value> {
++        let mut graphemes = self.0.graphemes(true);
++        match count {
++            Some(count) => {
++                let chars: Array =
++                    graphemes.by_ref().take(count).map(|s| Value::Str(s.into())).collect();
++                if chars.len() < count {
++                    return Err(string_is_too_short());
++                }
++                Ok(chars.into_value())
++            }
++            None => graphemes
++                .next()
++                .map(|s| Value::Str(s.into()))
++                .ok_or_else(string_is_empty),
++        }
+     }
+ 
+     /// Extracts the last grapheme cluster of the string.
+     /// Fails with an error if the string is empty.
+     #[func]
+-    pub fn last(&self) -> StrResult<Str> {
+-        self.0
+-            .graphemes(true)
+-            .next_back()
+-            .map(Into::into)
+-            .ok_or_else(string_is_empty)
++    pub fn last(
++        &self,
++        /// The number of characters to extract. If omitted, returns a single
++        /// string. If specified, returns an array of strings.
++        #[named]
++        count: Option<usize>,
++    ) -> StrResult<Value> {
++        let mut graphemes = self.0.graphemes(true);
++        match count {
++            Some(count) => {
++                let mut chars: Vec<Value> = graphemes
++                    .by_ref()
++                    .rev()
++                    .take(count)
++                    .map(|s| Value::Str(s.into()))
++                    .collect();
++                if chars.len() < count {
++                    return Err(string_is_too_short());
++                }
++                chars.reverse();
++                Ok(chars.into_value())
++            }
++            None => graphemes
++                .next_back()
++                .map(|s| Value::Str(s.into()))
++                .ok_or_else(string_is_empty),
++        }
+     }
+ 
+     /// Extracts the first grapheme cluster after the specified index. Returns
+@@ -835,6 +872,12 @@ fn string_is_empty() -> EcoString {
+     "string is empty".into()
+ }
+ 
++/// The error message when the string is shorter than the requested count.
++#[cold]
++fn string_is_too_short() -> EcoString {
++    "string is too short".into()
++}
++
+ /// A regular expression.
+ ///
+ /// Can be used as a [show rule selector]($styling/#show-rules) and with
+diff --git a/tests/suite/foundations/str.typ b/tests/suite/foundations/str.typ
+index 56756416d..0ff7161d4 100644
+--- a/tests/suite/foundations/str.typ
++++ b/tests/suite/foundations/str.typ
+@@ -97,6 +97,27 @@
+ #test("🏳️‍🌈A🏳️‍⚧️".first(), "🏳️‍🌈")
+ #test("🏳️‍🌈A🏳️‍⚧️".last(), "🏳️‍⚧️")
+ 
++--- string-first-and-last-count ---
++// Test the `count` parameter of the `first` and `last` methods.
++#test("Hello".first(count: 3), ("H", "e", "l"))
++#test("Hello".last(count: 2), ("l", "o"))
++#test("Hello".first(count: 1), ("H",))
++#test("Hello".last(count: 1), ("o",))
++#test("Hello".first(count: 5), ("H", "e", "l", "l", "o"))
++#test("Hello".last(count: 5), ("H", "e", "l", "l", "o"))
++#test("Hello".first(count: 0), ())
++#test("Hello".last(count: 0), ())
++#test("🏳️‍🌈A🏳️‍⚧️".first(count: 2), ("🏳️‍🌈", "A"))
++#test("🏳️‍🌈A🏳️‍⚧️".last(count: 2), ("A", "🏳️‍⚧️"))
++
++--- string-first-count-too-large ---
++// Error: 2-26 string is too short
++#"Hello".first(count: 6)
++
++--- string-last-count-too-large ---
++// Error: 2-25 string is too short
++#"Hello".last(count: 6)
++
+ --- string-first-empty ---
+ // Error: 2-12 string is empty
+ #"".first()

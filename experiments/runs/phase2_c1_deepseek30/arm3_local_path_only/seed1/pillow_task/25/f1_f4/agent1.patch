@@ -1,0 +1,159 @@
+diff --git a/Tests/test_image.py b/Tests/test_image.py
+index c2e850c36..14936fb5f 100644
+--- a/Tests/test_image.py
++++ b/Tests/test_image.py
+@@ -258,6 +258,27 @@ class TestImage:
+             assert im.readonly
+             im.save(temp_file)
+ 
++    def test_readonly_save_to_different_file(self, tmp_path: Path) -> None:
++        temp_file = tmp_path / "temp.bmp"
++        shutil.copy("Tests/images/rgb32bf-rgba.bmp", temp_file)
++
++        with Image.open(temp_file) as im:
++            assert im.readonly
++            im.save(tmp_path / "temp2.bmp")
++            assert im.readonly
++
++    def test_frombuffer_save(self, tmp_path: Path) -> None:
++        # Arrange
++        im_data = bytearray([255])
++        im = Image.frombuffer("L", (1, 1), im_data)
++
++        # Act
++        im.save(tmp_path / "temp.bmp")
++
++        # Assert
++        im_data[0] = 64
++        assert im.getdata()[0] == 64
++
+     def test_dump(self, tmp_path: Path) -> None:
+         im = Image.new("L", (10, 10))
+         im._dump(str(tmp_path / "temp_L.ppm"))
+@@ -752,6 +773,57 @@ class TestImage:
+ 
+         assert not os.path.exists(temp_file)
+ 
++    def test_save_backup(self, tmp_path: Path) -> None:
++        temp_file = tmp_path / "temp.png"
++        shutil.copy("Tests/images/hopper.png", temp_file)
++        original = temp_file.read_bytes()
++
++        with Image.open(temp_file) as im:
++            im.save(temp_file, backup=True)
++
++        backup_file = tmp_path / "temp.png.bak"
++        assert backup_file.exists()
++        assert backup_file.read_bytes() == original
++        assert temp_file.read_bytes() != original
++
++    def test_save_backup_suffix(self, tmp_path: Path) -> None:
++        temp_file = tmp_path / "temp.png"
++        shutil.copy("Tests/images/hopper.png", temp_file)
++        original = temp_file.read_bytes()
++
++        with Image.open(temp_file) as im:
++            im.save(temp_file, backup=True, backup_suffix=".backup")
++
++        backup_file = tmp_path / "temp.png.backup"
++        assert backup_file.exists()
++        assert backup_file.read_bytes() == original
++        assert not (tmp_path / "temp.png.bak").exists()
++
++    def test_save_without_backup(self, tmp_path: Path) -> None:
++        temp_file = tmp_path / "temp.png"
++        shutil.copy("Tests/images/hopper.png", temp_file)
++
++        with Image.open(temp_file) as im:
++            im.save(temp_file)
++
++        assert not (tmp_path / "temp.png.bak").exists()
++
++    def test_save_backup_nonexistent_file(self, tmp_path: Path) -> None:
++        temp_file = tmp_path / "temp.png"
++
++        Image.new("RGB", (1, 1)).save(temp_file, backup=True)
++
++        assert temp_file.exists()
++        assert not (tmp_path / "temp.png.bak").exists()
++
++    def test_save_backup_file_object(self, tmp_path: Path) -> None:
++        temp_file = tmp_path / "temp.png"
++        with open(temp_file, "wb") as fp:
++            Image.new("RGB", (1, 1)).save(fp, "PNG", backup=True)
++
++        assert temp_file.exists()
++        assert not (tmp_path / "temp.png.bak").exists()
++
+     def test_load_on_nonexclusive_multiframe(self) -> None:
+         with open("Tests/images/frozenpond.mpo", "rb") as fp:
+ 
+diff --git a/src/PIL/Image.py b/src/PIL/Image.py
+index 233df592c..a3f676e2c 100644
+--- a/src/PIL/Image.py
++++ b/src/PIL/Image.py
+@@ -34,6 +34,7 @@ import logging
+ import math
+ import os
+ import re
++import shutil
+ import struct
+ import sys
+ import tempfile
+@@ -2467,7 +2468,13 @@ class Image:
+         )
+ 
+     def save(
+-        self, fp: StrOrBytesPath | IO[bytes], format: str | None = None, **params: Any
++        self,
++        fp: StrOrBytesPath | IO[bytes],
++        format: str | None = None,
++        *,
++        backup: bool = False,
++        backup_suffix: str = ".bak",
++        **params: Any,
+     ) -> None:
+         """
+         Saves this image under the given filename.  If no format is
+@@ -2490,6 +2497,10 @@ class Image:
+            format to use is determined from the filename extension.
+            If a file object was used instead of a filename, this
+            parameter should always be used.
++        :param backup: If ``True``, create a backup of an existing file
++           before it is overwritten.
++        :param backup_suffix: The suffix appended to the filename when
++           creating a backup. Defaults to ``".bak"``.
+         :param params: Extra parameters to the image writer. These can also be
+            set on the image itself through ``encoderinfo``. This is useful when
+            saving multiple images::
+@@ -2540,8 +2551,15 @@ class Image:
+                 msg = f"unknown file extension: {ext}"
+                 raise ValueError(msg) from e
+ 
++        from . import ImageFile
++
+         # may mutate self!
+-        self._ensure_mutable()
++        if isinstance(self, ImageFile.ImageFile) and os.path.abspath(
++            os.fsdecode(filename)
++        ) == os.path.abspath(os.fsdecode(self.filename)):
++            self._ensure_mutable()
++        else:
++            self.load()
+ 
+         save_all = params.pop("save_all", None)
+         self.encoderinfo = {**getattr(self, "encoderinfo", {}), **params}
+@@ -2560,6 +2578,13 @@ class Image:
+ 
+         created = False
+         if open_fp:
++            if backup and os.path.exists(filename):
++                backup_filename = filename + (
++                    backup_suffix.encode()
++                    if isinstance(filename, bytes)
++                    else backup_suffix
++                )
++                shutil.copy2(filename, backup_filename)
+             created = not os.path.exists(filename)
+             if params.get("append", False):
+                 # Open also for reading ("+"), because TIFF save_all

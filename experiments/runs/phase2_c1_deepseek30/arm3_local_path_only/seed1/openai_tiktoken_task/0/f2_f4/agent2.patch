@@ -1,0 +1,418 @@
+diff --git a/tests/test_encoding.py b/tests/test_encoding.py
+index f33cf85..1b3fd52 100644
+--- a/tests/test_encoding.py
++++ b/tests/test_encoding.py
+@@ -75,6 +75,138 @@ def test_encode_empty():
+     assert enc.encode("") == []
+ 
+ 
++# ====================
++# Chunked encoding
++# ====================
++
++# A small self-contained encoding so these tests don't need to download vocabularies.
++CHUNK_MERGEABLE_RANKS: dict[bytes, int] = {bytes([b]): b for b in range(256)}
++CHUNK_MERGEABLE_RANKS.update(
++    {
++        b"ab": 256,
++        b"abc": 257,
++        b"a ": 258,
++        b" ": 259,
++        b"\xc3\xa9": 260,  # "é"
++        b"\xe4\xb8\x96": 261,  # "世"
++        b"\xe7\x95\x8c": 262,  # "界"
++    }
++)
++CHUNK_SPECIAL_TOKENS = {"<|endoftext|>": 1000}
++
++
++def make_chunk_enc() -> tiktoken.Encoding:
++    return tiktoken.Encoding(
++        name="test_chunking",
++        pat_str=r"\S+|\s+",
++        mergeable_ranks=dict(CHUNK_MERGEABLE_RANKS),
++        special_tokens=dict(CHUNK_SPECIAL_TOKENS),
++    )
++
++
++def test_encode_chunk_size():
++    enc = make_chunk_enc()
++    text = "ab abc 世界"
++
++    chunks = enc.encode(text, chunk_size=3)
++    assert chunks == [enc.encode(text[i : i + 3]) for i in range(0, len(text), 3)]
++    assert all(isinstance(chunk, list) for chunk in chunks)
++    assert [token for chunk in chunks for token in chunk] == enc.encode(text)
++
++
++def test_encode_chunk_size_default_unchanged():
++    enc = make_chunk_enc()
++    tokens = enc.encode("ab abc")
++    assert isinstance(tokens, list)
++    assert tokens == [256, 259, 257]
++
++
++def test_encode_chunk_size_larger_than_text():
++    enc = make_chunk_enc()
++    assert enc.encode("ab abc", chunk_size=1000) == [enc.encode("ab abc")]
++
++
++def test_encode_chunk_size_empty_text():
++    enc = make_chunk_enc()
++    assert enc.encode("", chunk_size=5) == []
++
++
++def test_encode_chunk_size_invalid():
++    enc = make_chunk_enc()
++    with pytest.raises(ValueError):
++        enc.encode("ab abc", chunk_size=0)
++    with pytest.raises(ValueError):
++        enc.encode("ab abc", chunk_size=-1)
++    with pytest.raises(TypeError):
++        enc.encode("ab abc", chunk_size=2.5)
++    with pytest.raises(TypeError):
++        enc.encode("ab abc", chunk_size=True)
++
++
++def test_encode_chunk_size_special_tokens():
++    enc = make_chunk_enc()
++    text = "ab<|endoftext|>c"
++    chunks = enc.encode(text, chunk_size=15, allowed_special="all")
++    expected = [
++        enc.encode(text[i : i + 15], allowed_special="all") for i in range(0, len(text), 15)
++    ]
++    assert chunks == expected
++    assert 1000 in [token for chunk in chunks for token in chunk]
++
++    with pytest.raises(ValueError):
++        enc.encode(text, chunk_size=15)
++
++    # Chunking is purely character based, so a special token split across chunks is
++    # encoded as ordinary text rather than as a special token.
++    split_chunks = enc.encode(text, chunk_size=4, allowed_special="all")
++    assert 1000 not in [token for chunk in split_chunks for token in chunk]
++    assert enc.decode([token for chunk in split_chunks for token in chunk]) == text
++
++
++def test_encode_chunk_size_with_positions():
++    enc = make_chunk_enc()
++    text = "ab abc 世界"
++    chunks = enc.encode(text, chunk_size=3, return_positions=True)
++    text_chunks = [text[i : i + 3] for i in range(0, len(text), 3)]
++    assert chunks == [enc.encode(chunk, return_positions=True) for chunk in text_chunks]
++    for (tokens, positions), chunk in zip(chunks, text_chunks):
++        assert enc.decode(tokens) == chunk
++        assert len(tokens) == len(positions)
++        assert positions == sorted(positions)
++        assert all(0 <= p < len(chunk) for p in positions)
++
++
++@pytest.mark.parametrize("make_enc", [make_chunk_enc])
++@hypothesis.given(
++    text=st.text(alphabet="abc é世界<|endoftext|>", max_size=30),
++    chunk_size=st.integers(min_value=1, max_value=10),
++)
++@hypothesis.settings(deadline=None, max_examples=MAX_EXAMPLES)
++def test_hyp_encode_chunk_size_roundtrip(
++    make_enc: Callable[[], tiktoken.Encoding], text: str, chunk_size: int
++):
++    enc = make_enc()
++    chunks = enc.encode(text, chunk_size=chunk_size, allowed_special="all")
++    assert chunks == [
++        enc.encode(text[i : i + chunk_size], allowed_special="all")
++        for i in range(0, len(text), chunk_size)
++    ]
++    assert enc.decode([token for chunk in chunks for token in chunk]) == text
++
++
++@pytest.mark.parametrize("name", ["r50k_base", "cl100k_base"])
++def test_encode_chunk_size_real_encoding(name: str):
++    try:
++        enc = tiktoken.get_encoding(name)
++    except Exception as e:  # pragma: no cover - depends on network availability
++        pytest.skip(f"could not load {name}: {e}")
++
++    text = "Hello world, 世界! 👋 " * 5
++    chunks = enc.encode(text, chunk_size=7)
++    assert chunks == [enc.encode(text[i : i + 7]) for i in range(0, len(text), 7)]
++    assert enc.decode([token for chunk in chunks for token in chunk]) == text
++
++
+ def test_encode_bytes():
+     enc = tiktoken.get_encoding("cl100k_base")
+     assert enc._encode_bytes(b" \xec\x8b\xa4\xed") == [62085]
+diff --git a/tests/test_positions.py b/tests/test_positions.py
+new file mode 100644
+index 0000000..bca64a7
+--- /dev/null
++++ b/tests/test_positions.py
+@@ -0,0 +1,149 @@
++from typing import Callable
++
++import hypothesis
++import pytest
++from hypothesis import strategies as st
++
++import tiktoken
++
++from .test_helpers import MAX_EXAMPLES
++
++# A small self-contained encoding so these tests don't need to download vocabularies.
++# All single bytes are present (BPE requires that), plus a few merges.
++MERGEABLE_RANKS: dict[bytes, int] = {bytes([b]): b for b in range(256)}
++MERGEABLE_RANKS.update(
++    {
++        b"ab": 256,
++        b"abc": 257,
++        b"a ": 258,
++        b" ": 259,
++        b"\xc3\xa9": 260,  # "é"
++        b"\xe4\xb8\x96": 261,  # "世"
++        b"\xe7\x95\x8c": 262,  # "界"
++    }
++)
++SPECIAL_TOKENS = {"<|endoftext|>": 1000}
++
++
++def make_enc() -> tiktoken.Encoding:
++    return tiktoken.Encoding(
++        name="test_positions",
++        pat_str=r"\S+|\s+",
++        mergeable_ranks=dict(MERGEABLE_RANKS),
++        special_tokens=dict(SPECIAL_TOKENS),
++    )
++
++
++def test_encode_positions_simple():
++    enc = make_enc()
++    assert enc.encode("ab abc") == [256, 259, 257]
++    assert enc.encode("ab abc", return_positions=True) == ([256, 259, 257], [0, 2, 3])
++
++
++def test_encode_positions_default_unchanged():
++    enc = make_enc()
++    tokens = enc.encode("ab abc")
++    assert isinstance(tokens, list)
++    assert tokens == [256, 259, 257]
++
++
++def test_encode_positions_empty():
++    enc = make_enc()
++    assert enc.encode("", return_positions=True) == ([], [])
++
++
++def test_encode_positions_special_tokens():
++    enc = make_enc()
++    text = "ab<|endoftext|>c"
++    tokens, positions = enc.encode(text, allowed_special="all", return_positions=True)
++    assert tokens == [256, 1000, 99]
++    assert positions == [0, 2, 15]
++    assert [text[p] for p in positions] == ["a", "<", "c"]
++
++
++def test_encode_positions_disallowed_special_still_raises():
++    enc = make_enc()
++    with pytest.raises(ValueError):
++        enc.encode("<|endoftext|>", return_positions=True)
++
++
++def test_encode_positions_multibyte():
++    enc = make_enc()
++    # "é" is a single merged token, so it starts at character index 1.
++    assert enc.encode("aé", return_positions=True) == ([97, 260], [0, 1])
++
++    # "世界" is six bytes with no pairwise merges, so it becomes six single-byte tokens.
++    # Tokens that start in the middle of a character report the index of that character.
++    tokens, positions = enc.encode("a世界", return_positions=True)
++    assert tokens == [97, 228, 184, 150, 231, 149, 140]
++    assert positions == [0, 1, 1, 1, 2, 2, 2]
++    assert len(tokens) == len(positions)
++
++
++def test_encode_positions_surrogate_pairs():
++    enc = make_enc()
++    # Lone surrogates are replaced, so positions refer to the sanitized text.
++    tokens, positions = enc.encode("a\ud800b", return_positions=True)
++    assert tokens == [97, 239, 191, 189, 98]
++    assert positions == [0, 1, 1, 1, 2]
++
++
++def test_encode_positions_matches_decode_with_offsets():
++    enc = make_enc()
++    for text in ["ab abc", "aé", "a世界", "abc abc abc", "  ab  "]:
++        tokens, positions = enc.encode(text, return_positions=True)
++        decoded, offsets = enc.decode_with_offsets(tokens)
++        assert decoded == text
++        assert positions == offsets
++
++
++@pytest.mark.parametrize("name", ["r50k_base", "cl100k_base"])
++def test_encode_positions_real_encoding(name: str):
++    try:
++        enc = tiktoken.get_encoding(name)
++    except Exception as e:  # pragma: no cover - depends on network availability
++        pytest.skip(f"could not load {name}: {e}")
++
++    text = "Hello world, 世界! 👋"
++    tokens, positions = enc.encode(text, return_positions=True)
++    assert tokens == enc.encode(text)
++    assert len(tokens) == len(positions)
++    assert positions[0] == 0
++    assert positions == sorted(positions)
++    assert enc.decode(tokens) == text
++
++    # Positions must be consistent with the byte offsets reported by decode_with_offsets.
++    _, offsets = enc.decode_with_offsets(tokens)
++    assert positions == offsets
++
++
++@pytest.mark.parametrize("make_encoding", [make_enc])
++@hypothesis.given(data=st.data())
++@hypothesis.settings(deadline=None, max_examples=MAX_EXAMPLES)
++def test_hyp_encode_positions(make_encoding: Callable[[], tiktoken.Encoding], data):
++    enc = make_encoding()
++    alphabet = "abc é世界<|endoftext|>"
++    text = data.draw(st.text(alphabet=alphabet, max_size=30))
++
++    tokens, positions = enc.encode(text, allowed_special="all", return_positions=True)
++
++    assert tokens == enc.encode(text, allowed_special="all")
++    assert len(tokens) == len(positions)
++    assert enc.decode(tokens) == text
++    if tokens:
++        assert positions[0] == 0
++        assert positions == sorted(positions)
++        assert all(0 <= p < len(text) for p in positions)
++    else:
++        assert positions == []
++
++    # Each position points at the character containing the token's first byte.
++    char_byte_offsets = [0]
++    for char in text:
++        char_byte_offsets.append(char_byte_offsets[-1] + len(char.encode("utf-8")))
++
++    byte_offset = 0
++    for token, position in zip(tokens, positions):
++        assert char_byte_offsets[position] <= byte_offset < char_byte_offsets[position + 1]
++        byte_offset += len(enc.decode_single_token_bytes(token))
++    assert byte_offset == len(text.encode("utf-8"))
+diff --git a/tiktoken/core.py b/tiktoken/core.py
+index 6bc9736..6e46be6 100644
+--- a/tiktoken/core.py
++++ b/tiktoken/core.py
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ 
++import bisect
+ import functools
+ from concurrent.futures import ThreadPoolExecutor
+ from typing import TYPE_CHECKING, AbstractSet, Collection, Literal, NoReturn, Sequence
+@@ -82,7 +83,14 @@ class Encoding:
+         *,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+-    ) -> list[int]:
++        return_positions: bool = False,
++        chunk_size: int | None = None,
++    ) -> (
++        list[int]
++        | tuple[list[int], list[int]]
++        | list[list[int]]
++        | list[tuple[list[int], list[int]]]
++    ):
+         """Encodes a string into tokens.
+ 
+         Special tokens are artificial tokens used to unlock capabilities from a model,
+@@ -97,9 +105,14 @@ class Encoding:
+         - Setting `allowed_special` to "all" will cause this function to treat all text
+           corresponding to special tokens to be encoded as special tokens.
+ 
++        If `return_positions` is set, a tuple of the tokens and the starting character index of
++        each token in `text` is returned instead of just the tokens.
++
+         ```
+         >>> enc.encode("hello world")
+         [31373, 995]
++        >>> enc.encode("hello world", return_positions=True)
++        ([31373, 995], [0, 5])
+         >>> enc.encode("<|endoftext|>", allowed_special={"<|endoftext|>"})
+         [50256]
+         >>> enc.encode("<|endoftext|>", allowed_special="all")
+@@ -109,7 +122,31 @@ class Encoding:
+         >>> enc.encode("<|endoftext|>", disallowed_special=())
+         [27, 91, 437, 1659, 5239, 91, 29]
+         ```
++
++        If `chunk_size` is provided, the text is split into chunks of at most `chunk_size`
++        characters and a list of results is returned, one per chunk. Each chunk is encoded
++        independently, so `return_positions` positions are relative to the start of their chunk.
++
++        ```
++        >>> enc.encode("hello world", chunk_size=6)
++        [[31373, 220], [995]]
++        ```
+         """
++        if chunk_size is not None:
++            if not isinstance(chunk_size, int) or isinstance(chunk_size, bool):
++                raise TypeError(f"chunk_size must be an integer, got {type(chunk_size).__name__}")
++            if chunk_size <= 0:
++                raise ValueError(f"chunk_size must be a positive integer, got {chunk_size}")
++            return [
++                self.encode(
++                    text[i : i + chunk_size],
++                    allowed_special=allowed_special,
++                    disallowed_special=disallowed_special,
++                    return_positions=return_positions,
++                )
++                for i in range(0, len(text), chunk_size)
++            ]
++
+         if allowed_special == "all":
+             allowed_special = self.special_tokens_set
+         if disallowed_special == "all":
+@@ -121,7 +158,7 @@ class Encoding:
+                 raise_disallowed_special_token(match.group())
+ 
+         try:
+-            return self._core_bpe.encode(text, allowed_special)
++            tokens = self._core_bpe.encode(text, allowed_special)
+         except UnicodeEncodeError:
+             # BPE operates on bytes, but the regex operates on unicode. If we pass a str that is
+             # invalid UTF-8 to Rust, it will rightfully complain. Here we do a quick and dirty
+@@ -130,7 +167,11 @@ class Encoding:
+             # string, but given that this is input we want to support, maybe that's okay.
+             # Also we use errors="replace" to handle weird things like lone surrogates.
+             text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+-            return self._core_bpe.encode(text, allowed_special)
++            tokens = self._core_bpe.encode(text, allowed_special)
++
++        if return_positions:
++            return tokens, self._encode_positions(text, tokens)
++        return tokens
+ 
+     def encode_to_numpy(
+         self,
+@@ -389,6 +430,23 @@ class Encoding:
+             text_or_bytes = text_or_bytes.encode("utf-8")
+         return self._core_bpe.encode_single_piece(text_or_bytes)
+ 
++    def _encode_positions(self, text: str, tokens: Sequence[int]) -> list[int]:
++        """Returns the starting character index in `text` of each token in `tokens`.
++
++        Tokens are byte-level, so a token may start in the middle of a multi-byte character.
++        In that case the position is the index of the character containing the token's first byte.
++        """
++        char_byte_offsets = [0]
++        for char in text:
++            char_byte_offsets.append(char_byte_offsets[-1] + len(char.encode("utf-8")))
++
++        positions = []
++        byte_offset = 0
++        for token in tokens:
++            positions.append(bisect.bisect_right(char_byte_offsets, byte_offset) - 1)
++            byte_offset += len(self.decode_single_token_bytes(token))
++        return positions
++
+     def _encode_only_native_bpe(self, text: str) -> list[int]:
+         """Encodes a string into tokens, but do regex splitting in Python."""
+         _unused_pat = regex.compile(self._pat_str)

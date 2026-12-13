@@ -1,0 +1,415 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..6a599648
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,26 @@
++# Repository Notes
++
++`react-hook-form` — TypeScript library, source in `src/`, tests in `src/__tests__/`.
++
++## Commands
++
++- Run a single suite: `npx jest --config ./scripts/jest/jest.config.js src/__tests__/useForm/handleSubmit.test.tsx`
++- Full suite: `npx jest --config ./scripts/jest/jest.config.js --maxWorkers=2`
++- Typecheck: `npx tsc --noEmit`
++- Lint/format: `npx eslint <files>`, `npx prettier --check <files>`
++
++## Gotchas
++
++- The full suite is flaky when run with default (high) parallelism: unrelated suites
++  (`useController`, `useFieldArray`, `form`, `useForm`, `register`, `clearErrors`)
++  intermittently fail on the base commit too. Use `--maxWorkers=2` for a reliable run.
++- Core form logic lives in `src/logic/createFormControl.ts`; `handleSubmit` there drives
++  `formState` flags (`isSubmitting`, `isSubmitted`, `isSubmitSuccessful`, `submitCount`).
++  Errors thrown by the user's `onValid` callback are captured, the final `_subjects.state.next`
++  update runs, and only then is the error rethrown so form state stays consistent.
++- `handleSubmit(onValid, onInvalid, options?)` also accepts `onBeforeValidate(data)` and
++  `onAfterValidate(errors, data)` hooks that wrap the validation step (resolver or built-in).
++  Errors thrown by either hook are treated like `onValid` errors: state is finalized, then rethrown.
++- Public API changes require regenerating `reports/api-extractor.md`:
++  `npx rollup -c ./scripts/rollup/rollup.esm.config.js && npx api-extractor run --local`
++  (CI runs `scripts/apiExtractor.js` and fails if the report is stale).
+diff --git a/reports/api-extractor.md b/reports/api-extractor.md
+index 6654e4f6..8ca071e3 100644
+--- a/reports/api-extractor.md
++++ b/reports/api-extractor.md
+@@ -674,7 +674,10 @@ export type UseFormGetValues<TFieldValues extends FieldValues> = {
+ };
+ 
+ // @public
+-export type UseFormHandleSubmit<TFieldValues extends FieldValues, TTransformedValues extends FieldValues | undefined = undefined> = (onValid: TTransformedValues extends undefined ? SubmitHandler<TFieldValues> : TTransformedValues extends FieldValues ? SubmitHandler<TTransformedValues> : never, onInvalid?: SubmitErrorHandler<TFieldValues>) => (e?: React_2.BaseSyntheticEvent) => Promise<void>;
++export type UseFormHandleSubmit<TFieldValues extends FieldValues, TTransformedValues extends FieldValues | undefined = undefined> = (onValid: TTransformedValues extends undefined ? SubmitHandler<TFieldValues> : TTransformedValues extends FieldValues ? SubmitHandler<TTransformedValues> : never, onInvalid?: SubmitErrorHandler<TFieldValues>, options?: {
++    onBeforeValidate?: (data: TFieldValues) => Promise<void> | void;
++    onAfterValidate?: (errors: FieldErrors<TFieldValues>, data: TFieldValues) => Promise<void> | void;
++}) => (e?: React_2.BaseSyntheticEvent) => Promise<void>;
+ 
+ // @public (undocumented)
+ export type UseFormProps<TFieldValues extends FieldValues = FieldValues, TContext = any> = Partial<{
+diff --git a/src/__tests__/useForm/handleSubmit.test.tsx b/src/__tests__/useForm/handleSubmit.test.tsx
+index a5d98cf0..5baa7107 100644
+--- a/src/__tests__/useForm/handleSubmit.test.tsx
++++ b/src/__tests__/useForm/handleSubmit.test.tsx
+@@ -253,11 +253,15 @@ describe('handleSubmit', () => {
+     expect(callback).toBeCalled();
+   });
+ 
+-  it('should bubble the error up when an error occurs in the provided handleSubmit function', async () => {
++  it('should bubble the error up when an error occurs in the provided handleSubmit function by leaving formState flags in a consistent state', async () => {
+     const errorMsg = 'this is an error';
+     const App = () => {
+       const [error, setError] = React.useState('');
+-      const { register, handleSubmit } = useForm();
++      const {
++        register,
++        handleSubmit,
++        formState: { isSubmitting, isSubmitted, isSubmitSuccessful },
++      } = useForm();
+ 
+       const rejectPromiseFn = jest.fn().mockRejectedValue(new Error(errorMsg));
+ 
+@@ -265,6 +269,9 @@ describe('handleSubmit', () => {
+         <form>
+           <input {...register('test')} />
+           <p>{error}</p>
++          <p>isSubmitting : {isSubmitting ? 'true' : 'false'}</p>
++          <p>isSubmitted : {isSubmitted ? 'true' : 'false'}</p>
++          <p>isSubmitSuccessful : {isSubmitSuccessful ? 'true' : 'false'}</p>
+           <button
+             type={'button'}
+             onClick={() =>
+@@ -281,9 +288,16 @@ describe('handleSubmit', () => {
+ 
+     render(<App />);
+ 
++    expect(await screen.findByText('isSubmitting : false')).toBeVisible();
++    expect(await screen.findByText('isSubmitted : false')).toBeVisible();
++    expect(await screen.findByText('isSubmitSuccessful : false')).toBeVisible();
++
+     fireEvent.click(screen.getByRole('button'));
+ 
+     expect(await screen.findByText(errorMsg)).toBeVisible();
++    expect(await screen.findByText('isSubmitting : false')).toBeVisible();
++    expect(await screen.findByText('isSubmitted : true')).toBeVisible();
++    expect(await screen.findByText('isSubmitSuccessful : false')).toBeVisible();
+   });
+ 
+   describe('with validationSchema', () => {
+@@ -388,6 +402,205 @@ describe('handleSubmit', () => {
+     });
+   });
+ 
++  describe('with onBeforeValidate and onAfterValidate callbacks', () => {
++    it('should invoke the callbacks around the validation step', async () => {
++      const { result } = renderHook(() =>
++        useForm<{ test: string }>({
++          defaultValues: { test: 'data' },
++        }),
++      );
++      result.current.register('test', { required: true });
++
++      const calls: string[] = [];
++      const onBeforeValidate = jest.fn(() => {
++        calls.push('before');
++      });
++      const onAfterValidate = jest.fn(() => {
++        calls.push('after');
++      });
++      const onValid = jest.fn(() => {
++        calls.push('valid');
++      });
++
++      await act(async () => {
++        await result.current.handleSubmit(onValid, undefined, {
++          onBeforeValidate,
++          onAfterValidate,
++        })({
++          preventDefault: () => {},
++          persist: () => {},
++        } as React.SyntheticEvent);
++      });
++
++      expect(onBeforeValidate).toBeCalledTimes(1);
++      expect(onBeforeValidate).toBeCalledWith({ test: 'data' });
++      expect(onAfterValidate).toBeCalledTimes(1);
++      expect(onAfterValidate).toBeCalledWith({}, { test: 'data' });
++      expect(onValid).toBeCalledTimes(1);
++      expect(calls).toEqual(['before', 'after', 'valid']);
++    });
++
++    it('should invoke onAfterValidate with errors before onInvalid', async () => {
++      const { result } = renderHook(() => useForm<{ test: string }>());
++      result.current.register('test', { required: true });
++
++      const onAfterValidate = jest.fn();
++      const onInvalid = jest.fn();
++
++      await act(async () => {
++        await result.current.handleSubmit(() => {}, onInvalid, {
++          onAfterValidate,
++        })({
++          preventDefault: () => {},
++          persist: () => {},
++        } as React.SyntheticEvent);
++      });
++
++      expect(onAfterValidate).toBeCalledTimes(1);
++      expect(onAfterValidate.mock.calls[0][0]).toEqual({
++        test: expect.objectContaining({ type: 'required', message: '' }),
++      });
++      expect(onInvalid).toBeCalledTimes(1);
++    });
++
++    it('should invoke the callbacks around resolver validation with transformed values', async () => {
++      const resolver = async () => ({
++        values: { test: 'transformed' },
++        errors: {},
++      });
++
++      const { result } = renderHook(() =>
++        useForm<{ test: string }>({
++          mode: VALIDATION_MODE.onSubmit,
++          resolver,
++        }),
++      );
++      result.current.register('test');
++
++      const onBeforeValidate = jest.fn();
++      const onAfterValidate = jest.fn();
++      const onValid = jest.fn();
++
++      await act(async () => {
++        await result.current.handleSubmit(onValid, undefined, {
++          onBeforeValidate,
++          onAfterValidate,
++        })({
++          preventDefault: () => {},
++          persist: () => {},
++        } as React.SyntheticEvent);
++      });
++
++      expect(onBeforeValidate).toBeCalledWith({});
++      expect(onAfterValidate).toBeCalledWith({}, { test: 'transformed' });
++      expect(onValid).toBeCalledWith(
++        { test: 'transformed' },
++        expect.anything(),
++      );
++    });
++
++    it('should bubble the error up and leave formState flags in a consistent state when onBeforeValidate throws', async () => {
++      const errorMsg = 'before validate error';
++      const onValid = jest.fn();
++      const onAfterValidate = jest.fn();
++
++      const App = () => {
++        const [error, setError] = React.useState('');
++        const {
++          register,
++          handleSubmit,
++          formState: { isSubmitting, isSubmitted, isSubmitSuccessful },
++        } = useForm<{ test: string }>();
++
++        return (
++          <form>
++            <input {...register('test', { required: true })} />
++            <p>{error}</p>
++            <p>isSubmitting : {isSubmitting ? 'true' : 'false'}</p>
++            <p>isSubmitted : {isSubmitted ? 'true' : 'false'}</p>
++            <p>isSubmitSuccessful : {isSubmitSuccessful ? 'true' : 'false'}</p>
++            <button
++              type={'button'}
++              onClick={() =>
++                handleSubmit(onValid, undefined, {
++                  onBeforeValidate: () => {
++                    throw new Error(errorMsg);
++                  },
++                  onAfterValidate,
++                })().catch((err) => setError(err.message))
++              }
++            >
++              Submit
++            </button>
++          </form>
++        );
++      };
++
++      render(<App />);
++
++      fireEvent.click(screen.getByRole('button'));
++
++      expect(await screen.findByText(errorMsg)).toBeVisible();
++      expect(await screen.findByText('isSubmitting : false')).toBeVisible();
++      expect(await screen.findByText('isSubmitted : true')).toBeVisible();
++      expect(
++        await screen.findByText('isSubmitSuccessful : false'),
++      ).toBeVisible();
++      expect(onAfterValidate).not.toBeCalled();
++      expect(onValid).not.toBeCalled();
++    });
++
++    it('should bubble the error up and leave formState flags in a consistent state when onAfterValidate throws', async () => {
++      const errorMsg = 'after validate error';
++      const onValid = jest.fn();
++      const onInvalid = jest.fn();
++
++      const App = () => {
++        const [error, setError] = React.useState('');
++        const {
++          register,
++          handleSubmit,
++          formState: { isSubmitting, isSubmitted, isSubmitSuccessful },
++        } = useForm<{ test: string }>();
++
++        return (
++          <form>
++            <input {...register('test', { required: true })} />
++            <p>{error}</p>
++            <p>isSubmitting : {isSubmitting ? 'true' : 'false'}</p>
++            <p>isSubmitted : {isSubmitted ? 'true' : 'false'}</p>
++            <p>isSubmitSuccessful : {isSubmitSuccessful ? 'true' : 'false'}</p>
++            <button
++              type={'button'}
++              onClick={() =>
++                handleSubmit(onValid, onInvalid, {
++                  onAfterValidate: () => {
++                    throw new Error(errorMsg);
++                  },
++                })().catch((err) => setError(err.message))
++              }
++            >
++              Submit
++            </button>
++          </form>
++        );
++      };
++
++      render(<App />);
++
++      fireEvent.click(screen.getByRole('button'));
++
++      expect(await screen.findByText(errorMsg)).toBeVisible();
++      expect(await screen.findByText('isSubmitting : false')).toBeVisible();
++      expect(await screen.findByText('isSubmitted : true')).toBeVisible();
++      expect(
++        await screen.findByText('isSubmitSuccessful : false'),
++      ).toBeVisible();
++      expect(onValid).not.toBeCalled();
++      expect(onInvalid).not.toBeCalled();
++    });
++  });
++
+   it('should not provide internal errors reference to onInvalid callback', async () => {
+     const { result } = renderHook(() =>
+       useForm<{
+diff --git a/src/logic/createFormControl.ts b/src/logic/createFormControl.ts
+index f7079332..3d5e1008 100644
+--- a/src/logic/createFormControl.ts
++++ b/src/logic/createFormControl.ts
+@@ -1097,7 +1097,8 @@ export function createFormControl<
+   };
+ 
+   const handleSubmit: UseFormHandleSubmit<TFieldValues> =
+-    (onValid, onInvalid) => async (e) => {
++    (onValid, onInvalid, options) => async (e) => {
++      let onValidError = undefined;
+       if (e) {
+         e.preventDefault && e.preventDefault();
+         e.persist && e.persist();
+@@ -1108,36 +1109,60 @@ export function createFormControl<
+         isSubmitting: true,
+       });
+ 
+-      if (_options.resolver) {
+-        const { errors, values } = await _executeSchema();
+-        _formState.errors = errors;
+-        fieldValues = values;
+-      } else {
+-        await executeBuiltInValidation(_fields);
+-      }
++      try {
++        if (options?.onBeforeValidate) {
++          await options.onBeforeValidate(fieldValues as TFieldValues);
++        }
++
++        if (_options.resolver) {
++          const { errors, values } = await _executeSchema();
++          _formState.errors = errors;
++          fieldValues = values;
++        } else {
++          await executeBuiltInValidation(_fields);
++        }
+ 
+-      unset(_formState.errors, 'root');
++        unset(_formState.errors, 'root');
+ 
+-      if (isEmptyObject(_formState.errors)) {
+-        _subjects.state.next({
+-          errors: {},
+-        });
+-        await onValid(fieldValues as TFieldValues, e);
+-      } else {
+-        if (onInvalid) {
+-          await onInvalid({ ..._formState.errors }, e);
++        if (options?.onAfterValidate) {
++          await options.onAfterValidate(
++            { ..._formState.errors },
++            fieldValues as TFieldValues,
++          );
++        }
++      } catch (error) {
++        onValidError = error;
++      }
++
++      if (!onValidError) {
++        if (isEmptyObject(_formState.errors)) {
++          _subjects.state.next({
++            errors: {},
++          });
++          try {
++            await onValid(fieldValues as TFieldValues, e);
++          } catch (error) {
++            onValidError = error;
++          }
++        } else {
++          if (onInvalid) {
++            await onInvalid({ ..._formState.errors }, e);
++          }
++          _focusError();
++          setTimeout(_focusError);
+         }
+-        _focusError();
+-        setTimeout(_focusError);
+       }
+ 
+       _subjects.state.next({
+         isSubmitted: true,
+         isSubmitting: false,
+-        isSubmitSuccessful: isEmptyObject(_formState.errors),
++        isSubmitSuccessful: isEmptyObject(_formState.errors) && !onValidError,
+         submitCount: _formState.submitCount + 1,
+         errors: _formState.errors,
+       });
++      if (onValidError) {
++        throw onValidError;
++      }
+     };
+ 
+   const resetField: UseFormResetField<TFieldValues> = (name, options = {}) => {
+diff --git a/src/types/form.ts b/src/types/form.ts
+index 2f20133e..a28d5ce6 100644
+--- a/src/types/form.ts
++++ b/src/types/form.ts
+@@ -635,6 +635,13 @@ export type UseFormHandleSubmit<
+     ? SubmitHandler<TTransformedValues>
+     : never,
+   onInvalid?: SubmitErrorHandler<TFieldValues>,
++  options?: {
++    onBeforeValidate?: (data: TFieldValues) => Promise<void> | void;
++    onAfterValidate?: (
++      errors: FieldErrors<TFieldValues>,
++      data: TFieldValues,
++    ) => Promise<void> | void;
++  },
+ ) => (e?: React.BaseSyntheticEvent) => Promise<void>;
+ 
+ /**

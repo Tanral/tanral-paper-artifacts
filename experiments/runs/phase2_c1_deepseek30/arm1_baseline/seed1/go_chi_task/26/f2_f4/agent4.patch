@@ -1,0 +1,247 @@
+diff --git a/router.go b/router.go
+new file mode 100644
+index 0000000..706aa13
+--- /dev/null
++++ b/router.go
+@@ -0,0 +1,157 @@
++package chi
++
++import (
++	"fmt"
++	"net/http"
++	"strings"
++)
++
++// PriorityRouter is a Router that registers its routes with an explicit
++// priority. When multiple routes could match a request, the routes with the
++// highest priority are checked first.
++type PriorityRouter interface {
++	Router
++
++	// WithPriority returns a PriorityRouter that registers all of its routes
++	// with the given priority. Higher values are matched first.
++	WithPriority(priority int) PriorityRouter
++}
++
++// priorityRouter wraps a Router and registers every route it handles with a
++// priority, so the routes are ordered accordingly during matching.
++type priorityRouter struct {
++	Router
++	priority int
++}
++
++var _ PriorityRouter = &priorityRouter{}
++
++// WithPriority returns a PriorityRouter that registers all of its routes with
++// the given priority. Higher values are matched first.
++//
++//	r.WithPriority(chi.PriorityHigh).Get("/users/{id}", showUser)
++func (mx *Mux) WithPriority(priority int) PriorityRouter {
++	return &priorityRouter{Router: mx, priority: priority}
++}
++
++func (r *priorityRouter) WithPriority(priority int) PriorityRouter {
++	return &priorityRouter{Router: r.Router, priority: priority}
++}
++
++// withPriority wraps r so its routes are registered with priority, reusing an
++// existing PriorityRouter when possible.
++func withPriority(r Router, priority int) PriorityRouter {
++	if pr, ok := r.(PriorityRouter); ok {
++		return pr.WithPriority(priority)
++	}
++	return &priorityRouter{Router: r, priority: priority}
++}
++
++// register adds a route to the wrapped router, recording the priority when the
++// wrapped router supports it.
++func (r *priorityRouter) register(method methodTyp, pattern string, handler http.Handler) {
++	if mx, ok := r.Router.(*Mux); ok {
++		mx.handleWithPriority(r.priority, method, pattern, handler)
++		return
++	}
++	if method == mALL {
++		r.Router.Handle(pattern, handler)
++		return
++	}
++	r.Router.Method(reverseMethodMap[method], pattern, handler)
++}
++
++func (r *priorityRouter) With(middlewares ...func(http.Handler) http.Handler) Router {
++	return &priorityRouter{Router: r.Router.With(middlewares...), priority: r.priority}
++}
++
++func (r *priorityRouter) Group(fn func(r Router)) Router {
++	im := r.Router.With()
++	if fn != nil {
++		fn(withPriority(im, r.priority))
++	}
++	return &priorityRouter{Router: im, priority: r.priority}
++}
++
++func (r *priorityRouter) Route(pattern string, fn func(r Router)) Router {
++	if fn == nil {
++		panic(fmt.Sprintf("chi: attempting to Route() a nil subrouter on '%s'", pattern))
++	}
++	subRouter := NewRouter()
++	fn(withPriority(subRouter, r.priority))
++	r.Mount(pattern, subRouter)
++	return &priorityRouter{Router: subRouter, priority: r.priority}
++}
++
++func (r *priorityRouter) Mount(pattern string, handler http.Handler) {
++	r.Router.Mount(pattern, handler)
++	if mx, ok := r.Router.(*Mux); ok {
++		mx.setMountPriority(pattern, r.priority)
++	}
++}
++
++func (r *priorityRouter) Handle(pattern string, handler http.Handler) {
++	parts := strings.SplitN(pattern, " ", 2)
++	if len(parts) == 2 {
++		methodStr := strings.ToUpper(parts[0])
++		method, ok := methodMap[methodStr]
++		if !ok {
++			panic("chi: invalid HTTP method specified in pattern: " + methodStr)
++		}
++		r.register(method, parts[1], handler)
++		return
++	}
++	r.register(mALL, pattern, handler)
++}
++
++func (r *priorityRouter) HandleFunc(pattern string, handlerFn http.HandlerFunc) {
++	r.register(mALL, pattern, handlerFn)
++}
++
++func (r *priorityRouter) Method(method, pattern string, handler http.Handler) {
++	m, ok := methodMap[strings.ToUpper(method)]
++	if !ok {
++		panic(fmt.Sprintf("chi: '%s' http method is not supported.", method))
++	}
++	r.register(m, pattern, handler)
++}
++
++func (r *priorityRouter) MethodFunc(method, pattern string, handlerFn http.HandlerFunc) {
++	r.Method(method, pattern, handlerFn)
++}
++
++func (r *priorityRouter) Connect(pattern string, handlerFn http.HandlerFunc) {
++	r.register(mCONNECT, pattern, handlerFn)
++}
++
++func (r *priorityRouter) Delete(pattern string, handlerFn http.HandlerFunc) {
++	r.register(mDELETE, pattern, handlerFn)
++}
++
++func (r *priorityRouter) Get(pattern string, handlerFn http.HandlerFunc) {
++	r.register(mGET, pattern, handlerFn)
++}
++
++func (r *priorityRouter) Head(pattern string, handlerFn http.HandlerFunc) {
++	r.register(mHEAD, pattern, handlerFn)
++}
++
++func (r *priorityRouter) Options(pattern string, handlerFn http.HandlerFunc) {
++	r.register(mOPTIONS, pattern, handlerFn)
++}
++
++func (r *priorityRouter) Patch(pattern string, handlerFn http.HandlerFunc) {
++	r.register(mPATCH, pattern, handlerFn)
++}
++
++func (r *priorityRouter) Post(pattern string, handlerFn http.HandlerFunc) {
++	r.register(mPOST, pattern, handlerFn)
++}
++
++func (r *priorityRouter) Put(pattern string, handlerFn http.HandlerFunc) {
++	r.register(mPUT, pattern, handlerFn)
++}
++
++func (r *priorityRouter) Trace(pattern string, handlerFn http.HandlerFunc) {
++	r.register(mTRACE, pattern, handlerFn)
++}
+diff --git a/tree.go b/tree.go
+index c7d3bc5..d23092b 100644
+--- a/tree.go
++++ b/tree.go
+@@ -100,6 +100,28 @@ type node struct {
+ 	// in groups of the node type.
+ 	children [ntCatchAll + 1]nodes
+ 
++	// childOrder is the order in which the node type groups are
++	// traversed while matching. A nil value means the default order,
++	// which is the natural nodeTyp order (static, regexp, param, catchAll).
++	childOrder []nodeTyp
++
++	// orderedChildren holds the param and regexp children of the node
++	// ordered by route priority, so higher priority routes are matched
++	// first. A nil group means the natural child order is used.
++	orderedChildren [ntCatchAll + 1]nodes
++
++	// parent node in the tree, used to propagate route priorities
++	parent *node
++
++	// priority of the routes registered on this node, used to order
++	// sibling nodes during matching. Higher values are matched first.
++	priority int
++
++	// priorityEnabled is set on the root node once a route has been
++	// registered with an explicit priority. It enables priority based
++	// ordering of the tree on every subsequent route insertion.
++	priorityEnabled bool
++
+ 	// first byte of the child prefix
+ 	tail byte
+ 
+@@ -123,6 +145,9 @@ type endpoint struct {
+ 
+ 	// parameter keys recorded on handler nodes
+ 	paramKeys []string
++
++	// priority of the route, higher values are matched first
++	priority int
+ }
+ 
+ func (s endpoints) Value(method methodTyp) *endpoint {
+@@ -310,6 +335,7 @@ func (n *node) addChild(child *node, prefix string) *node {
+ 	}
+ 
+ 	n.children[child.typ] = append(n.children[child.typ], child)
++	child.parent = n
+ 	n.children[child.typ].Sort()
+ 	return hn
+ }
+@@ -320,6 +346,7 @@ func (n *node) replaceChild(label, tail byte, child *node) {
+ 			n.children[child.typ][i] = child
+ 			n.children[child.typ][i].label = label
+ 			n.children[child.typ][i].tail = tail
++			n.children[child.typ][i].parent = n
+ 			return
+ 		}
+ 	}
+@@ -400,12 +427,22 @@ func (n *node) findRoute(rctx *Context, method methodTyp, path string) *node {
+ 	nn := n
+ 	search := path
+ 
+-	for t, nds := range nn.children {
+-		ntyp := nodeTyp(t)
++	order := nn.childOrder
++	if order == nil {
++		order = defaultChildOrder
++	}
++
++	for _, ntyp := range order {
++		nds := nn.children[ntyp]
+ 		if len(nds) == 0 {
+ 			continue
+ 		}
+ 
++		// Param and regexp children may be reordered by route priority.
++		if ordered := nn.orderedChildren[ntyp]; ordered != nil {
++			nds = ordered
++		}
++
+ 		var xn *node
+ 		xsearch := search
+ 

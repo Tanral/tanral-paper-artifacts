@@ -1,0 +1,427 @@
+diff --git a/CHANGES.rst b/CHANGES.rst
+index 2db769f..62b9853 100644
+--- a/CHANGES.rst
++++ b/CHANGES.rst
+@@ -5,6 +5,11 @@ Version 8.2.0
+ 
+ Unreleased
+ 
++-   Add ``escape_shell`` parameter to ``edit()`` to quote filenames and editor
++    arguments with :func:`shlex.quote` before passing them to the shell,
++    preventing command injection from untrusted values.
++-   Add ``editor_args`` parameter to ``edit()`` to pass custom command line
++    arguments to the editor. :issue:`2790`
+ -   Drop support for Python 3.7. :pr:`2588`
+ -   Use modern packaging metadata with ``pyproject.toml`` instead of ``setup.cfg``.
+     :pr:`326`
+@@ -62,6 +67,8 @@ Unreleased
+ -   Contexts created during shell completion are closed properly, fixing
+     ``ResourceWarning``s when using ``click.File``. :issue:`2644` :pr:`2800`
+     :pr:`2767`
++-   ``click.edit()`` accepts an iterable of filenames for the ``filename``
++    parameter, opening all of them in the editor at once. :issue:`2757`
+ 
+ 
+ Version 8.1.8
+diff --git a/docs/utils.rst b/docs/utils.rst
+index 995c171..b9789b2 100644
+--- a/docs/utils.rst
++++ b/docs/utils.rst
+@@ -217,6 +217,25 @@ Example usage::
+     import click
+     click.edit(filename='/etc/passwd')
+ 
++Additional command line arguments can be passed to the editor with the
++``editor_args`` parameter.  This is useful for editor specific features, such
++as opening a file at a specific line or enabling a particular mode.
++
++Example usage::
++
++    import click
++    click.edit(filename='code.py', editor='vim', editor_args=['-n', '+10'])
++
++If the filename or the editor configuration comes from an untrusted source,
++pass ``escape_shell=True`` to quote them with :func:`shlex.quote` before they
++are passed to the shell. This prevents shell metacharacters such as ``;``,
++``|`` or ``$()`` from being interpreted as commands.
++
++Example usage::
++
++    import click
++    click.edit(filename=user_provided_path, escape_shell=True)
++
+ 
+ Launching Applications
+ ----------------------
+diff --git a/src/click/_termui_impl.py b/src/click/_termui_impl.py
+index 7b97bfb..3833f52 100644
+--- a/src/click/_termui_impl.py
++++ b/src/click/_termui_impl.py
+@@ -485,11 +485,15 @@ class Editor:
+         env: cabc.Mapping[str, str] | None = None,
+         require_save: bool = True,
+         extension: str = ".txt",
++        editor_args: list[str] | None = None,
++        escape_shell: bool = False,
+     ) -> None:
+         self.editor = editor
+         self.env = env
+         self.require_save = require_save
+         self.extension = extension
++        self.editor_args = editor_args
++        self.escape_shell = escape_shell
+ 
+     def get_editor(self) -> str:
+         if self.editor is not None:
+@@ -505,7 +509,41 @@ class Editor:
+                 return editor
+         return "vi"
+ 
+-    def edit_file(self, filename: str) -> None:
++    def _quote_filename(self, filename: str) -> str:
++        """Quote a filename for the shell command. When ``escape_shell`` is
++        enabled, :func:`shlex.quote` is used so that shell metacharacters are
++        treated literally. Otherwise the legacy ``repr`` based quoting is kept
++        for backwards compatibility.
++        """
++        if self.escape_shell:
++            import shlex
++
++            return shlex.quote(filename)
++
++        return f"{filename!r}"
++
++    def _quote_editor(self, editor: str) -> str:
++        """Quote the editor command for the shell.
++
++        A path to an existing executable is quoted as a whole so that paths
++        containing spaces keep working. Otherwise the command is split into
++        words and each word is quoted, so that an editor such as
++        ``sed -i~ 's/$/Test/'`` keeps working.
++        """
++        import shlex
++
++        if os.path.exists(editor):
++            return shlex.quote(editor)
++
++        try:
++            words = shlex.split(editor)
++        except ValueError:
++            return shlex.quote(editor)
++
++        return " ".join(shlex.quote(word) for word in words)
++
++    def edit_files(self, filenames: cabc.Iterable[str]) -> None:
++        import shlex
+         import subprocess
+ 
+         editor = self.get_editor()
+@@ -515,8 +553,23 @@ class Editor:
+             environ = os.environ.copy()
+             environ.update(self.env)
+ 
++        if self.escape_shell:
++            editor = self._quote_editor(editor)
++
++        if self.editor_args:
++            args = " ".join(shlex.quote(arg) for arg in self.editor_args)
++            editor = f"{editor} {args}"
++
++        quoted_filenames = " ".join(
++            self._quote_filename(filename) for filename in filenames
++        )
++
+         try:
+-            c = subprocess.Popen(f'{editor} "{filename}"', env=environ, shell=True)
++            c = subprocess.Popen(
++                f"{editor} {quoted_filenames}",
++                env=environ,
++                shell=True,
++            )
+             exit_code = c.wait()
+             if exit_code != 0:
+                 raise ClickException(
+@@ -559,7 +612,7 @@ class Editor:
+             # recorded, so get the new recorded value.
+             timestamp = os.path.getmtime(name)
+ 
+-            self.edit_file(name)
++            self.edit_files([name])
+ 
+             if self.require_save and os.path.getmtime(name) == timestamp:
+                 return None
+diff --git a/src/click/termui.py b/src/click/termui.py
+index e14e670..4fe15eb 100644
+--- a/src/click/termui.py
++++ b/src/click/termui.py
+@@ -643,14 +643,55 @@ def secho(
+     return echo(message, file=file, nl=nl, err=err, color=color)
+ 
+ 
++@t.overload
+ def edit(
+-    text: t.AnyStr | None = None,
++    text: None = None,
+     editor: str | None = None,
+     env: cabc.Mapping[str, str] | None = None,
+     require_save: bool = True,
+     extension: str = ".txt",
+-    filename: str | None = None,
+-) -> t.AnyStr | None:
++    filename: str | cabc.Iterable[str] | None = None,
++    editor_args: list[str] | None = None,
++    escape_shell: bool = False,
++) -> None: ...
++
++
++@t.overload
++def edit(
++    text: str,
++    editor: str | None = None,
++    env: cabc.Mapping[str, str] | None = None,
++    require_save: bool = True,
++    extension: str = ".txt",
++    filename: None = None,
++    editor_args: list[str] | None = None,
++    escape_shell: bool = False,
++) -> str: ...
++
++
++@t.overload
++def edit(
++    text: bytes,
++    editor: str | None = None,
++    env: cabc.Mapping[str, str] | None = None,
++    require_save: bool = True,
++    extension: str = ".txt",
++    filename: None = None,
++    editor_args: list[str] | None = None,
++    escape_shell: bool = False,
++) -> bytes: ...
++
++
++def edit(
++    text: str | bytes | None = None,
++    editor: str | None = None,
++    env: cabc.Mapping[str, str] | None = None,
++    require_save: bool = True,
++    extension: str = ".txt",
++    filename: str | cabc.Iterable[str] | None = None,
++    editor_args: list[str] | None = None,
++    escape_shell: bool = False,
++) -> str | bytes | None:
+     r"""Edits the given text in the defined editor.  If an editor is given
+     (should be the full path to the executable but the regular operating
+     system search path is used for finding the executable) it overrides
+@@ -676,16 +717,48 @@ def edit(
+                       highlighting.
+     :param filename: if provided it will edit this file instead of the
+                      provided text contents.  It will not use a temporary
+-                     file as an indirection in that case.
++                     file as an indirection in that case. If multiple
++                     filenames are provided, they are passed to the editor
++                     as separate arguments.
++    :param editor_args: if provided, the given arguments are passed to the
++                        editor command before the filename.  This can be used
++                        to enable editor specific features, such as opening a
++                        file at a specific line.
++    :param escape_shell: if this is true, the filename and the editor command
++                         are quoted with :func:`shlex.quote` before being
++                         passed to the shell.  This prevents shell
++                         metacharacters in user provided values from being
++                         interpreted as commands.  Defaults to ``False`` for
++                         backwards compatibility.
++
++    .. versionchanged:: 8.2
++        An iterable of filenames can be passed to ``filename`` to edit
++        multiple files at once.
++
++    .. versionchanged:: 8.2
++        Added the ``editor_args`` parameter.
++
++    .. versionchanged:: 8.2
++        Added the ``escape_shell`` parameter.
+     """
+     from ._termui_impl import Editor
+ 
+-    ed = Editor(editor=editor, env=env, require_save=require_save, extension=extension)
++    ed = Editor(
++        editor=editor,
++        env=env,
++        require_save=require_save,
++        extension=extension,
++        editor_args=editor_args,
++        escape_shell=escape_shell,
++    )
+ 
+     if filename is None:
+         return ed.edit(text)
+ 
+-    ed.edit_file(filename)
++    if isinstance(filename, str):
++        filename = (filename,)
++
++    ed.edit_files(filenames=filename)
+     return None
+ 
+ 
+diff --git a/tests/test_termui.py b/tests/test_termui.py
+index 8fdfe8d..7134f52 100644
+--- a/tests/test_termui.py
++++ b/tests/test_termui.py
+@@ -380,6 +380,34 @@ def test_fast_edit(runner):
+     assert result == "aTest\nbTest\n"
+ 
+ 
++@pytest.mark.skipif(platform.system() == "Windows", reason="No sed on Windows.")
++def test_edit_editor_args(runner):
++    result = click.edit("a\nb", editor="sed", editor_args=["-i~", "s/$/Test/"])
++    assert result == "aTest\nbTest\n"
++
++
++@pytest.mark.skipif(platform.system() == "Windows", reason="No sed on Windows.")
++def test_edit_editor_args_quoting(runner):
++    result = click.edit(
++        "a\nb", editor="sed", editor_args=["-i~", "-e", "s/a/hello world/"]
++    )
++    assert result == "hello world\nb\n"
++
++
++@pytest.mark.skipif(platform.system() == "Windows", reason="Requires a POSIX shell.")
++def test_edit_editor_args_order(tmp_path):
++    record = tmp_path / "args.txt"
++    script = tmp_path / "editor.sh"
++    script.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{record}"\n')
++    script.chmod(0o755)
++
++    click.edit("text", editor=str(script), editor_args=["--flag", "with space"])
++
++    args = record.read_text().splitlines()
++    assert args[:2] == ["--flag", "with space"]
++    assert args[2].endswith(".txt")
++
++
+ @pytest.mark.parametrize(
+     ("prompt_required", "required", "args", "expect"),
+     [
+@@ -470,3 +498,120 @@ def test_false_show_default_cause_no_default_display_in_prompt(runner):
+     # is False
+     result = runner.invoke(cmd, input="my-input", standalone_mode=False)
+     assert "my-default-value" not in result.output
++
++
++@pytest.mark.skipif(platform.system() == "Windows", reason="No sed on Windows.")
++def test_edit_single_filename(runner, tmp_path):
++    f = tmp_path / "file.txt"
++    f.write_text("a\n", encoding="utf-8")
++    result = click.edit(filename=str(f), editor="sed -i~ 's/$/Test/'")
++    assert result is None
++    assert f.read_text(encoding="utf-8") == "aTest\n"
++
++
++@pytest.mark.skipif(platform.system() == "Windows", reason="No sed on Windows.")
++def test_edit_multiple_filenames(runner, tmp_path):
++    f1 = tmp_path / "file1.txt"
++    f2 = tmp_path / "file2.txt"
++    f1.write_text("a\n", encoding="utf-8")
++    f2.write_text("b\n", encoding="utf-8")
++    result = click.edit(filename=[str(f1), str(f2)], editor="sed -i~ 's/$/Test/'")
++    assert result is None
++    assert f1.read_text(encoding="utf-8") == "aTest\n"
++    assert f2.read_text(encoding="utf-8") == "bTest\n"
++
++
++@pytest.mark.skipif(platform.system() == "Windows", reason="Requires a POSIX shell.")
++def test_edit_escape_shell_filename(tmp_path, monkeypatch):
++    record = tmp_path / "args.txt"
++    script = tmp_path / "editor.sh"
++    script.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{record}"\n')
++    script.chmod(0o755)
++    monkeypatch.chdir(tmp_path)
++
++    name = "file'; touch pwned; echo '.txt"
++    (tmp_path / name).write_text("a\n", encoding="utf-8")
++
++    click.edit(filename=name, editor=str(script), escape_shell=True)
++
++    assert not (tmp_path / "pwned").exists()
++    assert record.read_text().splitlines() == [name]
++
++
++@pytest.mark.skipif(platform.system() == "Windows", reason="Requires a POSIX shell.")
++def test_edit_escape_shell_editor_args(tmp_path):
++    record = tmp_path / "args.txt"
++    script = tmp_path / "editor.sh"
++    script.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{record}"\n')
++    script.chmod(0o755)
++
++    pwned = tmp_path / "pwned"
++    click.edit(
++        "text",
++        editor=str(script),
++        editor_args=["--flag", "with space", f"$(touch {pwned})"],
++        escape_shell=True,
++    )
++
++    assert not pwned.exists()
++    args = record.read_text().splitlines()
++    assert args[:3] == ["--flag", "with space", f"$(touch {pwned})"]
++
++
++@pytest.mark.skipif(platform.system() == "Windows", reason="Requires a POSIX shell.")
++def test_edit_escape_shell_editor_command(tmp_path):
++    record = tmp_path / "args.txt"
++    script = tmp_path / "editor.sh"
++    script.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{record}"\n')
++    script.chmod(0o755)
++
++    pwned = tmp_path / "pwned"
++    click.edit("text", editor=f"{script} --wait; touch {pwned}", escape_shell=True)
++
++    assert not pwned.exists()
++    assert record.read_text().splitlines()[0] == "--wait;"
++
++
++@pytest.mark.skipif(platform.system() == "Windows", reason="No sed on Windows.")
++def test_edit_escape_shell_keeps_editor_arguments_working(runner):
++    result = click.edit("a\nb", editor="sed -i~ 's/$/Test/'", escape_shell=True)
++    assert result == "aTest\nbTest\n"
++
++
++@pytest.mark.skipif(platform.system() == "Windows", reason="Requires a POSIX shell.")
++def test_edit_escape_shell_editor_path_with_space(tmp_path):
++    record = tmp_path / "args.txt"
++    script = tmp_path / "my editor.sh"
++    script.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{record}"\n')
++    script.chmod(0o755)
++
++    click.edit("text", editor=str(script), escape_shell=True)
++
++    args = record.read_text().splitlines()
++    assert len(args) == 1
++    assert args[0].endswith(".txt")
++
++
++@pytest.mark.skipif(platform.system() == "Windows", reason="Requires a POSIX shell.")
++def test_edit_escape_shell_multiple_filenames(tmp_path, monkeypatch):
++    record = tmp_path / "args.txt"
++    script = tmp_path / "editor.sh"
++    script.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{record}"\n')
++    script.chmod(0o755)
++    monkeypatch.chdir(tmp_path)
++
++    names = ["a b.txt", "c;d.txt"]
++    for name in names:
++        (tmp_path / name).write_text("x\n", encoding="utf-8")
++
++    click.edit(filename=names, editor=str(script), escape_shell=True)
++
++    assert not (tmp_path / "d.txt").exists()
++    assert record.read_text().splitlines() == names
++
++
++def test_editor_escape_shell_default():
++    from click._termui_impl import Editor
++
++    assert Editor().escape_shell is False
++    assert Editor(escape_shell=True).escape_shell is True

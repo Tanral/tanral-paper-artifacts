@@ -1,0 +1,168 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..ae058ac2
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,17 @@
++# Repository Notes
++
++Jinja2 (pallets/jinja). Source in `src/jinja2`, tests in `tests`.
++
++## Commands
++
++- Run tests: `python -m pytest -q` (all), `python -m pytest tests/test_loader.py -q`
++- Linters (mypy, flake8) are configured in `setup.cfg` but are not installed in
++  this environment; keep lines <= 88 chars and add type annotations manually.
++
++## Conventions
++
++- Loaders live in `src/jinja2/loaders.py`; each loader has a class docstring with
++  `.. versionchanged::` notes and `:param:` entries.
++- Add user-facing changes to the "Version 3.1.0" section of `CHANGES.rst`.
++- `FileSystemLoader.searchpath` is a list of `str` paths; `get_source` and
++  `list_templates` iterate it in order, so ordering logic belongs in `__init__`.
+diff --git a/CHANGES.rst b/CHANGES.rst
+index 88e167d2..561c852f 100644
+--- a/CHANGES.rst
++++ b/CHANGES.rst
+@@ -36,6 +36,9 @@ Unreleased
+ -   The ``groupby`` filter is case-insensitive by default, matching
+     other comparison filters. Added the ``case_sensitive`` parameter to
+     control this. :issue:`1463`
++-   ``FileSystemLoader`` search paths can be given as ``(path, priority)``
++    tuples. Paths with a higher priority are searched first, and paths
++    without a priority default to ``0``.
+ 
+ 
+ Version 3.0.3
+diff --git a/src/jinja2/loaders.py b/src/jinja2/loaders.py
+index d7d9bd04..75b89881 100644
+--- a/src/jinja2/loaders.py
++++ b/src/jinja2/loaders.py
+@@ -165,26 +165,66 @@ class FileSystemLoader(BaseLoader):
+ 
+         loader = FileSystemLoader(["/override/templates", "/default/templates"])
+ 
++    A path can be given as a ``(path, priority)`` tuple to control the
++    search order independently of the order the paths are given in. Paths
++    with a higher priority are searched first. Paths without an explicit
++    priority have a priority of ``0``.
++
++    .. code-block:: python
++
++        loader = FileSystemLoader([
++            ("/high/priority/themes", 100),
++            ("/medium/priority/plugins", 50),
++            "/default/templates",
++            ("/low/priority/fallback", -10),
++        ])
++
++    Paths with the same priority are searched in the order they were given.
++
+     :param searchpath: A path, or list of paths, to the directory that
+-        contains the templates.
++        contains the templates. Each path may be a ``(path, priority)``
++        tuple.
+     :param encoding: Use this encoding to read the text from template
+         files.
+     :param followlinks: Follow symbolic links in the path.
+ 
+     .. versionchanged:: 2.8
+         Added the ``followlinks`` parameter.
++
++    .. versionchanged:: 3.1
++        Added the ``(path, priority)`` tuple format to control the search
++        order.
+     """
+ 
+     def __init__(
+         self,
+-        searchpath: t.Union[str, os.PathLike, t.Sequence[t.Union[str, os.PathLike]]],
++        searchpath: t.Union[
++            str,
++            os.PathLike,
++            t.Sequence[
++                t.Union[str, os.PathLike, t.Tuple[t.Union[str, os.PathLike], int]]
++            ],
++        ],
+         encoding: str = "utf-8",
+         followlinks: bool = False,
+     ) -> None:
+         if not isinstance(searchpath, abc.Iterable) or isinstance(searchpath, str):
+             searchpath = [searchpath]
+ 
+-        self.searchpath = [os.fspath(p) for p in searchpath]
++        paths: t.List[t.Tuple[str, int]] = []
++
++        for path in searchpath:
++            if isinstance(path, tuple) and len(path) == 2:
++                path, priority = path
++            else:
++                priority = 0
++
++            paths.append((os.fspath(path), priority))
++
++        # Sort by priority, highest first. The sort is stable, so paths with
++        # the same priority keep the order they were given in.
++        paths.sort(key=lambda item: item[1], reverse=True)
++        self.searchpath = [path for path, _ in paths]
+         self.encoding = encoding
+         self.followlinks = followlinks
+ 
+diff --git a/tests/test_loader.py b/tests/test_loader.py
+index b300c8f2..4d8d5eca 100644
+--- a/tests/test_loader.py
++++ b/tests/test_loader.py
+@@ -146,6 +146,52 @@ class TestFileSystemLoader:
+         env = Environment(loader=filesystem_loader)
+         self._test_common(env)
+ 
++    def test_searchpath_priority_sorts_descending(self):
++        loader = loaders.FileSystemLoader(
++            [
++                ("/low", -10),
++                "/default",
++                ("/high", 100),
++                ("/medium", 50),
++            ]
++        )
++        assert loader.searchpath == ["/high", "/medium", "/default", "/low"]
++
++    def test_searchpath_priority_is_stable(self):
++        loader = loaders.FileSystemLoader(
++            [("/a", 10), "/b", ("/c", 10), "/d", ("/e", 20)]
++        )
++        assert loader.searchpath == ["/e", "/a", "/c", "/b", "/d"]
++
++    def test_searchpath_priority_defaults_to_zero(self):
++        loader = loaders.FileSystemLoader(["/a", "/b"])
++        assert loader.searchpath == ["/a", "/b"]
++
++    def test_searchpath_priority_with_pathlib(self):
++        loader = loaders.FileSystemLoader([(self.searchpath, 10), "/tmp/templates"])
++        assert loader.searchpath == [str(self.searchpath), "/tmp/templates"]
++
++    def test_searchpath_priority_invalid_tuple_is_path(self):
++        # A tuple that isn't a (path, priority) pair is treated as a path,
++        # which is not a valid path type, so os.fspath raises.
++        with pytest.raises(TypeError):
++            loaders.FileSystemLoader([("/a", 1, 2)])
++
++    def test_searchpath_priority_resolution(self, tmp_path):
++        high = tmp_path / "high"
++        low = tmp_path / "low"
++        high.mkdir()
++        low.mkdir()
++        (high / "page.html").write_text("HIGH")
++        (low / "page.html").write_text("LOW")
++        (low / "only_low.html").write_text("ONLY LOW")
++
++        loader = loaders.FileSystemLoader([(str(low), 0), (str(high), 100)])
++        env = Environment(loader=loader)
++        assert env.get_template("page.html").render() == "HIGH"
++        assert env.get_template("only_low.html").render() == "ONLY LOW"
++        assert loader.list_templates() == ["only_low.html", "page.html"]
++
+     def test_caches_template_based_on_mtime(self):
+         filesystem_loader = loaders.FileSystemLoader(self.searchpath)
+ 

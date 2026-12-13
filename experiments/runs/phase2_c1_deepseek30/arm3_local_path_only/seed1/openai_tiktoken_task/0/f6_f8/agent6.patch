@@ -1,0 +1,379 @@
+diff --git a/tests/test_encoding.py b/tests/test_encoding.py
+index f33cf85..163dc5f 100644
+--- a/tests/test_encoding.py
++++ b/tests/test_encoding.py
+@@ -1,5 +1,6 @@
+ # Note that there are more actual tests, they're just not currently public :-)
+ 
++import string
+ from typing import Callable
+ 
+ import hypothesis
+@@ -75,6 +76,66 @@ def test_encode_empty():
+     assert enc.encode("") == []
+ 
+ 
++def test_encode_return_repeated_pattern():
++    # Use a synthetic encoding so the test does not depend on downloading vocab files.
++    enc = tiktoken.Encoding(
++        "synthetic",
++        pat_str=r"\s+|\S+",
++        mergeable_ranks={bytes([i]): i for i in range(256)},
++        special_tokens={"<|endoftext|>": 256},
++    )
++
++    # Default behaviour is unchanged.
++    assert enc.encode("hello world") == [104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100]
++
++    tokens, patterns = enc.encode("hello world", return_repeated_pattern=True)
++    assert tokens == enc.encode("hello world")
++    assert patterns == {(104, 101): 1, (101, 108): 1, (108, 108): 1}
++
++    # Too few tokens to form a pair.
++    assert enc.encode("", return_repeated_pattern=True) == ([], {})
++    assert enc.encode("a", return_repeated_pattern=True) == ([97], {})
++
++    # Repeated patterns are counted and only the top 3 are returned.
++    text = "ab ab ab ab ab ab ab ab ab ab"
++    tokens, patterns = enc.encode(text, return_repeated_pattern=True)
++    assert tokens == enc.encode(text)
++    assert patterns == {(97, 98): 10, (98, 32): 9, (32, 97): 9}
++    assert list(patterns.values()) == sorted(patterns.values(), reverse=True)
++
++    # Special token handling still applies.
++    with pytest.raises(ValueError):
++        enc.encode("<|endoftext|>", return_repeated_pattern=True)
++    assert enc.encode("<|endoftext|>", allowed_special="all", return_repeated_pattern=True) == (
++        [256],
++        {},
++    )
++
++
++def test_encode_transformers_with_repeated_pattern():
++    # `transformers` and `return_repeated_pattern` compose: the pattern analysis runs on the
++    # tokens produced from the transformed text.
++    enc = tiktoken.Encoding(
++        "synthetic",
++        pat_str=r"\s+|\S+",
++        mergeable_ranks={bytes([i]): i for i in range(256)},
++        special_tokens={"<|endoftext|>": 256},
++    )
++
++    text = "AB AB AB AB"
++    tokens, patterns = enc.encode(text, transformers=str.lower, return_repeated_pattern=True)
++    assert tokens == enc.encode(text.lower())
++    assert patterns == {(97, 98): 4, (98, 32): 3, (32, 97): 3}
++
++    # Transformers are applied before the special-token check, and pattern tracking still works.
++    assert enc.encode(
++        "endoftext",
++        transformers=lambda t: f"<|{t}|>",
++        allowed_special="all",
++        return_repeated_pattern=True,
++    ) == ([256], {})
++
++
+ def test_encode_bytes():
+     enc = tiktoken.get_encoding("cl100k_base")
+     assert enc._encode_bytes(b" \xec\x8b\xa4\xed") == [62085]
+@@ -254,3 +315,85 @@ def test_hyp_batch_roundtrip(make_enc: Callable[[], tiktoken.Encoding], batch):
+     assert encoded == [enc.encode(t) for t in batch]
+     decoded = enc.decode_batch(encoded)
+     assert decoded == batch
++
++
++# ====================
++# Transformers
++# ====================
++
++
++def _remove_punctuation(text: str) -> str:
++    return text.translate(str.maketrans("", "", string.punctuation))
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++def test_encode_with_transformers(make_enc: Callable[[], tiktoken.Encoding]):
++    enc = make_enc()
++    text = "Hello, World!"
++
++    assert enc.encode(text, transformers=None) == enc.encode(text)
++    assert enc.encode(text, transformers=[]) == enc.encode(text)
++    assert enc.encode(text, transformers=str.lower) == enc.encode(text.lower())
++    assert enc.encode(text, transformers=[str.lower]) == enc.encode(text.lower())
++    assert enc.encode(text, transformers=[str.lower, _remove_punctuation]) == enc.encode(
++        _remove_punctuation(text.lower())
++    )
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++def test_transformers_applied_in_order(make_enc: Callable[[], tiktoken.Encoding]):
++    enc = make_enc()
++    text = "Hello, World"
++
++    # Order matters: the transformers are applied sequentially, each receiving the
++    # output of the previous one.
++    def append_marker(t: str) -> str:
++        return t + "!"
++
++    def strip_marker(t: str) -> str:
++        return t.rstrip("!")
++
++    assert enc.encode(text, transformers=[append_marker, strip_marker]) == enc.encode(text)
++    assert enc.encode(text, transformers=[strip_marker, append_marker]) == enc.encode(text + "!")
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++def test_transformers_other_encode_methods(make_enc: Callable[[], tiktoken.Encoding]):
++    enc = make_enc()
++    text = "Hello, World!"
++    expected = enc.encode(_remove_punctuation(text.lower()))
++
++    assert enc.encode_ordinary(text, transformers=[str.lower, _remove_punctuation]) == expected
++    assert enc.encode_batch([text], transformers=[str.lower, _remove_punctuation]) == [expected]
++    assert enc.encode_ordinary_batch([text], transformers=[str.lower, _remove_punctuation]) == [
++        expected
++    ]
++    stable, _ = enc.encode_with_unstable(text, transformers=[str.lower, _remove_punctuation])
++    assert expected[: len(stable)] == stable
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++def test_transformers_encode_to_numpy(make_enc: Callable[[], tiktoken.Encoding]):
++    pytest.importorskip("numpy")
++    enc = make_enc()
++    text = "Hello, World!"
++    expected = enc.encode(_remove_punctuation(text.lower()))
++
++    tokens = enc.encode_to_numpy(text, transformers=[str.lower, _remove_punctuation])
++    assert tokens.tolist() == expected
++
++
++@pytest.mark.parametrize("make_enc", ENCODING_FACTORIES)
++def test_transformers_run_before_special_token_checks(make_enc: Callable[[], tiktoken.Encoding]):
++    enc = make_enc()
++    special = "<|endoftext|>"
++
++    # The transformer output is what gets checked for disallowed special tokens.
++    with pytest.raises(ValueError):
++        enc.encode("endoftext", transformers=lambda t: f"<|{t}|>")
++    assert enc.encode("endoftext", transformers=lambda t: f"<|{t}|>", disallowed_special=()) == (
++        enc.encode(special, disallowed_special=())
++    )
++    assert enc.encode(
++        "endoftext", transformers=lambda t: f"<|{t}|>", allowed_special="all"
++    ) == [enc.encode_single_token(special)]
+diff --git a/tiktoken/core.py b/tiktoken/core.py
+index 6bc9736..460aa75 100644
+--- a/tiktoken/core.py
++++ b/tiktoken/core.py
+@@ -1,8 +1,17 @@
+ from __future__ import annotations
+ 
+ import functools
++from collections import Counter
+ from concurrent.futures import ThreadPoolExecutor
+-from typing import TYPE_CHECKING, AbstractSet, Collection, Literal, NoReturn, Sequence
++from typing import (
++    TYPE_CHECKING,
++    AbstractSet,
++    Callable,
++    Collection,
++    Literal,
++    NoReturn,
++    Sequence,
++)
+ 
+ import regex
+ 
+@@ -12,6 +21,8 @@ if TYPE_CHECKING:
+     import numpy as np
+     import numpy.typing as npt
+ 
++Transformer = Callable[[str], str]
++
+ 
+ class Encoding:
+     def __init__(
+@@ -60,7 +71,11 @@ class Encoding:
+     # Encoding
+     # ====================
+ 
+-    def encode_ordinary(self, text: str) -> list[int]:
++    def encode_ordinary(
++        self,
++        text: str,
++        transformers: Transformer | Sequence[Transformer] | None = None,
++    ) -> list[int]:
+         """Encodes a string into tokens, ignoring special tokens.
+ 
+         This is equivalent to `encode(text, disallowed_special=())` (but slightly faster).
+@@ -68,7 +83,9 @@ class Encoding:
+         ```
+         >>> enc.encode_ordinary("hello world")
+         [31373, 995]
++        ```
+         """
++        text = _apply_transformers(text, transformers)
+         try:
+             return self._core_bpe.encode_ordinary(text)
+         except UnicodeEncodeError:
+@@ -82,7 +99,9 @@ class Encoding:
+         *,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+-    ) -> list[int]:
++        transformers: Transformer | Sequence[Transformer] | None = None,
++        return_repeated_pattern: bool = False,
++    ) -> list[int] | tuple[list[int], dict[tuple[int, int], int]]:
+         """Encodes a string into tokens.
+ 
+         Special tokens are artificial tokens used to unlock capabilities from a model,
+@@ -97,6 +116,13 @@ class Encoding:
+         - Setting `allowed_special` to "all" will cause this function to treat all text
+           corresponding to special tokens to be encoded as special tokens.
+ 
++        Text can be preprocessed before encoding by passing one or more `transformers`, which are
++        applied in order, each receiving the output of the previous one.
++
++        If `return_repeated_pattern` is True, the function additionally returns a dictionary
++        mapping the most frequent adjacent token pairs to their occurrence counts (at most 3
++        pairs, ordered by decreasing frequency).
++
+         ```
+         >>> enc.encode("hello world")
+         [31373, 995]
+@@ -108,8 +134,27 @@ class Encoding:
+         # Raises ValueError
+         >>> enc.encode("<|endoftext|>", disallowed_special=())
+         [27, 91, 437, 1659, 5239, 91, 29]
++        >>> enc.encode("Hello World", transformers=str.lower)
++        [31373, 995]
++        >>> enc.encode("hello world", return_repeated_pattern=True)
++        ([31373, 995], {(31373, 995): 1})
+         ```
+         """
++        text = _apply_transformers(text, transformers)
++        tokens = self._encode_tokens(
++            text, allowed_special=allowed_special, disallowed_special=disallowed_special
++        )
++        if not return_repeated_pattern:
++            return tokens
++        return tokens, _most_frequent_token_pairs(tokens)
++
++    def _encode_tokens(
++        self,
++        text: str,
++        *,
++        allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
++        disallowed_special: Literal["all"] | Collection[str] = "all",
++    ) -> list[int]:
+         if allowed_special == "all":
+             allowed_special = self.special_tokens_set
+         if disallowed_special == "all":
+@@ -138,11 +183,13 @@ class Encoding:
+         *,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
++        transformers: Transformer | Sequence[Transformer] | None = None,
+     ) -> npt.NDArray[np.uint32]:
+         """Encodes a string into tokens, returning a numpy array.
+ 
+         Avoids the overhead of copying the token buffer into a Python list.
+         """
++        text = _apply_transformers(text, transformers)
+         if allowed_special == "all":
+             allowed_special = self.special_tokens_set
+         if disallowed_special == "all":
+@@ -158,7 +205,13 @@ class Encoding:
+         buffer = self._core_bpe.encode_to_tiktoken_buffer(text, self.special_tokens_set)
+         return np.frombuffer(buffer, dtype=np.uint32)
+ 
+-    def encode_ordinary_batch(self, text: list[str], *, num_threads: int = 8) -> list[list[int]]:
++    def encode_ordinary_batch(
++        self,
++        text: list[str],
++        *,
++        num_threads: int = 8,
++        transformers: Transformer | Sequence[Transformer] | None = None,
++    ) -> list[list[int]]:
+         """Encodes a list of strings into tokens, in parallel, ignoring special tokens.
+ 
+         This is equivalent to `encode_batch(text, disallowed_special=())` (but slightly faster).
+@@ -168,7 +221,7 @@ class Encoding:
+         [[31373, 995], [11274, 16390, 995]]
+         ```
+         """
+-        encoder = functools.partial(self.encode_ordinary)
++        encoder = functools.partial(self.encode_ordinary, transformers=transformers)
+         with ThreadPoolExecutor(num_threads) as e:
+             return list(e.map(encoder, text))
+ 
+@@ -179,6 +232,7 @@ class Encoding:
+         num_threads: int = 8,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
++        transformers: Transformer | Sequence[Transformer] | None = None,
+     ) -> list[list[int]]:
+         """Encodes a list of strings into tokens, in parallel.
+ 
+@@ -197,7 +251,10 @@ class Encoding:
+             disallowed_special = frozenset(disallowed_special)
+ 
+         encoder = functools.partial(
+-            self.encode, allowed_special=allowed_special, disallowed_special=disallowed_special
++            self.encode,
++            allowed_special=allowed_special,
++            disallowed_special=disallowed_special,
++            transformers=transformers,
+         )
+         with ThreadPoolExecutor(num_threads) as e:
+             return list(e.map(encoder, text))
+@@ -208,6 +265,7 @@ class Encoding:
+         *,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
++        transformers: Transformer | Sequence[Transformer] | None = None,
+     ) -> tuple[list[int], list[list[int]]]:
+         """Encodes a string into stable tokens and possible completion sequences.
+ 
+@@ -227,6 +285,7 @@ class Encoding:
+         >>> assert all(enc.decode_bytes(stable_tokens + seq).startswith(text.encode()) for seq in completions)
+         ```
+         """
++        text = _apply_transformers(text, transformers)
+         if allowed_special == "all":
+             allowed_special = self.special_tokens_set
+         if disallowed_special == "all":
+@@ -422,12 +481,32 @@ class Encoding:
+         self.__init__(**value)
+ 
+ 
++def _apply_transformers(
++    text: str, transformers: Transformer | Sequence[Transformer] | None
++) -> str:
++    if transformers is None:
++        return text
++    if callable(transformers):
++        transformers = (transformers,)
++    for transformer in transformers:
++        text = transformer(text)
++    return text
++
++
+ @functools.lru_cache(maxsize=128)
+ def _special_token_regex(tokens: frozenset[str]) -> "regex.Pattern[str]":
+     inner = "|".join(regex.escape(token) for token in tokens)
+     return regex.compile(f"({inner})")
+ 
+ 
++def _most_frequent_token_pairs(
++    tokens: Sequence[int], *, top_n: int = 3
++) -> dict[tuple[int, int], int]:
++    """Returns the `top_n` most frequent adjacent token pairs, ordered by decreasing count."""
++    counts = Counter(zip(tokens, tokens[1:]))
++    return dict(counts.most_common(top_n))
++
++
+ def raise_disallowed_special_token(token: str) -> NoReturn:
+     raise ValueError(
+         f"Encountered text corresponding to disallowed special token {token!r}.\n"

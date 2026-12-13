@@ -1,0 +1,228 @@
+diff --git a/src/activitypub/helpers.js b/src/activitypub/helpers.js
+index fefeb8be06..c0b5368a44 100644
+--- a/src/activitypub/helpers.js
++++ b/src/activitypub/helpers.js
+@@ -86,15 +86,23 @@ Helpers.generateKeys = async (uid) => {
+ 
+ Helpers.resolveLocalUid = async (input) => {
+ 	let slug;
++	const { host } = nconf.get('url_parsed');
+ 	const protocols = ['https'];
+ 	if (process.env.CI === 'true') {
+ 		protocols.push('http');
+ 	}
+ 	if (Helpers.isUri(input)) {
+-		const { host, pathname } = new URL(input);
++		const { host: inputHost, pathname } = new URL(input);
+ 
+-		if (host === nconf.get('url_parsed').host) {
+-			slug = pathname.replace(nconf.get('relative_path'), '').split('/').filter(Boolean)[1];
++		if (inputHost === host) {
++			const path = pathname.replace(nconf.get('relative_path'), '').replace(/\/+$/, '');
++
++			// The base site URL is the application actor
++			if (!path) {
++				return 0;
++			}
++
++			slug = path.split('/').filter(Boolean)[1];
+ 		} else {
+ 			throw new Error('[[error:activitypub.invalid-id]]');
+ 		}
+@@ -104,5 +112,13 @@ Helpers.resolveLocalUid = async (input) => {
+ 		throw new Error('[[error:activitypub.invalid-id]]');
+ 	}
+ 
++	// The hostname-style local account is also addressed by the application actor
++	if (!slug) {
++		return null;
++	}
++	if (slug === host) {
++		return 0;
++	}
++
+ 	return await user.getUidByUserslug(slug);
+ };
+diff --git a/src/activitypub/inbox.js b/src/activitypub/inbox.js
+index 9434c29688..dd255efa3a 100644
+--- a/src/activitypub/inbox.js
++++ b/src/activitypub/inbox.js
+@@ -4,6 +4,7 @@ const winston = require('winston');
+ 
+ const db = require('../database');
+ const user = require('../user');
++const utils = require('../utils');
+ const activitypub = require('.');
+ 
+ const helpers = require('./helpers');
+@@ -38,7 +39,7 @@ inbox.update = async (req) => {
+ inbox.follow = async (req) => {
+ 	// Sanity checks
+ 	const localUid = await helpers.resolveLocalUid(req.body.object);
+-	if (!localUid) {
++	if (!utils.isNumber(localUid)) {
+ 		throw new Error('[[error:invalid-uid]]');
+ 	}
+ 
+@@ -68,7 +69,7 @@ inbox.follow = async (req) => {
+ };
+ 
+ inbox.isFollowed = async (actorId, uid) => {
+-	if (actorId.indexOf('@') === -1 || parseInt(uid, 10) <= 0) {
++	if (!actorId || !utils.isNumber(uid) || parseInt(uid, 10) < 0) {
+ 		return false;
+ 	}
+ 	return await db.isSortedSetMember(`followersRemote:${uid}`, actorId);
+diff --git a/src/activitypub/index.js b/src/activitypub/index.js
+index 57227a2e20..809b9f0b48 100644
+--- a/src/activitypub/index.js
++++ b/src/activitypub/index.js
+@@ -217,12 +217,12 @@ ActivityPub.send = async (uid, targets, payload) => {
+ 		targets = [targets];
+ 	}
+ 
+-	const userslug = await user.getUserField(uid, 'userslug');
++	const userslug = uid > 0 ? await user.getUserField(uid, 'userslug') : null;
+ 	const inboxes = await ActivityPub.resolveInboxes(uid, targets);
+ 
+ 	payload = {
+ 		'@context': 'https://www.w3.org/ns/activitystreams',
+-		actor: `${nconf.get('url')}/user/${userslug}`,
++		actor: uid > 0 ? `${nconf.get('url')}/user/${userslug}` : nconf.get('url'),
+ 		...payload,
+ 	};
+ 
+diff --git a/src/controllers/activitypub/actors.js b/src/controllers/activitypub/actors.js
+index fecb7941a4..70c71218aa 100644
+--- a/src/controllers/activitypub/actors.js
++++ b/src/controllers/activitypub/actors.js
+@@ -10,6 +10,7 @@ const Actors = module.exports;
+ 
+ Actors.application = async function (req, res) {
+ 	const publicKey = await activitypub.getPublicKey(0);
++	const { host } = nconf.get('url_parsed');
+ 	const name = meta.config.title || 'NodeBB';
+ 
+ 	res.status(200).json({
+@@ -24,7 +25,7 @@ Actors.application = async function (req, res) {
+ 
+ 		type: 'Application',
+ 		name,
+-		preferredUsername: name,
++		preferredUsername: host,
+ 
+ 		publicKey: {
+ 			id: `${nconf.get('url')}#key`,
+diff --git a/src/controllers/well-known.js b/src/controllers/well-known.js
+index 590f546b04..a8d0e3693c 100644
+--- a/src/controllers/well-known.js
++++ b/src/controllers/well-known.js
+@@ -10,19 +10,41 @@ const Controller = module.exports;
+ Controller.webfinger = async (req, res) => {
+ 	const { resource } = req.query;
+ 	const { host } = nconf.get('url_parsed');
++	const prefix = 'acct:';
++	const suffix = `@${host}`;
+ 
+-	if (!resource || !resource.startsWith('acct:') || !resource.endsWith(host)) {
++	if (!resource || !resource.startsWith(prefix) || !resource.endsWith(suffix)) {
+ 		return res.sendStatus(400);
+ 	}
+ 
++	// Get the slug
++	const slug = resource.slice(prefix.length, -suffix.length);
++	if (!slug) {
++		return res.sendStatus(400);
++	}
++
++	// The instance actor is addressed using the hostname as its preferred username
++	if (slug === host) {
++		return res.status(200).json({
++			subject: `acct:${host}@${host}`,
++			aliases: [
++				nconf.get('url'),
++			],
++			links: [
++				{
++					rel: 'self',
++					type: 'application/activity+json',
++					href: nconf.get('url'), // actor
++				},
++			],
++		});
++	}
++
+ 	const canView = await privileges.global.can('view:users', req.uid);
+ 	if (!canView) {
+ 		return res.sendStatus(403);
+ 	}
+ 
+-	// Get the slug
+-	const slug = resource.slice(5, resource.length - (host.length + 1));
+-
+ 	const uid = await user.getUidByUserslug(slug);
+ 	if (!uid) {
+ 		return res.sendStatus(404);
+diff --git a/src/routes/activitypub.js b/src/routes/activitypub.js
+index b96e57f83d..1bdc73de08 100644
+--- a/src/routes/activitypub.js
++++ b/src/routes/activitypub.js
+@@ -17,6 +17,12 @@ module.exports = function (app, middleware, controllers) {
+ 	app.get('/', middlewares, controllers.activitypub.actors.application);
+ 	app.get('/user/:userslug', middlewares, controllers.activitypub.actors.user);
+ 
++	app.get('/inbox', middlewares, controllers.activitypub.getInbox);
++	app.post('/inbox', [...middlewares, middleware.activitypub.validate], controllers.activitypub.postInbox);
++
++	app.get('/outbox', middlewares, controllers.activitypub.getOutbox);
++	app.post('/outbox', middlewares, controllers.activitypub.postOutbox);
++
+ 	app.get('/user/:userslug/inbox', middlewares, controllers.activitypub.getInbox);
+ 	app.post('/user/:userslug/inbox', [...middlewares, middleware.activitypub.validate], controllers.activitypub.postInbox);
+ 
+diff --git a/test/activitypub.js b/test/activitypub.js
+index 61388612bf..90e11f5e71 100644
+--- a/test/activitypub.js
++++ b/test/activitypub.js
+@@ -47,6 +47,13 @@ describe('ActivityPub integration', () => {
+ 			assert.strictEqual(response.statusCode, 400);
+ 		});
+ 
++		it('should return a 400 Bad Request if the request does not contain a username', async () => {
++			const { response } = await request.get(`${nconf.get('url')}/.well-known/webfinger?resource=acct:${host}`);
++
++			assert(response);
++			assert.strictEqual(response.statusCode, 400);
++		});
++
+ 		it('should return 403 Forbidden if the calling user is not allowed to view the user list/profiles', async () => {
+ 			await privileges.global.rescind(['groups:view:users'], 'guests');
+ 			const { response } = await request.get(`${nconf.get('url')}/.well-known/webfinger?resource=acct:${slug}@${host}`);
+@@ -74,6 +81,19 @@ describe('ActivityPub integration', () => {
+ 
+ 			assert(Array.isArray(body.links));
+ 		});
++
++		it('should return a valid WebFinger response for the instance actor', async () => {
++			const { response, body } = await request.get(`${nconf.get('url')}/.well-known/webfinger?resource=acct:${host}@${host}`);
++
++			assert(response);
++			assert.strictEqual(response.statusCode, 200);
++			assert.strictEqual(body.subject, `acct:${host}@${host}`);
++			assert(body.aliases.includes(nconf.get('url')));
++
++			const self = body.links.find(link => link.rel === 'self' && link.type === 'application/activity+json');
++			assert(self);
++			assert.strictEqual(self.href, nconf.get('url'));
++		});
+ 	});
+ 
+ 	describe('Helpers', () => {
+@@ -244,6 +264,7 @@ describe('ActivityPub integration', () => {
+ 
+ 			assert.strictEqual(body.id, body.url);
+ 			assert.strictEqual(body.type, 'Application');
++			assert.strictEqual(body.preferredUsername, nconf.get('url_parsed').host);
+ 		});
+ 
+ 		it('should contain a `publicKey` property with a public key', async () => {

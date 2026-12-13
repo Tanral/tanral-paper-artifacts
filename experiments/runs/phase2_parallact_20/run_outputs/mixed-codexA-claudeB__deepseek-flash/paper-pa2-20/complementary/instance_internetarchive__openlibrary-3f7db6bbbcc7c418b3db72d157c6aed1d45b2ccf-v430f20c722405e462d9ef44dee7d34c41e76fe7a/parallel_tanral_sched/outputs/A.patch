@@ -1,0 +1,77 @@
+diff --git a/scripts/providers/isbndb.py b/scripts/providers/isbndb.py
+new file mode 100644
+index 000000000..1eb63a70b
+--- /dev/null
++++ b/scripts/providers/isbndb.py
+@@ -0,0 +1,23 @@
++import json
++
++
++NONBOOK = [
++    'audio',
++    'cassette',
++    'cd',
++    'dvd',
++]
++
++
++def get_line(line: bytes) -> dict | None:
++    """Parse a single line from an ISBNdb data dump."""
++    try:
++        return json.loads(line.decode('utf-8'))
++    except (UnicodeDecodeError, json.JSONDecodeError):
++        return None
++
++
++def is_nonbook(binding: str, nonbook: list[str]) -> bool:
++    """Return whether any word in a binding identifies a non-book format."""
++    nonbook_terms = {term.lower() for term in nonbook}
++    return any(word.lower() in nonbook_terms for word in binding.split(' '))
+diff --git a/scripts/tests/test_isbndb.py b/scripts/tests/test_isbndb.py
+new file mode 100644
+index 000000000..89c7a639d
+--- /dev/null
++++ b/scripts/tests/test_isbndb.py
+@@ -0,0 +1,42 @@
++import pytest
++
++from ..providers.isbndb import NONBOOK, get_line, is_nonbook
++
++
++def test_get_line() -> None:
++    line = (
++        b'{"title": "Caf\xc3\xa9", "authors": [{"name": "Ren\xc3\xa9"}], '
++        b'"subjects": ["Fiction", "Books"]}'
++    )
++
++    assert get_line(line) == {
++        'title': 'Café',
++        'authors': [{'name': 'René'}],
++        'subjects': ['Fiction', 'Books'],
++    }
++
++
++def test_get_line_invalid_json() -> None:
++    assert get_line(b'not valid json') is None
++
++
++def test_get_line_invalid_utf8() -> None:
++    assert get_line(b'\xff') is None
++
++
++@pytest.mark.parametrize(
++    ('binding', 'expected'),
++    [
++        ('DVD', True),
++        ('dvd', True),
++        ('audio cassette', True),
++        ('Paperback', False),
++    ],
++)
++def test_is_nonbook(binding: str, expected: bool) -> None:
++    assert is_nonbook(binding, NONBOOK) is expected
++
++
++def test_nonbook_terms_are_lowercase() -> None:
++    assert {'dvd', 'cassette', 'audio'} <= set(NONBOOK)
++    assert 'paperback' not in NONBOOK

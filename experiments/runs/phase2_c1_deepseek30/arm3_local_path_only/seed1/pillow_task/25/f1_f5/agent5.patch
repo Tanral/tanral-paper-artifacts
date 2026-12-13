@@ -1,0 +1,129 @@
+diff --git a/Tests/test_image.py b/Tests/test_image.py
+index c2e850c36..a2d3ff18a 100644
+--- a/Tests/test_image.py
++++ b/Tests/test_image.py
+@@ -258,6 +258,63 @@ class TestImage:
+             assert im.readonly
+             im.save(temp_file)
+ 
++    def test_mark_corners(self, tmp_path: Path) -> None:
++        im = Image.new("RGB", (10, 10))
++        out = str(tmp_path / "temp.png")
++        im.save(out, mark_corners=True)
++
++        with Image.open(out) as reloaded:
++            assert reloaded.getpixel((0, 0)) == (255, 0, 0)
++            assert reloaded.getpixel((9, 9)) == (255, 0, 0)
++            assert reloaded.getpixel((5, 5)) == (0, 0, 0)
++
++    def test_mark_corners_disabled(self, tmp_path: Path) -> None:
++        im = Image.new("RGB", (10, 10))
++        out = str(tmp_path / "temp.png")
++        im.save(out)
++
++        with Image.open(out) as reloaded:
++            assert reloaded.getpixel((0, 0)) == (0, 0, 0)
++            assert reloaded.getpixel((9, 9)) == (0, 0, 0)
++
++    def test_mark_corners_not_passed_to_writer(
++        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++    ) -> None:
++        received: dict[str, Any] = {}
++
++        def handler(im: Image.Image, fp: IO[bytes], filename: str | bytes) -> None:
++            received.update(im.encoderinfo)
++
++        monkeypatch.setitem(Image.SAVE, "MARKTEST", handler)
++        im = Image.new("RGB", (10, 10))
++        im.save(str(tmp_path / "temp.marktest"), format="MARKTEST", mark_corners=True)
++        assert "mark_corners" not in received
++
++    def test_mark_corners_palette(self, tmp_path: Path) -> None:
++        im = Image.new("P", (10, 10))
++        out = str(tmp_path / "temp.png")
++        im.save(out, mark_corners=True)
++
++        with Image.open(out) as reloaded:
++            assert reloaded.convert("RGB").getpixel((0, 0)) == (255, 0, 0)
++            assert reloaded.convert("RGB").getpixel((9, 9)) == (255, 0, 0)
++
++    def test_mark_corners_full_palette(self, tmp_path: Path) -> None:
++        # A palette without a free slot for red falls back to the closest color
++        im = Image.open("Tests/images/hopper.gif")
++        out = str(tmp_path / "temp.gif")
++        im.save(out, mark_corners=True)
++
++        with Image.open(out) as reloaded:
++            corner = reloaded.getpixel((0, 0))
++            assert corner == reloaded.getpixel((reloaded.width - 1, reloaded.height - 1))
++            assert corner != reloaded.getpixel((reloaded.width // 2, reloaded.height // 2))
++
++    def test_mark_corners_closest_palette_index(self) -> None:
++        im = Image.new("P", (4, 4))
++        im.putpalette([0, 0, 255, 0, 255, 0, 250, 10, 10] + [0] * 759)
++        assert im._closest_palette_index((255, 0, 0)) == 2
++
+     def test_dump(self, tmp_path: Path) -> None:
+         im = Image.new("L", (10, 10))
+         im._dump(str(tmp_path / "temp_L.ppm"))
+diff --git a/src/PIL/Image.py b/src/PIL/Image.py
+index 233df592c..e9cccc12d 100644
+--- a/src/PIL/Image.py
++++ b/src/PIL/Image.py
+@@ -2466,6 +2466,30 @@ class Image:
+             (w, h), Transform.AFFINE, matrix, resample, fillcolor=fillcolor
+         )
+ 
++    def _mark_corners(self) -> None:
++        from . import ImageColor
++
++        self.load()
++        color = ImageColor.getcolor("red", self.mode)
++        for xy in ((0, 0), (self.width - 1, self.height - 1)):
++            try:
++                self.putpixel(xy, color)
++            except ValueError:
++                if self.mode not in ("P", "PA") or self.palette is None:
++                    raise
++                # The palette has no free slot for red, so use the closest color
++                index = self._closest_palette_index((255, 0, 0))
++                self.putpixel(xy, (index, 255) if self.mode == "PA" else index)
++
++    def _closest_palette_index(self, rgb: tuple[int, int, int]) -> int:
++        palette = self.im.getpalette("RGB")
++        best_index, best_distance = 0, None
++        for i in range(0, len(palette) - 2, 3):
++            distance = sum((a - b) ** 2 for a, b in zip(palette[i : i + 3], rgb))
++            if best_distance is None or distance < best_distance:
++                best_index, best_distance = i // 3, distance
++        return best_index
++
+     def save(
+         self, fp: StrOrBytesPath | IO[bytes], format: str | None = None, **params: Any
+     ) -> None:
+@@ -2505,6 +2529,15 @@ class Image:
+              red = Image.new("RGB", (1, 1), "#f00")
+              red.encoderinfo = {"xmp": b"test"}
+              black.save("out.mpo", save_all=True, append_images=[red])
++
++        The ``mark_corners`` parameter is handled by this method rather than by
++        the writer. If it is true, the top-left and bottom-right pixels are set
++        to red before the image is saved::
++
++          from PIL import Image
++          im = Image.new("RGB", (10, 10))
++          im.save("marked.png", mark_corners=True)
++
+         :returns: None
+         :exception ValueError: If the output format could not be determined
+            from the file name.  Use the format option to solve this.
+@@ -2543,6 +2576,9 @@ class Image:
+         # may mutate self!
+         self._ensure_mutable()
+ 
++        if params.pop("mark_corners", False):
++            self._mark_corners()
++
+         save_all = params.pop("save_all", None)
+         self.encoderinfo = {**getattr(self, "encoderinfo", {}), **params}
+         self.encoderconfig: tuple[Any, ...] = ()

@@ -1,0 +1,280 @@
+diff --git a/src/click/core.py b/src/click/core.py
+index f57ada6..8a2a8d7 100644
+--- a/src/click/core.py
++++ b/src/click/core.py
+@@ -1192,10 +1192,17 @@ class Command:
+ 
+         parser = self.make_parser(ctx)
+         opts, args, param_order = parser.parse_args(args=args)
++        values: dict[str, t.Any] = {}
+ 
+         for param in iter_params_for_processing(param_order, self.get_params(ctx)):
+             value, args = param.handle_parse_result(ctx, opts, args)
+ 
++            if param.name is not None:
++                values[param.name] = value
++
++        self._check_conflicts(ctx)
++        self._resolve_dynamic_defaults(ctx, values)
++
+         if args and not ctx.allow_extra_args and not ctx.resilient_parsing:
+             ctx.fail(
+                 ngettext(
+@@ -1209,6 +1216,106 @@ class Command:
+         ctx._opt_prefixes.update(parser._opt_prefixes)
+         return args
+ 
++    def _check_conflicts(self, ctx: Context) -> None:
++        """Raise a usage error if options that conflict with each other were
++        both provided explicitly on the command line or via a prompt.
++        """
++        if ctx.resilient_parsing:
++            return
++
++        explicit_sources = (ParameterSource.COMMANDLINE, ParameterSource.PROMPT)
++        params = self.get_params(ctx)
++        by_name = {p.name: p for p in params if p.name is not None}
++
++        for param in params:
++            if not isinstance(param, Option) or not param.conflicts_with:
++                continue
++
++            if ctx.get_parameter_source(param.name) not in explicit_sources:  # type: ignore[arg-type]
++                continue
++
++            for other_name in param.conflicts_with:
++                other = by_name.get(other_name)
++
++                if other is None:
++                    continue
++
++                if ctx.get_parameter_source(other.name) not in explicit_sources:  # type: ignore[arg-type]
++                    continue
++
++                ctx.fail(
++                    _("Option {param} cannot be used together with {other}.").format(
++                        param=param.get_error_hint(ctx),
++                        other=other.get_error_hint(ctx),
++                    )
++                )
++
++    def _resolve_dynamic_defaults(
++        self, ctx: Context, values: cabc.Mapping[str, t.Any]
++    ) -> None:
++        """Resolve dict-based defaults from the values of other parameters.
++
++        Only applies when the option's value came from its default. Later
++        entries in the mapping take precedence over earlier ones.
++        """
++        if ctx.resilient_parsing:
++            return
++
++        params = self.get_params(ctx)
++        by_opt: dict[str, Parameter] = {}
++
++        for param in params:
++            if isinstance(param, Option):
++                for opt in (*param.opts, *param.secondary_opts):
++                    by_opt[opt] = param
++
++            if param.name is not None:
++                by_opt.setdefault(param.name, param)
++
++        resolved_values = dict(values)
++        dynamic = [
++            p
++            for p in params
++            if isinstance(p, Option)
++            and p.is_dynamic_default
++            and ctx.get_parameter_source(p.name) is ParameterSource.DEFAULT  # type: ignore[arg-type]
++        ]
++
++        # Resolve repeatedly so a dynamic default can depend on another
++        # dynamic default, regardless of parameter order.
++        for _ in range(len(dynamic)):
++            changed = False
++
++            for param in dynamic:
++                if param.name in resolved_values and resolved_values[param.name] is not None:
++                    continue
++
++                resolved: t.Any = None
++
++                for source_name, mapping in param.default.items():
++                    source = by_opt.get(source_name)
++
++                    if source is None or source.name is None:
++                        continue
++
++                    source_value = resolved_values.get(source.name)
++
++                    if str(source_value) in mapping:
++                        resolved = mapping[str(source_value)]
++
++                if resolved is None:
++                    continue
++
++                value = param.process_value(ctx, resolved)
++                resolved_values[param.name] = value  # type: ignore[index]
++                changed = True
++
++                if param.expose_value:
++                    ctx.params[param.name] = value  # type: ignore[index]
++
++            if not changed:
++                break
++
+     def invoke(self, ctx: Context) -> t.Any:
+         """Given a context, this invokes the attached callback (if it exists)
+         in the right way.
+@@ -2262,6 +2369,13 @@ class Parameter:
+ 
+         return value
+ 
++    @property
++    def is_dynamic_default(self) -> bool:
++        """Whether the default is a dynamic mapping resolved from other
++        parameter values.
++        """
++        return isinstance(self.default, dict)
++
+     def add_to_parser(self, parser: _OptionParser, ctx: Context) -> None:
+         raise NotImplementedError()
+ 
+@@ -2412,6 +2526,18 @@ class Parameter:
+ 
+             ctx.set_parameter_source(self.name, source)  # type: ignore
+ 
++            if (
++                isinstance(self, Option)
++                and self.is_dynamic_default
++                and source is ParameterSource.DEFAULT
++            ):
++                # Dynamic defaults are resolved after all parameters have
++                # been parsed, before validation runs.
++                if self.expose_value:
++                    ctx.params[self.name] = None  # type: ignore
++
++                return None, args
++
+             try:
+                 value = self.process_value(ctx, value)
+             except Exception:
+@@ -2549,6 +2675,7 @@ class Option(Parameter):
+         show_choices: bool = True,
+         show_envvar: bool = False,
+         deprecated: bool | str = False,
++        conflicts_with: cabc.Sequence[str] | None = None,
+         **attrs: t.Any,
+     ) -> None:
+         if help:
+@@ -2582,6 +2709,15 @@ class Option(Parameter):
+         self.prompt_required = prompt_required
+         self.hide_input = hide_input
+         self.hidden = hidden
++        self.conflicts_with: list[str] = list(conflicts_with or [])
++
++        if isinstance(self.default, dict):
++            for key, value in self.default.items():
++                if not isinstance(key, str):
++                    raise TypeError("Dynamic default keys must be strings")
++
++                if not isinstance(value, dict):
++                    raise TypeError("Dynamic default values must be dictionaries")
+ 
+         # If prompt is enabled but not required, then the option can be
+         # used as a flag to indicate using prompt or flag_value.
+@@ -2671,6 +2807,7 @@ class Option(Parameter):
+             flag_value=self.flag_value,
+             count=self.count,
+             hidden=self.hidden,
++            conflicts_with=self.conflicts_with,
+         )
+         return info_dict
+ 
+@@ -2883,6 +3020,8 @@ class Option(Parameter):
+ 
+             if default_string:
+                 extra["default"] = default_string
++        elif show_default and self.is_dynamic_default:
++            extra["default"] = _("(dynamic)")
+ 
+         if (
+             isinstance(self.type, types._NumberRangeBase)
+@@ -2923,7 +3062,13 @@ class Option(Parameter):
+ 
+             return None
+ 
+-        return super().get_default(ctx, call=call)
++        value = super().get_default(ctx, call=call)
++
++        if isinstance(value, dict):
++            # A dict default is a dynamic default resolved after parsing.
++            return None
++
++        return value
+ 
+     def prompt_for_value(self, ctx: Context) -> t.Any:
+         """This is an alternative flow that can be activated in the full
+diff --git a/src/click/types.py b/src/click/types.py
+index 684cb3b..78a4542 100644
+--- a/src/click/types.py
++++ b/src/click/types.py
+@@ -1073,7 +1073,14 @@ def convert_type(ty: t.Any | None, default: t.Any | None = None) -> ParamType:
+     guessed_type = False
+ 
+     if ty is None and default is not None:
+-        if isinstance(default, (tuple, list)):
++        if isinstance(default, dict):
++            # A dict default is a dynamic default mapping option names to
++            # value mappings. Infer the type from the first mapped value.
++            for mapping in default.values():
++                if isinstance(mapping, dict) and mapping:
++                    ty = type(next(iter(mapping.values())))
++                    break
++        elif isinstance(default, (tuple, list)):
+             # If the default is empty, ty will remain None and will
+             # return STRING.
+             if default:
+@@ -1086,10 +1093,11 @@ def convert_type(ty: t.Any | None, default: t.Any | None = None) -> ParamType:
+                     ty = tuple(map(type, item))
+                 else:
+                     ty = type(item)
++
++            guessed_type = True
+         else:
+             ty = type(default)
+-
+-        guessed_type = True
++            guessed_type = True
+ 
+     if isinstance(ty, tuple):
+         return Tuple(ty)
+diff --git a/tests/test_info_dict.py b/tests/test_info_dict.py
+index 20fe68c..a62646f 100644
+--- a/tests/test_info_dict.py
++++ b/tests/test_info_dict.py
+@@ -25,6 +25,7 @@ HELP_OPTION = (
+         "flag_value": True,
+         "count": False,
+         "hidden": False,
++        "conflicts_with": [],
+     },
+ )
+ NAME_ARGUMENT = (
+@@ -61,6 +62,7 @@ NUMBER_OPTION = (
+         "flag_value": None,
+         "count": False,
+         "hidden": False,
++        "conflicts_with": [],
+     },
+ )
+ HELLO_COMMAND = (
+@@ -202,6 +204,7 @@ HELLO_GROUP = (
+                 "flag_value": True,
+                 "count": False,
+                 "hidden": False,
++                "conflicts_with": [],
+             },
+             id="Flag Option",
+         ),

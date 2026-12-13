@@ -1,0 +1,321 @@
+diff --git a/dspy/clients/cache.py b/dspy/clients/cache.py
+index bfa7dbde..888cdaac 100644
+--- a/dspy/clients/cache.py
++++ b/dspy/clients/cache.py
+@@ -2,6 +2,7 @@ import copy
+ import inspect
+ import logging
+ import threading
++from collections import Counter
+ from functools import wraps
+ from hashlib import sha256
+ from typing import Any, Dict, Optional
+@@ -15,6 +16,16 @@ from diskcache import FanoutCache
+ logger = logging.getLogger(__name__)
+ 
+ 
++def _get_cache_usage_tracker():
++    """Return the active cache usage tracker, if any.
++
++    Imported lazily to avoid a circular import between `dspy.clients.cache` and `dspy.dsp.utils.settings`.
++    """
++    from dspy.dsp.utils.settings import settings
++
++    return getattr(settings, "usage_tracker", None)
++
++
+ class Cache:
+     """DSPy Cache
+ 
+@@ -59,6 +70,56 @@ class Cache:
+ 
+         self._lock = threading.RLock()
+ 
++        # Cache statistics. `hits` is the total number of cache hits, while `mem_hits` and
++        # `disk_hits` break it down by cache layer.
++        self.hits = Counter()
++        self.mem_hits = Counter()
++        self.disk_hits = Counter()
++        self.misses = Counter()
++
++    def stats(self) -> Dict[str, int]:
++        """Return the cache statistics accumulated so far.
++
++        Returns:
++            A dictionary with the keys ``hits``, ``mem_hits``, ``disk_hits`` and ``misses``.
++        """
++        with self._lock:
++            return {
++                "hits": sum(self.hits.values()),
++                "mem_hits": sum(self.mem_hits.values()),
++                "disk_hits": sum(self.disk_hits.values()),
++                "misses": sum(self.misses.values()),
++            }
++
++    def reset_stats(self) -> None:
++        """Reset all cache statistics to zero."""
++        with self._lock:
++            self.hits.clear()
++            self.mem_hits.clear()
++            self.disk_hits.clear()
++            self.misses.clear()
++
++    def _record_hit(self, layer: str) -> None:
++        with self._lock:
++            self.hits["total"] += 1
++            if layer == "mem":
++                self.mem_hits["total"] += 1
++            else:
++                self.disk_hits["total"] += 1
++
++        tracker = _get_cache_usage_tracker()
++        if tracker is not None:
++            tracker.record_cache_event("hits")
++            tracker.record_cache_event(f"{layer}_hits")
++
++    def _record_miss(self) -> None:
++        with self._lock:
++            self.misses["total"] += 1
++
++        tracker = _get_cache_usage_tracker()
++        if tracker is not None:
++            tracker.record_cache_event("misses")
++
+     def __contains__(self, key: str) -> bool:
+         """Check if a key is in the cache."""
+         return key in self.memory_cache or key in self.disk_cache
+@@ -106,13 +167,16 @@ class Cache:
+         if self.enable_memory_cache and key in self.memory_cache:
+             with self._lock:
+                 response = self.memory_cache[key]
++            self._record_hit("mem")
+         elif self.enable_disk_cache and key in self.disk_cache:
+             # Found on disk but not in memory cache, add to memory cache
+             response = self.disk_cache[key]
+             if self.enable_memory_cache:
+                 with self._lock:
+                     self.memory_cache[key] = response
++            self._record_hit("disk")
+         else:
++            self._record_miss()
+             return None
+ 
+         response = copy.deepcopy(response)
+diff --git a/dspy/primitives/prediction.py b/dspy/primitives/prediction.py
+index 670b816b..67895f80 100644
+--- a/dspy/primitives/prediction.py
++++ b/dspy/primitives/prediction.py
+@@ -10,6 +10,7 @@ class Prediction(Example):
+ 
+         self._completions = None
+         self._lm_usage = None
++        self._cache_usage = None
+ 
+     def get_lm_usage(self):
+         return self._lm_usage
+@@ -17,6 +18,12 @@ class Prediction(Example):
+     def set_lm_usage(self, value):
+         self._lm_usage = value
+ 
++    def get_cache_usage(self):
++        return getattr(self, "_cache_usage", None)
++
++    def set_cache_usage(self, value):
++        self._cache_usage = value
++
+     @classmethod
+     def from_completions(cls, list_or_dict, signature=None):
+         obj = cls()
+diff --git a/dspy/primitives/program.py b/dspy/primitives/program.py
+index 39457c36..f24cabd1 100644
+--- a/dspy/primitives/program.py
++++ b/dspy/primitives/program.py
+@@ -59,6 +59,7 @@ class Module(BaseModule, metaclass=ProgramMeta):
+                 with track_usage() as usage_tracker:
+                     output = self.forward(*args, **kwargs)
+                 output.set_lm_usage(usage_tracker.get_total_tokens())
++                output.set_cache_usage(usage_tracker.get_cache_usage())
+                 return output
+ 
+             return self.forward(*args, **kwargs)
+@@ -73,8 +74,9 @@ class Module(BaseModule, metaclass=ProgramMeta):
+             if settings.track_usage and thread_local_overrides.get().get("usage_tracker") is None:
+                 with track_usage() as usage_tracker:
+                     output = await self.aforward(*args, **kwargs)
+-                    output.set_lm_usage(usage_tracker.get_total_tokens())
+-                    return output
++                output.set_lm_usage(usage_tracker.get_total_tokens())
++                output.set_cache_usage(usage_tracker.get_cache_usage())
++                return output
+ 
+             return await self.aforward(*args, **kwargs)
+ 
+diff --git a/dspy/utils/usage_tracker.py b/dspy/utils/usage_tracker.py
+index 5199f3ad..63a36af8 100644
+--- a/dspy/utils/usage_tracker.py
++++ b/dspy/utils/usage_tracker.py
+@@ -1,11 +1,13 @@
+ """Usage tracking utilities for DSPy."""
+ 
+-from collections import defaultdict
++from collections import Counter, defaultdict
+ from contextlib import contextmanager
+-from typing import Any
++from typing import Any, Dict
+ 
+ from dspy.dsp.utils.settings import settings
+ 
++CACHE_STAT_KEYS = ("hits", "mem_hits", "disk_hits", "misses")
++
+ 
+ class UsageTracker:
+     """Tracks LM usage data within a context."""
+@@ -19,6 +21,8 @@ class UsageTracker:
+         #     ],
+         # }
+         self.usage_data = defaultdict(list)
++        # Cache events observed within the context, e.g. {"hits": 2, "mem_hits": 1, "disk_hits": 1, "misses": 3}.
++        self.cache_usage = Counter()
+ 
+     def _flatten_usage_entry(self, usage_entry) -> dict[str, dict[str, Any]]:
+         result = dict(usage_entry)
+@@ -59,6 +63,14 @@ class UsageTracker:
+             total_usage_by_lm[lm] = total_usage
+         return total_usage_by_lm
+ 
++    def record_cache_event(self, event: str) -> None:
++        """Record a single cache event, e.g. ``"hits"``, ``"mem_hits"``, ``"disk_hits"`` or ``"misses"``."""
++        self.cache_usage[event] += 1
++
++    def get_cache_usage(self) -> Dict[str, int]:
++        """Return the cache events observed so far, with all known keys present."""
++        return {key: self.cache_usage[key] for key in CACHE_STAT_KEYS}
++
+ 
+ @contextmanager
+ def track_usage():
+diff --git a/tests/clients/test_cache.py b/tests/clients/test_cache.py
+index edff1485..505dfc0b 100644
+--- a/tests/clients/test_cache.py
++++ b/tests/clients/test_cache.py
+@@ -280,3 +280,45 @@ async def test_request_cache_decorator_async(cache):
+         # Call with different arguments should compute again
+         result3 = await test_function(prompt="Different", model="openai/gpt-4o-mini")
+         assert result3 == "Response for Different with openai/gpt-4o-mini"
++
++
++def test_cache_stats_track_hits_and_misses(cache_config):
++    cache = Cache(**cache_config)
++
++    assert cache.stats() == {"hits": 0, "mem_hits": 0, "disk_hits": 0, "misses": 0}
++
++    cache.put({"prompt": "hello"}, "response")
++
++    # Memory hit
++    assert cache.get({"prompt": "hello"}) == "response"
++    assert cache.stats() == {"hits": 1, "mem_hits": 1, "disk_hits": 0, "misses": 0}
++
++    # Disk hit (memory cache cleared, entry promoted back to memory)
++    cache.reset_memory_cache()
++    assert cache.get({"prompt": "hello"}) == "response"
++    assert cache.stats() == {"hits": 2, "mem_hits": 1, "disk_hits": 1, "misses": 0}
++    assert cache.get({"prompt": "hello"}) == "response"
++    assert cache.stats() == {"hits": 3, "mem_hits": 2, "disk_hits": 1, "misses": 0}
++
++    # Miss
++    assert cache.get({"prompt": "unknown"}) is None
++    assert cache.stats() == {"hits": 3, "mem_hits": 2, "disk_hits": 1, "misses": 1}
++
++    cache.reset_stats()
++    assert cache.stats() == {"hits": 0, "mem_hits": 0, "disk_hits": 0, "misses": 0}
++
++
++def test_global_cache_stats(cache_config):
++    import dspy
++
++    cache = Cache(**cache_config)
++    with patch("dspy.cache", cache):
++        dspy.cache.reset_stats()
++        cache.put({"prompt": "hello"}, "response")
++        cache.get({"prompt": "hello"})
++        cache.get({"prompt": "unknown"})
++
++        assert dspy.cache.stats() == {"hits": 1, "mem_hits": 1, "disk_hits": 0, "misses": 1}
++
++        dspy.cache.reset_stats()
++        assert dspy.cache.stats() == {"hits": 0, "mem_hits": 0, "disk_hits": 0, "misses": 0}
+diff --git a/tests/predict/test_predict.py b/tests/predict/test_predict.py
+index e60cd14e..65387b98 100644
+--- a/tests/predict/test_predict.py
++++ b/tests/predict/test_predict.py
+@@ -3,6 +3,7 @@ import copy
+ import enum
+ import time
+ import types
++import uuid
+ from datetime import datetime
+ from unittest.mock import patch
+ 
+@@ -509,6 +510,30 @@ def test_lm_usage():
+         assert result.get_lm_usage()["openai/gpt-4o-mini"]["total_tokens"] == 10
+ 
+ 
++def test_cache_usage():
++    program = Predict("question -> answer")
++    question = f"What is the capital of France? {uuid.uuid4()}"
++
++    def fake_completion(*args, **kwargs):
++        return ModelResponse(
++            choices=[{"message": {"content": "[[ ## answer ## ]]\nParis"}}],
++            usage={"total_tokens": 10},
++        )
++
++    with patch("dspy.clients.lm.litellm_completion", fake_completion):
++        with dspy.context(lm=dspy.LM("openai/gpt-4o-mini", cache=True), track_usage=True):
++            first = program(question=question)
++            assert first.get_cache_usage() == {"hits": 0, "mem_hits": 0, "disk_hits": 0, "misses": 1}
++
++            second = program(question=question)
++            assert second.get_cache_usage() == {"hits": 1, "mem_hits": 1, "disk_hits": 0, "misses": 0}
++
++        # Cache usage is not tracked when `track_usage` is disabled.
++        with dspy.context(lm=dspy.LM("openai/gpt-4o-mini", cache=True), track_usage=False):
++            third = program(question=question)
++            assert third.get_cache_usage() is None
++
++
+ def test_lm_usage_with_parallel():
+     program = Predict("question -> answer")
+ 
+diff --git a/tests/utils/test_usage_tracker.py b/tests/utils/test_usage_tracker.py
+index 70244b32..2841db6d 100644
+--- a/tests/utils/test_usage_tracker.py
++++ b/tests/utils/test_usage_tracker.py
+@@ -229,3 +229,27 @@ def test_merge_usage_entries_with_none_values():
+     assert total_usage["gpt-4o-mini"]["completion_tokens_details"]["audio_tokens"] == 1
+     assert total_usage["gpt-4o-mini"]["completion_tokens_details"]["accepted_prediction_tokens"] == 1
+     assert total_usage["gpt-4o-mini"]["completion_tokens_details"]["rejected_prediction_tokens"] == 1
++
++
++def test_cache_usage_tracking():
++    tracker = UsageTracker()
++    assert tracker.get_cache_usage() == {"hits": 0, "mem_hits": 0, "disk_hits": 0, "misses": 0}
++
++    tracker.record_cache_event("hits")
++    tracker.record_cache_event("mem_hits")
++    tracker.record_cache_event("misses")
++
++    assert tracker.get_cache_usage() == {"hits": 1, "mem_hits": 1, "disk_hits": 0, "misses": 1}
++
++
++def test_cache_usage_tracked_in_context():
++    from dspy.clients.cache import Cache
++
++    cache = Cache(enable_disk_cache=False, enable_memory_cache=True, disk_cache_dir="")
++    cache.put({"prompt": "hello"}, "response")
++
++    with track_usage() as tracker:
++        cache.get({"prompt": "hello"})
++        cache.get({"prompt": "unknown"})
++
++    assert tracker.get_cache_usage() == {"hits": 1, "mem_hits": 1, "disk_hits": 0, "misses": 1}

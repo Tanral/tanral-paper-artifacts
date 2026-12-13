@@ -1,0 +1,201 @@
+diff --git a/res/css/views/auth/_AuthBody.pcss b/res/css/views/auth/_AuthBody.pcss
+index f3859dea2f..b0dae58aaa 100644
+--- a/res/css/views/auth/_AuthBody.pcss
++++ b/res/css/views/auth/_AuthBody.pcss
+@@ -111,6 +111,11 @@ limitations under the License.
+         margin-top: 2px;
+     }
+ 
++    .mx_AuthBody_registrationTokenHelper,
++    .mx_AuthBody_registrationTokenNotice {
++        margin-bottom: $spacing-16;
++    }
++
+     .mx_Field input {
+         box-sizing: border-box;
+     }
+diff --git a/src/components/views/auth/InteractiveAuthEntryComponents.tsx b/src/components/views/auth/InteractiveAuthEntryComponents.tsx
+index 78fcdf7c2e..7002d126f8 100644
+--- a/src/components/views/auth/InteractiveAuthEntryComponents.tsx
++++ b/src/components/views/auth/InteractiveAuthEntryComponents.tsx
+@@ -692,6 +692,92 @@ export class MsisdnAuthEntry extends React.Component<IMsisdnAuthEntryProps, IMsi
+     }
+ }
+ 
++interface IRegistrationTokenAuthEntryState {
++    token: string;
++}
++
++export class RegistrationTokenAuthEntry extends React.Component<IAuthEntryProps, IRegistrationTokenAuthEntryState> {
++    public static LOGIN_TYPE = "m.login.registration_token";
++    public static UNSTABLE_LOGIN_TYPE = "org.matrix.msc3231.login.registration_token";
++
++    public constructor(props: IAuthEntryProps) {
++        super(props);
++
++        this.state = {
++            token: "",
++        };
++    }
++
++    public componentDidMount(): void {
++        this.props.onPhaseChange(DEFAULT_PHASE);
++    }
++
++    private onSubmit = (e: FormEvent): void => {
++        e.preventDefault();
++        if (this.props.busy) return;
++
++        this.props.submitAuthDict({
++            type: this.props.loginType,
++            token: this.state.token,
++        });
++    };
++
++    private onTokenFieldChange = (ev: ChangeEvent<HTMLInputElement>): void => {
++        // enable the submit button iff the token is non-empty
++        this.setState({
++            token: ev.target.value,
++        });
++    };
++
++    public render(): JSX.Element {
++        const tokenBoxClass = classNames({
++            error: this.props.errorText,
++        });
++
++        let submitButtonOrSpinner;
++        if (this.props.busy) {
++            submitButtonOrSpinner = <Spinner />;
++        } else {
++            submitButtonOrSpinner = (
++                <input
++                    type="submit"
++                    className="mx_Dialog_primary"
++                    disabled={!this.state.token}
++                    value={_t("Continue")}
++                />
++            );
++        }
++
++        let errorSection;
++        if (this.props.errorText) {
++            errorSection = (
++                <div className="error" role="alert">
++                    {this.props.errorText}
++                </div>
++            );
++        }
++
++        return (
++            <div>
++                <p>{_t("Enter your registration token below.")}</p>
++                <form onSubmit={this.onSubmit} className="mx_InteractiveAuthEntryComponents_passwordSection">
++                    <Field
++                        className={tokenBoxClass}
++                        type="text"
++                        name="registrationTokenField"
++                        label={_t("Registration token")}
++                        autoFocus={true}
++                        value={this.state.token}
++                        onChange={this.onTokenFieldChange}
++                    />
++                    {errorSection}
++                    <div className="mx_button_row">{submitButtonOrSpinner}</div>
++                </form>
++            </div>
++        );
++    }
++}
++
+ interface ISSOAuthEntryProps extends IAuthEntryProps {
+     continueText?: string;
+     continueKind?: string;
+@@ -904,7 +990,7 @@ export interface IStageComponent extends React.ComponentClass<React.PropsWithRef
+     focus?(): void;
+ }
+ 
+-export default function getEntryComponentForLoginType(loginType: AuthType): IStageComponent {
++export default function getEntryComponentForLoginType(loginType: string): IStageComponent {
+     switch (loginType) {
+         case AuthType.Password:
+             return PasswordAuthEntry;
+@@ -914,6 +1000,9 @@ export default function getEntryComponentForLoginType(loginType: AuthType): ISta
+             return EmailIdentityAuthEntry;
+         case AuthType.Msisdn:
+             return MsisdnAuthEntry;
++        case RegistrationTokenAuthEntry.LOGIN_TYPE:
++        case RegistrationTokenAuthEntry.UNSTABLE_LOGIN_TYPE:
++            return RegistrationTokenAuthEntry;
+         case AuthType.Terms:
+             return TermsAuthEntry;
+         case AuthType.Sso:
+diff --git a/src/components/views/auth/RegistrationForm.tsx b/src/components/views/auth/RegistrationForm.tsx
+index 3f41cb6127..cac165e61f 100644
+--- a/src/components/views/auth/RegistrationForm.tsx
++++ b/src/components/views/auth/RegistrationForm.tsx
+@@ -35,6 +35,7 @@ import RegistrationEmailPromptDialog from "../dialogs/RegistrationEmailPromptDia
+ import CountryDropdown from "./CountryDropdown";
+ import PassphraseConfirmField from "./PassphraseConfirmField";
+ import { PosthogAnalytics } from "../../../PosthogAnalytics";
++import { RegistrationTokenAuthEntry } from "./InteractiveAuthEntryComponents";
+ 
+ enum RegistrationField {
+     Email = "field_email",
+@@ -438,6 +439,27 @@ export default class RegistrationForm extends React.PureComponent<IProps, IState
+         return true;
+     }
+ 
++    /**
++     * Whether the homeserver requires a registration token to complete registration.
++     */
++    private showRegistrationToken(): boolean {
++        return (
++            this.authStepIsUsed(RegistrationTokenAuthEntry.LOGIN_TYPE) ||
++            this.authStepIsUsed(RegistrationTokenAuthEntry.UNSTABLE_LOGIN_TYPE)
++        );
++    }
++
++    private renderRegistrationTokenNotice(): JSX.Element {
++        if (!this.showRegistrationToken()) {
++            return null;
++        }
++        return (
++            <div className="mx_AuthBody_registrationTokenHelper mx_AuthBody_registrationTokenNotice">
++                {_t("You need a token from the homeserver administrator to register.")}
++            </div>
++        );
++    }
++
+     private renderEmail(): JSX.Element {
+         if (!this.showEmail()) {
+             return null;
+@@ -550,6 +572,7 @@ export default class RegistrationForm extends React.PureComponent<IProps, IState
+ 
+         return (
+             <div>
++                {this.renderRegistrationTokenNotice()}
+                 <form onSubmit={this.onSubmit}>
+                     <div className="mx_AuthBody_fieldRow">{this.renderUsername()}</div>
+                     <div className="mx_AuthBody_fieldRow">
+diff --git a/src/i18n/strings/en_EN.json b/src/i18n/strings/en_EN.json
+index a8e1a3a7ee..69d0829209 100644
+--- a/src/i18n/strings/en_EN.json
++++ b/src/i18n/strings/en_EN.json
+@@ -3258,6 +3258,8 @@
+     "Doesn't look like a valid email address": "Doesn't look like a valid email address",
+     "Confirm your identity by entering your account password below.": "Confirm your identity by entering your account password below.",
+     "Password": "Password",
++    "Enter your registration token below.": "Enter your registration token below.",
++    "Registration token": "Registration token",
+     "Missing captcha public key in homeserver configuration. Please report this to your homeserver administrator.": "Missing captcha public key in homeserver configuration. Please report this to your homeserver administrator.",
+     "Please review and accept all of the homeserver's policies": "Please review and accept all of the homeserver's policies",
+     "Please review and accept the policies of this homeserver:": "Please review and accept the policies of this homeserver:",
+@@ -3313,6 +3315,7 @@
+     "Someone already has that username. Try another or if it is you, sign in below.": "Someone already has that username. Try another or if it is you, sign in below.",
+     "Phone (optional)": "Phone (optional)",
+     "Register": "Register",
++    "You need a token from the homeserver administrator to register.": "You need a token from the homeserver administrator to register.",
+     "Add an email to be able to reset your password.": "Add an email to be able to reset your password.",
+     "Use email or phone to optionally be discoverable by existing contacts.": "Use email or phone to optionally be discoverable by existing contacts.",
+     "Use email to optionally be discoverable by existing contacts.": "Use email to optionally be discoverable by existing contacts.",

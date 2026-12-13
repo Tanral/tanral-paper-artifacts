@@ -1,0 +1,155 @@
+diff --git a/src/datasets/features/image.py b/src/datasets/features/image.py
+index 7555e160a..5e26f9076 100644
+--- a/src/datasets/features/image.py
++++ b/src/datasets/features/image.py
+@@ -62,9 +62,14 @@ class Image:
+     Args:
+         mode (`str`, *optional*):
+             The mode to convert the image to. If `None`, the native mode of the image is used.
++            Images in "CMYK" mode are always converted to "RGB" since most models and
++            visualization tools don't support CMYK.
+         decode (`bool`, defaults to `True`):
+             Whether to decode the image data. If `False`,
+             returns the underlying dictionary in the format `{"path": image_path, "bytes": image_bytes}`.
++        crop_margin (`int`, *optional*):
++            Number of pixels to crop from each of the four edges of the image when decoding.
++            This is useful to remove watermarks or borders. If `None`, the image is not cropped.
+ 
+     Examples:
+ 
+@@ -84,6 +89,7 @@ class Image:
+     mode: Optional[str] = None
+     decode: bool = True
+     id: Optional[str] = None
++    crop_margin: Optional[int] = None
+     # Automatically constructed
+     dtype: ClassVar[str] = "PIL.Image.Image"
+     pa_type: ClassVar[Any] = pa.struct({"bytes": pa.binary(), "path": pa.string()})
+@@ -186,10 +192,32 @@ class Image:
+         else:
+             image = PIL.Image.open(BytesIO(bytes_))
+         image.load()  # to avoid "Too many open files" errors
++        if image.mode == "CMYK":
++            # CMYK images are not supported by most vision models and visualization tools
++            image = image.convert("RGB")
+         if self.mode and self.mode != image.mode:
+             image = image.convert(self.mode)
++        if self.crop_margin is not None:
++            image = self._crop_image(image)
+         return image
+ 
++    def _crop_image(self, image: "PIL.Image.Image") -> "PIL.Image.Image":
++        """Crop a uniform margin of `crop_margin` pixels from each edge of the image."""
++        margin = self.crop_margin
++        if not isinstance(margin, int) or isinstance(margin, bool):
++            raise TypeError(f"crop_margin must be an integer, but got {type(margin).__name__}.")
++        if margin < 0:
++            raise ValueError(f"crop_margin must be a non-negative integer, but got {margin}.")
++        width, height = image.size
++        if 2 * margin >= width or 2 * margin >= height:
++            raise ValueError(
++                f"crop_margin={margin} is too large for an image of size {width}x{height}: "
++                "it must be smaller than half of the image width and height."
++            )
++        if margin == 0:
++            return image
++        return image.crop((margin, margin, width - margin, height - margin))
++
+     def flatten(self) -> Union["FeatureType", Dict[str, "FeatureType"]]:
+         """If in the decodable state, return the feature itself, otherwise flatten the feature into a dictionary."""
+         from .features import Value
+diff --git a/tests/features/test_image.py b/tests/features/test_image.py
+index 9a6f1f294..f58cec956 100644
+--- a/tests/features/test_image.py
++++ b/tests/features/test_image.py
+@@ -104,6 +104,90 @@ def test_image_change_mode(shared_datadir):
+     assert decoded_example.mode == "YCbCr"
+ 
+ 
++@require_pil
++def test_image_decode_cmyk(shared_datadir, tmp_path):
++    import PIL.Image
++
++    image_path = str(shared_datadir / "test_image_rgb.jpg")
++    cmyk_path = str(tmp_path / "test_image_cmyk.jpg")
++    PIL.Image.open(image_path).convert("CMYK").save(cmyk_path)
++
++    image = Image()
++    decoded_example = image.decode_example({"path": cmyk_path, "bytes": None})
++
++    assert isinstance(decoded_example, PIL.Image.Image)
++    assert decoded_example.mode == "RGB"
++    assert decoded_example.size == (640, 480)
++
++    # also works when decoding from bytes
++    with open(cmyk_path, "rb") as f:
++        decoded_example = image.decode_example({"path": None, "bytes": f.read()})
++    assert decoded_example.mode == "RGB"
++
++    # an explicit mode still takes precedence
++    decoded_example = Image(mode="L").decode_example({"path": cmyk_path, "bytes": None})
++    assert decoded_example.mode == "L"
++
++
++@require_pil
++def test_image_crop_margin(shared_datadir):
++    import PIL.Image
++
++    image_path = str(shared_datadir / "test_image_rgb.jpg")
++    image = Image(crop_margin=10)
++    decoded_example = image.decode_example({"path": image_path, "bytes": None})
++
++    assert isinstance(decoded_example, PIL.Image.Image)
++    assert decoded_example.size == (640 - 2 * 10, 480 - 2 * 10)
++    assert decoded_example.mode == "RGB"
++
++    # the cropped image keeps the center of the original image
++    original = PIL.Image.open(image_path)
++    assert decoded_example.getpixel((0, 0)) == original.getpixel((10, 10))
++
++    # also works when decoding from bytes
++    with open(image_path, "rb") as f:
++        decoded_example = image.decode_example({"path": None, "bytes": f.read()})
++    assert decoded_example.size == (640 - 2 * 10, 480 - 2 * 10)
++
++    # a margin of 0 is a no-op
++    assert Image(crop_margin=0).decode_example({"path": image_path, "bytes": None}).size == (640, 480)
++
++    # no cropping by default
++    assert Image().decode_example({"path": image_path, "bytes": None}).size == (640, 480)
++
++
++@require_pil
++def test_image_crop_margin_invalid(shared_datadir):
++    image_path = str(shared_datadir / "test_image_rgb.jpg")
++
++    with pytest.raises(ValueError):
++        Image(crop_margin=-1).decode_example({"path": image_path, "bytes": None})
++    with pytest.raises(ValueError):
++        Image(crop_margin=320).decode_example({"path": image_path, "bytes": None})
++    with pytest.raises(TypeError):
++        Image(crop_margin=1.5).decode_example({"path": image_path, "bytes": None})
++
++
++@require_pil
++def test_image_crop_margin_with_mode(shared_datadir):
++    image_path = str(shared_datadir / "test_image_rgb.jpg")
++    decoded_example = Image(mode="L", crop_margin=5).decode_example({"path": image_path, "bytes": None})
++
++    assert decoded_example.mode == "L"
++    assert decoded_example.size == (640 - 2 * 5, 480 - 2 * 5)
++
++
++@require_pil
++def test_dataset_with_image_feature_crop_margin(shared_datadir):
++    image_path = str(shared_datadir / "test_image_rgb.jpg")
++    dataset = Dataset.from_dict({"image": [image_path]}, features=Features({"image": Image(crop_margin=8)}))
++
++    assert dataset[0]["image"].size == (640 - 2 * 8, 480 - 2 * 8)
++    # the feature is preserved through serialization
++    assert dataset.features["image"].crop_margin == 8
++
++
+ @require_pil
+ def test_dataset_with_image_feature(shared_datadir):
+     import PIL.Image

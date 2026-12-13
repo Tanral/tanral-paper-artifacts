@@ -1,0 +1,150 @@
+diff --git a/tests/test_chunking.py b/tests/test_chunking.py
+new file mode 100644
+index 0000000..8a06047
+--- /dev/null
++++ b/tests/test_chunking.py
+@@ -0,0 +1,93 @@
++import pytest
++
++import tiktoken
++
++PAT_STR = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
++
++
++def make_enc() -> tiktoken.Encoding:
++    """Builds an Encoding without touching the network."""
++    mergeable_ranks = {bytes([i]): i for i in range(256)}
++    next_rank = 256
++    for piece in [b"he", b"ll", b"lo", b"hello", b" w", b"or", b"ld", b" world"]:
++        mergeable_ranks[piece] = next_rank
++        next_rank += 1
++    return tiktoken.Encoding(
++        name="chunking_test",
++        pat_str=PAT_STR,
++        mergeable_ranks=mergeable_ranks,
++        special_tokens={"<|endoftext|>": next_rank},
++    )
++
++
++def test_chunk_size_matches_manual_chunking():
++    enc = make_enc()
++    text = "hello world hello world"
++    for chunk_size in range(1, len(text) + 2):
++        expected = [enc.encode(text[i : i + chunk_size]) for i in range(0, len(text), chunk_size)]
++        assert enc.encode(text, chunk_size=chunk_size) == expected
++
++
++def test_chunk_size_roundtrip():
++    enc = make_enc()
++    text = "hello wörld 😀 hello"
++    for chunk_size in range(1, 8):
++        chunks = enc.encode(text, chunk_size=chunk_size)
++        assert "".join(enc.decode(chunk) for chunk in chunks) == text
++
++
++def test_chunk_size_larger_than_text():
++    enc = make_enc()
++    assert enc.encode("hello", chunk_size=100) == [enc.encode("hello")]
++
++
++def test_chunk_size_equal_to_text_length():
++    enc = make_enc()
++    assert enc.encode("hello", chunk_size=5) == [enc.encode("hello")]
++
++
++def test_chunk_size_empty_text():
++    enc = make_enc()
++    assert enc.encode("", chunk_size=5) == []
++
++
++def test_chunk_size_returns_list_of_lists():
++    enc = make_enc()
++    result = enc.encode("hello world", chunk_size=5)
++    assert isinstance(result, list)
++    assert all(isinstance(chunk, list) for chunk in result)
++    assert all(isinstance(token, int) for chunk in result for token in chunk)
++
++
++@pytest.mark.parametrize("chunk_size", [0, -1])
++def test_chunk_size_must_be_positive(chunk_size):
++    enc = make_enc()
++    with pytest.raises(ValueError, match="chunk_size must be a positive integer"):
++        enc.encode("hello", chunk_size=chunk_size)
++
++
++def test_chunk_size_applies_special_token_rules_per_chunk():
++    enc = make_enc()
++    text = "<|endoftext|>hello"
++    # The special token is entirely inside the first chunk, so it is still rejected.
++    with pytest.raises(ValueError, match="disallowed special token"):
++        enc.encode(text, chunk_size=13)
++    # Allowing it works, and the token lands in the chunk that contains it.
++    chunks = enc.encode(text, chunk_size=13, allowed_special="all")
++    assert chunks == [enc.encode("<|endoftext|>", allowed_special="all"), enc.encode("hello")]
++
++
++def test_chunk_size_splits_special_token_across_chunks():
++    enc = make_enc()
++    text = "<|endoftext|>hello"
++    # With a chunk size that cuts the special token in half, no chunk contains it whole,
++    # so nothing is rejected and the pieces are encoded as ordinary text.
++    chunks = enc.encode(text, chunk_size=7)
++    assert chunks == [enc.encode(text[i : i + 7]) for i in range(0, len(text), 7)]
++    assert len(chunks) == 3
++
++
++def test_chunk_size_does_not_change_default_behaviour():
++    enc = make_enc()
++    assert enc.encode("hello world") == [259, 263]
++    assert enc.encode("hello world", chunk_size=None) == [259, 263]
+diff --git a/tiktoken/core.py b/tiktoken/core.py
+index 6bc9736..c141e29 100644
+--- a/tiktoken/core.py
++++ b/tiktoken/core.py
+@@ -80,6 +80,7 @@ class Encoding:
+         self,
+         text: str,
+         *,
++        chunk_size: int | None = None,
+         allowed_special: Literal["all"] | AbstractSet[str] = set(),  # noqa: B006
+         disallowed_special: Literal["all"] | Collection[str] = "all",
+     ) -> list[int]:
+@@ -97,6 +98,18 @@ class Encoding:
+         - Setting `allowed_special` to "all" will cause this function to treat all text
+           corresponding to special tokens to be encoded as special tokens.
+ 
++        Long documents can be split into smaller segments by passing `chunk_size`, which is the
++        maximum number of characters per chunk. In that case a list of token lists is returned,
++        with one entry per chunk. Each chunk is encoded independently, so `allowed_special` and
++        `disallowed_special` are applied to each chunk separately. If `return_positions` is also
++        set, each chunk yields its own `(tokens, positions)` tuple, with positions relative to the
++        start of that chunk.
++
++        ```
++        >>> enc.encode("hellohello", chunk_size=5)
++        [[31373], [31373]]
++        ```
++
+         ```
+         >>> enc.encode("hello world")
+         [31373, 995]
+@@ -110,6 +123,19 @@ class Encoding:
+         [27, 91, 437, 1659, 5239, 91, 29]
+         ```
+         """
++        if chunk_size is not None:
++            if chunk_size <= 0:
++                raise ValueError(f"chunk_size must be a positive integer, got {chunk_size}")
++            return [
++                self.encode(
++                    text[i : i + chunk_size],
++                    allowed_special=allowed_special,
++                    disallowed_special=disallowed_special,
++                    return_positions=return_positions,
++                )
++                for i in range(0, len(text), chunk_size)
++            ]
++
+         if allowed_special == "all":
+             allowed_special = self.special_tokens_set
+         if disallowed_special == "all":

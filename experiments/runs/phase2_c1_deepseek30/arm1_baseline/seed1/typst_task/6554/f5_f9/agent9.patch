@@ -1,0 +1,169 @@
+diff --git a/crates/typst/src/foundations/str.rs b/crates/typst/src/foundations/str.rs
+index d90b6f206..dd0c79ff4 100644
+--- a/crates/typst/src/foundations/str.rs
++++ b/crates/typst/src/foundations/str.rs
+@@ -178,24 +178,100 @@ impl Str {
+ 
+     /// Extracts the first grapheme cluster of the string.
+     /// Fails with an error if the string is empty.
++    ///
++    /// If `count` is given, extracts the first `count` grapheme clusters as an
++    /// array of strings instead. Fails with an error if the string has fewer
++    /// than `count` grapheme clusters.
++    ///
++    /// ```example
++    /// #"hello".first() \
++    /// #"--hello".first(strip: "-") \
++    /// #"hello".first(count: 3)
++    /// ```
+     #[func]
+-    pub fn first(&self) -> StrResult<Str> {
+-        self.0
+-            .graphemes(true)
+-            .next()
+-            .map(Into::into)
+-            .ok_or_else(string_is_empty)
++    pub fn first(
++        &self,
++        /// A set of characters to remove from the start of the string before
++        /// extracting the first grapheme cluster.
++        #[named]
++        strip: Option<Str>,
++        /// The number of grapheme clusters to extract. If omitted, a single
++        /// string is returned instead of an array.
++        #[named]
++        count: Option<usize>,
++    ) -> StrResult<Value> {
++        let s = match &strip {
++            Some(strip) => self.0.trim_start_matches(|c| strip.as_str().contains(c)),
++            None => self.as_str(),
++        };
++
++        let Some(count) = count else {
++            return s
++                .graphemes(true)
++                .next()
++                .map(|s| Value::Str(s.into()))
++                .ok_or_else(string_is_empty);
++        };
++
++        let graphemes: Vec<_> = s.graphemes(true).collect();
++        if count > graphemes.len() {
++            return Err(count_exceeds_len(count, graphemes.len()));
++        }
++
++        Ok(graphemes[..count]
++            .iter()
++            .map(|s| Value::Str((*s).into()))
++            .collect::<Array>()
++            .into_value())
+     }
+ 
+     /// Extracts the last grapheme cluster of the string.
+     /// Fails with an error if the string is empty.
++    ///
++    /// If `count` is given, extracts the last `count` grapheme clusters as an
++    /// array of strings instead. Fails with an error if the string has fewer
++    /// than `count` grapheme clusters.
++    ///
++    /// ```example
++    /// #"hello".last() \
++    /// #"hello!!".last(strip: "!") \
++    /// #"hello".last(count: 3)
++    /// ```
+     #[func]
+-    pub fn last(&self) -> StrResult<Str> {
+-        self.0
+-            .graphemes(true)
+-            .next_back()
+-            .map(Into::into)
+-            .ok_or_else(string_is_empty)
++    pub fn last(
++        &self,
++        /// A set of characters to remove from the end of the string before
++        /// extracting the last grapheme cluster.
++        #[named]
++        strip: Option<Str>,
++        /// The number of grapheme clusters to extract. If omitted, a single
++        /// string is returned instead of an array.
++        #[named]
++        count: Option<usize>,
++    ) -> StrResult<Value> {
++        let s = match &strip {
++            Some(strip) => self.0.trim_end_matches(|c| strip.as_str().contains(c)),
++            None => self.as_str(),
++        };
++
++        let Some(count) = count else {
++            return s
++                .graphemes(true)
++                .next_back()
++                .map(|s| Value::Str(s.into()))
++                .ok_or_else(string_is_empty);
++        };
++
++        let graphemes: Vec<_> = s.graphemes(true).collect();
++        if count > graphemes.len() {
++            return Err(count_exceeds_len(count, graphemes.len()));
++        }
++
++        Ok(graphemes[graphemes.len() - count..]
++            .iter()
++            .map(|s| Value::Str((*s).into()))
++            .collect::<Array>()
++            .into_value())
+     }
+ 
+     /// Extracts the first grapheme cluster after the specified index. Returns
+@@ -835,6 +911,14 @@ fn string_is_empty() -> EcoString {
+     "string is empty".into()
+ }
+ 
++/// The error message for when `count` exceeds the string's length.
++#[cold]
++fn count_exceeds_len(count: usize, len: usize) -> EcoString {
++    eco_format!(
++        "count exceeds the number of characters in the string (count: {count}, len: {len})"
++    )
++}
++
+ /// A regular expression.
+ ///
+ /// Can be used as a [show rule selector]($styling/#show-rules) and with
+diff --git a/tests/suite/foundations/str.typ b/tests/suite/foundations/str.typ
+index 56756416d..c289f86f3 100644
+--- a/tests/suite/foundations/str.typ
++++ b/tests/suite/foundations/str.typ
+@@ -97,6 +97,32 @@
+ #test("🏳️‍🌈A🏳️‍⚧️".first(), "🏳️‍🌈")
+ #test("🏳️‍🌈A🏳️‍⚧️".last(), "🏳️‍⚧️")
+ 
++--- string-first-strip ---
++// Test the `strip` parameter of the `first` method.
++#test("--foo".first(strip: "- "), "f")
++#test("[item]".first(strip: "["), "i")
++#test("  hello".first(strip: " "), "h")
++#test("hello".first(strip: "-"), "h")
++#test("hello".first(strip: ""), "h")
++#test("🏳️‍🌈A".first(strip: "A"), "🏳️‍🌈")
++
++--- string-last-strip ---
++// Test the `strip` parameter of the `last` method.
++#test("bar!!".last(strip: "!?"), "r")
++#test("item]".last(strip: "]"), "m")
++#test("hello  ".last(strip: " "), "o")
++#test("hello".last(strip: "!"), "o")
++#test("hello".last(strip: ""), "o")
++#test("A🏳️‍⚧️".last(strip: "A"), "🏳️‍⚧️")
++
++--- string-first-strip-empty ---
++// Error: 2-24 string is empty
++#"--".first(strip: "-")
++
++--- string-last-strip-empty ---
++// Error: 2-23 string is empty
++#"!!".last(strip: "!")
++
+ --- string-first-empty ---
+ // Error: 2-12 string is empty
+ #"".first()

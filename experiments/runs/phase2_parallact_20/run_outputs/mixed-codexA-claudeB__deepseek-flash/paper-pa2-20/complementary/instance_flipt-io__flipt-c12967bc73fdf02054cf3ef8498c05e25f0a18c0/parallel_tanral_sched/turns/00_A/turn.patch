@@ -1,0 +1,188 @@
+diff --git a/internal/server/auth/middleware.go b/internal/server/auth/middleware.go
+index c11a60d1..562a2643 100644
+--- a/internal/server/auth/middleware.go
++++ b/internal/server/auth/middleware.go
+@@ -2,6 +2,7 @@ package auth
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"net/http"
+ 	"strings"
+ 	"time"
+@@ -110,6 +111,15 @@ func UnaryInterceptor(logger *zap.Logger, authenticator Authenticator, o ...cont
+ 			logger.Error("unauthenticated",
+ 				zap.String("reason", "error retrieving authentication for client token"),
+ 				zap.Error(err))
++
++			if errors.Is(err, context.Canceled) {
++				return ctx, status.Error(codes.Canceled, err.Error())
++			}
++
++			if errors.Is(err, context.DeadlineExceeded) {
++				return ctx, status.Error(codes.DeadlineExceeded, err.Error())
++			}
++
+ 			return ctx, errUnauthenticated
+ 		}
+ 
+diff --git a/internal/server/auth/middleware_test.go b/internal/server/auth/middleware_test.go
+index 226ae38b..9d3e3eb4 100644
+--- a/internal/server/auth/middleware_test.go
++++ b/internal/server/auth/middleware_test.go
+@@ -2,6 +2,7 @@ package auth
+ 
+ import (
+ 	"context"
++	"fmt"
+ 	"testing"
+ 	"time"
+ 
+@@ -13,13 +14,21 @@ import (
+ 	authrpc "go.flipt.io/flipt/rpc/flipt/auth"
+ 	"go.uber.org/zap/zaptest"
+ 	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
+ 	"google.golang.org/grpc/metadata"
++	"google.golang.org/grpc/status"
+ 	"google.golang.org/protobuf/types/known/timestamppb"
+ )
+ 
+ // fakeserver is used to test skipping auth
+ var fakeserver struct{}
+ 
++type middlewareContextErrorAuthenticatorFunc func(context.Context, string) (*authrpc.Authentication, error)
++
++func (f middlewareContextErrorAuthenticatorFunc) GetAuthenticationByClientToken(ctx context.Context, clientToken string) (*authrpc.Authentication, error) {
++	return f(ctx, clientToken)
++}
++
+ func TestUnaryInterceptor(t *testing.T) {
+ 	authenticator := memory.NewStore()
+ 	clientToken, storedAuth, err := authenticator.CreateAuthentication(
+@@ -143,3 +152,57 @@ func TestUnaryInterceptor(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestUnaryInterceptor_ContextErrors(t *testing.T) {
++	for _, test := range []struct {
++		name string
++		err  error
++		code codes.Code
++	}{
++		{
++			name: "context canceled",
++			err:  context.Canceled,
++			code: codes.Canceled,
++		},
++		{
++			name: "wrapped context canceled",
++			err:  fmt.Errorf("wrapped: %w", context.Canceled),
++			code: codes.Canceled,
++		},
++		{
++			name: "context deadline exceeded",
++			err:  context.DeadlineExceeded,
++			code: codes.DeadlineExceeded,
++		},
++		{
++			name: "wrapped context deadline exceeded",
++			err:  fmt.Errorf("wrapped: %w", context.DeadlineExceeded),
++			code: codes.DeadlineExceeded,
++		},
++	} {
++		test := test
++		t.Run(test.name, func(t *testing.T) {
++			var (
++				logger        = zaptest.NewLogger(t)
++				authenticator = middlewareContextErrorAuthenticatorFunc(func(context.Context, string) (*authrpc.Authentication, error) {
++					return nil, test.err
++				})
++				ctx = metadata.NewIncomingContext(context.Background(), metadata.MD{
++					"authorization": []string{"Bearer token"},
++				})
++				handler = func(ctx context.Context, req interface{}) (interface{}, error) {
++					return nil, nil
++				}
++			)
++
++			_, err := UnaryInterceptor(logger, authenticator)(
++				ctx,
++				nil,
++				&grpc.UnaryServerInfo{},
++				handler,
++			)
++			require.Error(t, err)
++			assert.Equal(t, test.code, status.Code(err))
++		})
++	}
++}
+diff --git a/internal/server/middleware/grpc/middleware.go b/internal/server/middleware/grpc/middleware.go
+index 2b182c1a..47ab4c04 100644
+--- a/internal/server/middleware/grpc/middleware.go
++++ b/internal/server/middleware/grpc/middleware.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"crypto/md5"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"time"
+ 
+@@ -56,6 +57,11 @@ func ErrorUnaryInterceptor(ctx context.Context, req interface{}, _ *grpc.UnarySe
+ 
+ 	code := codes.Internal
+ 	switch {
++	case errors.Is(err, context.Canceled),
++		errs.AsMatch[errs.ErrCanceled](err):
++		code = codes.Canceled
++	case errors.Is(err, context.DeadlineExceeded):
++		code = codes.DeadlineExceeded
+ 	case errs.AsMatch[errs.ErrNotFound](err):
+ 		code = codes.NotFound
+ 	case errs.AsMatch[errs.ErrInvalid](err),
+diff --git a/internal/server/middleware/grpc/middleware_test.go b/internal/server/middleware/grpc/middleware_test.go
+index b5afe5c7..613f42d2 100644
+--- a/internal/server/middleware/grpc/middleware_test.go
++++ b/internal/server/middleware/grpc/middleware_test.go
+@@ -2,6 +2,7 @@ package grpc_middleware
+ 
+ import (
+ 	"context"
++	"fmt"
+ 	"testing"
+ 	"time"
+ 
+@@ -108,6 +109,31 @@ func TestErrorUnaryInterceptor(t *testing.T) {
+ 			wantErr:  errors.NewErrorf[errors.ErrUnauthenticated]("user %q not found", "foo"),
+ 			wantCode: codes.Unauthenticated,
+ 		},
++		{
++			name:     "context canceled",
++			wantErr:  context.Canceled,
++			wantCode: codes.Canceled,
++		},
++		{
++			name:     "wrapped context canceled",
++			wantErr:  fmt.Errorf("wrapped: %w", context.Canceled),
++			wantCode: codes.Canceled,
++		},
++		{
++			name:     "context deadline exceeded",
++			wantErr:  context.DeadlineExceeded,
++			wantCode: codes.DeadlineExceeded,
++		},
++		{
++			name:     "wrapped context deadline exceeded",
++			wantErr:  fmt.Errorf("wrapped: %w", context.DeadlineExceeded),
++			wantCode: codes.DeadlineExceeded,
++		},
++		{
++			name:     "canceled error",
++			wantErr:  errors.ErrCanceled("foo"),
++			wantCode: codes.Canceled,
++		},
+ 		{
+ 			name:     "other error",
+ 			wantErr:  errors.New("foo"),

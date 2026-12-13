@@ -1,0 +1,122 @@
+diff --git a/applications/mail/src/app/helpers/elements.test.ts b/applications/mail/src/app/helpers/elements.test.ts
+index 2472a68f6..679265537 100644
+--- a/applications/mail/src/app/helpers/elements.test.ts
++++ b/applications/mail/src/app/helpers/elements.test.ts
+@@ -3,7 +3,7 @@ import { MailSettings } from '@proton/shared/lib/interfaces';
+ import { Message } from '@proton/shared/lib/interfaces/mail/Message';
+ 
+ import { Conversation, ConversationLabel } from '../models/conversation';
+-import { getCounterMap, getDate, isConversation, isMessage, isUnread, sort } from './elements';
++import { getCounterMap, getDate, isConversation, isMessage, isProton, isUnread, sort } from './elements';
+ 
+ describe('elements', () => {
+     describe('isConversation / isMessage', () => {
+@@ -20,6 +20,23 @@ describe('elements', () => {
+         });
+     });
+ 
++    describe('isProton', () => {
++        it('should identify Proton messages and conversations', () => {
++            const message = { ConversationID: 'conversationID', IsProton: 1 } as Message;
++            const conversation: Conversation = { ID: 'conversationID', IsProton: 1 };
++            expect(isProton(message)).toBe(true);
++            expect(isProton(conversation)).toBe(true);
++        });
++
++        it('should not identify non-Proton or missing elements', () => {
++            const message = { ConversationID: 'conversationID', IsProton: 0 } as Message;
++            const conversation: Conversation = { ID: 'conversationID' };
++            expect(isProton(message)).toBe(false);
++            expect(isProton(conversation)).toBe(false);
++            expect(isProton(undefined)).toBe(false);
++        });
++    });
++
+     describe('sort', () => {
+         it('should sort by time', () => {
+             const elements = [
+diff --git a/applications/mail/src/app/helpers/elements.ts b/applications/mail/src/app/helpers/elements.ts
+index 25bbddd6a..2777b26e8 100644
+--- a/applications/mail/src/app/helpers/elements.ts
++++ b/applications/mail/src/app/helpers/elements.ts
+@@ -7,7 +7,11 @@ import { MailSettings } from '@proton/shared/lib/interfaces';
+ import { Folder } from '@proton/shared/lib/interfaces/Folder';
+ import { Label, LabelCount } from '@proton/shared/lib/interfaces/Label';
+ import { Message } from '@proton/shared/lib/interfaces/mail/Message';
+-import { getSender, hasAttachments as messageHasAttachments } from '@proton/shared/lib/mail/messages';
++import {
++    getSender,
++    hasAttachments as messageHasAttachments,
++    isProton as messageIsProton,
++} from '@proton/shared/lib/mail/messages';
+ import diff from '@proton/utils/diff';
+ import unique from '@proton/utils/unique';
+ 
+@@ -86,6 +90,8 @@ export const isUnread = (element: Element | undefined, labelID: string | undefin
+ 
+ export const isUnreadMessage = (message: Message) => isUnread(message, undefined);
+ 
++export const isProton = (element: Element | undefined) => messageIsProton(element);
++
+ export const getLabelIDs = (element: Element | undefined, contextLabelID: string | undefined) =>
+     isMessage(element)
+         ? (element as Message | undefined)?.LabelIDs?.reduce<{ [labelID: string]: boolean | undefined }>(
+diff --git a/applications/mail/src/app/models/conversation.ts b/applications/mail/src/app/models/conversation.ts
+index 5354f366d..247e3e914 100644
+--- a/applications/mail/src/app/models/conversation.ts
++++ b/applications/mail/src/app/models/conversation.ts
+@@ -20,6 +20,7 @@ export interface Conversation {
+     NumAttachments?: number;
+     ContextNumAttachments?: number;
+     ExpirationTime?: number;
++    IsProton?: number;
+     AttachmentInfo?: { [key in MIME_TYPES]?: AttachmentInfo };
+     BimiSelector?: string | null;
+ }
+diff --git a/packages/shared/lib/interfaces/mail/Message.ts b/packages/shared/lib/interfaces/mail/Message.ts
+index dadd58211..33ee21ac6 100644
+--- a/packages/shared/lib/interfaces/mail/Message.ts
++++ b/packages/shared/lib/interfaces/mail/Message.ts
+@@ -61,6 +61,7 @@ export interface MessageMetadata {
+     ExternalID: string;
+     NumAttachments: number;
+     Flags: number;
++    IsProton?: number;
+     AttachmentInfo?: { [key in MIME_TYPES]?: AttachmentInfo };
+ }
+ 
+diff --git a/packages/shared/lib/mail/messages.ts b/packages/shared/lib/mail/messages.ts
+index d6f538520..ddc8fac32 100644
+--- a/packages/shared/lib/mail/messages.ts
++++ b/packages/shared/lib/mail/messages.ts
+@@ -96,6 +96,7 @@ export const inSigningPeriod = ({ Time = 0 }: Pick<Message, 'Time'>) =>
+     Time >= Math.max(SIGNATURE_START.USER, SIGNATURE_START.BULK);
+ export const isPGPInline = (message: Message) => isPGPEncrypted(message) && !isMIME(message);
+ export const isEO = (message?: Partial<Message>) => !!message?.Password;
++export const isProton = (message?: Partial<Message>) => !!message?.IsProton;
+ export const addReceived = (Flags = 0) => setBit(Flags, MESSAGE_FLAGS.FLAG_RECEIVED);
+ 
+ export const isBounced = (message: Pick<Message, 'Sender' | 'Subject'>) => {
+diff --git a/packages/shared/test/mail/message.spec.ts b/packages/shared/test/mail/message.spec.ts
+index 6a0c4906b..9ab2940e5 100644
+--- a/packages/shared/test/mail/message.spec.ts
++++ b/packages/shared/test/mail/message.spec.ts
+@@ -1,5 +1,17 @@
+ import { Message } from '../../lib/interfaces/mail/Message';
+-import { isBounced } from '../../lib/mail/messages';
++import { isBounced, isProton } from '../../lib/mail/messages';
++
++describe('isProton helper', () => {
++    it('should return true when a message originates from Proton', () => {
++        expect(isProton({ IsProton: 1 } as Message)).toEqual(true);
++    });
++
++    it('should return false when a message does not originate from Proton', () => {
++        expect(isProton({ IsProton: 0 } as Message)).toEqual(false);
++        expect(isProton({} as Message)).toEqual(false);
++        expect(isProton(undefined)).toEqual(false);
++    });
++});
+ 
+ describe('isBounced helper', () => {
+     const generateMessage = (sender: string, subject: string) =>

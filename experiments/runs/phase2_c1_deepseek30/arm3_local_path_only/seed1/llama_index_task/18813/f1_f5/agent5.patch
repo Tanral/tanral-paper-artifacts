@@ -1,0 +1,190 @@
+diff --git a/llama-index-core/llama_index/core/base/llms/types.py b/llama-index-core/llama_index/core/base/llms/types.py
+index dedf4ad1e..5b7bcf76f 100644
+--- a/llama-index-core/llama_index/core/base/llms/types.py
++++ b/llama-index-core/llama_index/core/base/llms/types.py
+@@ -10,6 +10,7 @@ from typing import (
+     Annotated,
+     Any,
+     AsyncGenerator,
++    Callable,
+     Generator,
+     List,
+     Literal,
+@@ -118,12 +119,18 @@ class ImageBlock(BaseModel):
+             as_base64 (bool): whether the resolved image should be returned as base64-encoded bytes
+ 
+         """
+-        return resolve_binary(
++        buffer = resolve_binary(
+             raw_bytes=self.image,
+             path=self.path,
+             url=str(self.url) if self.url else None,
+             as_base64=as_base64,
+         )
++        buffer.seek(0, 2)
++        size = buffer.tell()
++        buffer.seek(0)
++        if size == 0:
++            raise ValueError("resolve_image returned zero bytes")
++        return buffer
+ 
+ 
+ class AudioBlock(BaseModel):
+@@ -170,20 +177,37 @@ class AudioBlock(BaseModel):
+             guess = filetype.guess(audio_data)
+             self.format = guess.extension if guess else None
+ 
+-    def resolve_audio(self, as_base64: bool = False) -> BytesIO:
++    def resolve_audio(
++        self,
++        as_base64: bool = False,
++        on_resolve: Optional[Callable[[int], None]] = None,
++    ) -> BytesIO:
+         """
+         Resolve an audio such that PIL can read it.
+ 
+         Args:
+             as_base64 (bool): whether the resolved audio should be returned as base64-encoded bytes
++            on_resolve (Optional[Callable[[int], None]]): optional callback invoked with the
++                final byte length of the resolved audio buffer
+ 
+         """
+-        return resolve_binary(
++        audio_buffer = resolve_binary(
+             raw_bytes=self.audio,
+             path=self.path,
+             url=str(self.url) if self.url else None,
+             as_base64=as_base64,
+         )
++        audio_buffer.seek(0, 2)
++        size = audio_buffer.tell()
++        audio_buffer.seek(0)
++        if size == 0:
++            raise ValueError("resolve_audio returned zero bytes")
++
++        if on_resolve is not None:
++            on_resolve(len(audio_buffer.getvalue()))
++
++        return audio_buffer
++
+ 
+ class DocumentBlock(BaseModel):
+     block_type: Literal["document"] = "document"
+@@ -215,12 +239,18 @@ class DocumentBlock(BaseModel):
+         """
+         Resolve a document such that it is represented by a BufferIO object.
+         """
+-        return resolve_binary(
++        buffer = resolve_binary(
+             raw_bytes=self.data,
+             path=self.path,
+             url=str(self.url) if self.url else None,
+             as_base64=False,
+         )
++        buffer.seek(0, 2)
++        size = buffer.tell()
++        buffer.seek(0)
++        if size == 0:
++            raise ValueError("resolve_document returned zero bytes")
++        return buffer
+ 
+     def _get_b64_string(self, data_buffer: BytesIO) -> str:
+         """
+diff --git a/llama-index-core/tests/base/llms/test_types.py b/llama-index-core/tests/base/llms/test_types.py
+index 0eb7c6161..4cc1a07c4 100644
+--- a/llama-index-core/tests/base/llms/test_types.py
++++ b/llama-index-core/tests/base/llms/test_types.py
+@@ -6,6 +6,7 @@ import pytest
+ import httpx
+ 
+ from llama_index.core.base.llms.types import (
++    AudioBlock,
+     ChatMessage,
+     ChatResponse,
+     CompletionResponse,
+@@ -215,6 +216,47 @@ def test_completion_response():
+     assert str(cr) == "some text"
+ 
+ 
++def test_audio_block_resolve_audio_default_no_callback():
++    audio = AudioBlock(audio=b"fake-audio-bytes")
++    buffer = audio.resolve_audio()
++    assert isinstance(buffer, BytesIO)
++    assert buffer.getvalue() == b"fake-audio-bytes"
++
++
++def test_audio_block_resolve_audio_calls_on_resolve():
++    audio = AudioBlock(audio=b"fake-audio-bytes")
++    sizes: list[int] = []
++    buffer = audio.resolve_audio(on_resolve=sizes.append)
++    assert sizes == [len(buffer.getvalue())]
++    assert sizes == [len(b"fake-audio-bytes")]
++
++
++def test_audio_block_resolve_audio_on_resolve_with_base64():
++    audio = AudioBlock(audio=b"fake-audio-bytes")
++    sizes: list[int] = []
++    buffer = audio.resolve_audio(as_base64=True, on_resolve=sizes.append)
++    assert sizes == [len(buffer.getvalue())]
++    assert sizes == [len(base64.b64encode(b"fake-audio-bytes"))]
++
++
++def test_audio_block_resolve_audio_on_resolve_with_path(tmp_path: Path):
++    audio_path = tmp_path / "test.audio"
++    audio_path.write_bytes(b"path-audio-bytes")
++    audio = AudioBlock(path=audio_path)
++    sizes: list[int] = []
++    buffer = audio.resolve_audio(on_resolve=sizes.append)
++    assert sizes == [len(buffer.getvalue())]
++    assert sizes == [len(b"path-audio-bytes")]
++
++
++def test_audio_block_resolve_audio_on_resolve_empty_audio():
++    audio = AudioBlock(audio=b"")
++    sizes: list[int] = []
++    with pytest.raises(ValueError, match="resolve_audio returned zero bytes"):
++        audio.resolve_audio(on_resolve=sizes.append)
++    assert sizes == []
++
++
+ def test_document_block_from_bytes(mock_pdf_bytes: bytes, pdf_base64: bytes):
+     document = DocumentBlock(data=mock_pdf_bytes, document_mimetype="application/pdf")
+     assert document.title == "input_document"
+@@ -278,3 +320,37 @@ def test_document_block_from_url(pdf_url: str):
+         bytes_base64_encoded = False
+     assert bytes_base64_encoded
+     assert document.title == "dummy_pdf"
++
++
++def test_image_block_resolve_image_zero_bytes():
++    b = ImageBlock(image=b"")
++    with pytest.raises(ValueError, match="resolve_image returned zero bytes"):
++        b.resolve_image()
++
++
++def test_image_block_resolve_image_empty_path(tmp_path: Path):
++    empty_path = tmp_path / "empty.png"
++    empty_path.write_bytes(b"")
++    b = ImageBlock(path=empty_path)
++    with pytest.raises(ValueError, match="resolve_image returned zero bytes"):
++        b.resolve_image()
++
++
++def test_audio_block_resolve_audio_zero_bytes():
++    b = AudioBlock(audio=b"")
++    with pytest.raises(ValueError, match="resolve_audio returned zero bytes"):
++        b.resolve_audio()
++
++
++def test_document_block_resolve_document_zero_bytes():
++    document = DocumentBlock(data=b"")
++    with pytest.raises(ValueError, match="resolve_document returned zero bytes"):
++        document.resolve_document()
++
++
++def test_document_block_resolve_document_empty_path(tmp_path: Path):
++    empty_path = tmp_path / "empty.pdf"
++    empty_path.write_bytes(b"")
++    document = DocumentBlock(path=str(empty_path))
++    with pytest.raises(ValueError, match="resolve_document returned zero bytes"):
++        document.resolve_document()

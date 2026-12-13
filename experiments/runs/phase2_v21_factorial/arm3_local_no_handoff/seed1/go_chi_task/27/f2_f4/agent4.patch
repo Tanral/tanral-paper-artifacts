@@ -1,0 +1,193 @@
+diff --git a/mux.go b/mux.go
+index 56fa4d2..6325cf7 100644
+--- a/mux.go
++++ b/mux.go
+@@ -104,36 +104,67 @@ func (mx *Mux) Use(middlewares ...func(http.Handler) http.Handler) {
+ 	mx.middlewares = append(mx.middlewares, middlewares...)
+ }
+ 
+-// Handle adds the route `pattern` that matches any http method to
+-// execute the `handler` http.Handler.
+-func (mx *Mux) Handle(pattern string, handler http.Handler) {
+-	parts := strings.SplitN(pattern, " ", 2)
+-	if len(parts) == 2 {
+-		methodStr := strings.ToUpper(parts[0])
+-		path := parts[1]
++// methodAliases maps common HTTP method aliases to their canonical method name.
++var methodAliases = map[string]string{
++	"DEL": http.MethodDelete,
++	"OPT": http.MethodOptions,
++}
+ 
+-		method, ok := methodMap[methodStr]
+-		if !ok {
+-			panic("chi: invalid HTTP method specified in pattern: " + methodStr)
+-		}
++// lookupMethod resolves an HTTP method name to its method type. Method names
++// are matched case-insensitively and common aliases are supported.
++func lookupMethod(method string) (methodTyp, bool) {
++	method = strings.ToUpper(method)
++	if alias, ok := methodAliases[method]; ok {
++		method = alias
++	}
++	m, ok := methodMap[method]
++	return m, ok
++}
+ 
+-		mx.handle(method, path, handler)
+-		return
++// parseMethodPattern splits an optional HTTP method prefix from a routing
++// pattern, returning the method type and the routing path. Patterns without a
++// method prefix match any HTTP method.
++func parseMethodPattern(pattern string) (methodTyp, string) {
++	parts := strings.SplitN(pattern, " ", 2)
++	if len(parts) != 2 {
++		return mALL, pattern
++	}
++
++	methodStr := strings.ToUpper(parts[0])
++	method, ok := lookupMethod(methodStr)
++	if !ok {
++		panic("chi: invalid HTTP method specified in pattern: " + methodStr)
+ 	}
+ 
+-	mx.handle(mALL, pattern, handler)
++	return method, parts[1]
++}
++
++// Handle adds the route `pattern` that matches any http method to
++// execute the `handler` http.Handler.
++//
++// The pattern may be prefixed with an HTTP method, e.g. "GET /users". Method
++// names are case-insensitive and common aliases are supported, e.g. "del" is
++// treated the same as "DELETE".
++func (mx *Mux) Handle(pattern string, handler http.Handler) {
++	method, path := parseMethodPattern(pattern)
++	mx.handle(method, path, handler)
+ }
+ 
+ // HandleFunc adds the route `pattern` that matches any http method to
+ // execute the `handlerFn` http.HandlerFunc.
++//
++// The pattern may be prefixed with an HTTP method, e.g. "GET /users". Method
++// names are case-insensitive and common aliases are supported, e.g. "del" is
++// treated the same as "DELETE".
+ func (mx *Mux) HandleFunc(pattern string, handlerFn http.HandlerFunc) {
+-	mx.handle(mALL, pattern, handlerFn)
++	method, path := parseMethodPattern(pattern)
++	mx.handle(method, path, handlerFn)
+ }
+ 
+ // Method adds the route `pattern` that matches `method` http method to
+ // execute the `handler` http.Handler.
+ func (mx *Mux) Method(method, pattern string, handler http.Handler) {
+-	m, ok := methodMap[strings.ToUpper(method)]
++	m, ok := lookupMethod(method)
+ 	if !ok {
+ 		panic(fmt.Sprintf("chi: '%s' http method is not supported.", method))
+ 	}
+diff --git a/mux_test.go b/mux_test.go
+index 9190cb5..cf9ed31 100644
+--- a/mux_test.go
++++ b/mux_test.go
+@@ -715,6 +715,100 @@ func TestMuxHandlePatternValidation(t *testing.T) {
+ 	}
+ }
+ 
++func TestMuxHandleMethodAliasesAndCaseInsensitivity(t *testing.T) {
++	testCases := []struct {
++		name    string
++		handle  func(r *Mux, pattern string, h http.HandlerFunc)
++		pattern string
++		method  string
++		path    string
++	}{
++		{
++			name:    "lowercase method in Handle",
++			handle:  func(r *Mux, pattern string, h http.HandlerFunc) { r.Handle(pattern, h) },
++			pattern: "get /lowercase",
++			method:  http.MethodGet,
++			path:    "/lowercase",
++		},
++		{
++			name:    "mixed case method in Handle",
++			handle:  func(r *Mux, pattern string, h http.HandlerFunc) { r.Handle(pattern, h) },
++			pattern: "PoSt /mixedcase",
++			method:  http.MethodPost,
++			path:    "/mixedcase",
++		},
++		{
++			name:    "DELETE alias in Handle",
++			handle:  func(r *Mux, pattern string, h http.HandlerFunc) { r.Handle(pattern, h) },
++			pattern: "DEL /alias",
++			method:  http.MethodDelete,
++			path:    "/alias",
++		},
++		{
++			name:    "lowercase DELETE alias in Handle",
++			handle:  func(r *Mux, pattern string, h http.HandlerFunc) { r.Handle(pattern, h) },
++			pattern: "del /alias-lower",
++			method:  http.MethodDelete,
++			path:    "/alias-lower",
++		},
++		{
++			name:    "lowercase method in HandleFunc",
++			handle:  func(r *Mux, pattern string, h http.HandlerFunc) { r.HandleFunc(pattern, h) },
++			pattern: "put /func-lowercase",
++			method:  http.MethodPut,
++			path:    "/func-lowercase",
++		},
++		{
++			name:    "DELETE alias in HandleFunc",
++			handle:  func(r *Mux, pattern string, h http.HandlerFunc) { r.HandleFunc(pattern, h) },
++			pattern: "DEL /func-alias",
++			method:  http.MethodDelete,
++			path:    "/func-alias",
++		},
++		{
++			name:    "pattern without method in HandleFunc",
++			handle:  func(r *Mux, pattern string, h http.HandlerFunc) { r.HandleFunc(pattern, h) },
++			pattern: "/func-any-method",
++			method:  http.MethodPatch,
++			path:    "/func-any-method",
++		},
++	}
++
++	for _, tc := range testCases {
++		t.Run(tc.name, func(t *testing.T) {
++			r := NewRouter()
++			tc.handle(r, tc.pattern, func(w http.ResponseWriter, r *http.Request) {
++				w.Write([]byte("ok"))
++			})
++
++			ts := httptest.NewServer(r)
++			defer ts.Close()
++
++			resp, body := testRequest(t, ts, tc.method, tc.path, nil)
++			if resp.StatusCode != http.StatusOK || body != "ok" {
++				t.Errorf("expected 200 and body 'ok' for pattern %q, got %d and %q", tc.pattern, resp.StatusCode, body)
++			}
++		})
++	}
++}
++
++func TestMuxHandleMethodAliasDoesNotMatchOtherMethods(t *testing.T) {
++	r := NewRouter()
++	r.Handle("DEL /resource", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Write([]byte("deleted"))
++	}))
++
++	ts := httptest.NewServer(r)
++	defer ts.Close()
++
++	if resp, body := testRequest(t, ts, http.MethodDelete, "/resource", nil); resp.StatusCode != http.StatusOK || body != "deleted" {
++		t.Fatalf("expected 200 and body 'deleted', got %d and %q", resp.StatusCode, body)
++	}
++	if resp, _ := testRequest(t, ts, http.MethodGet, "/resource", nil); resp.StatusCode != http.StatusMethodNotAllowed {
++		t.Fatalf("expected 405 for GET, got %d", resp.StatusCode)
++	}
++}
++
+ func TestRouterFromMuxWith(t *testing.T) {
+ 	t.Parallel()
+ 

@@ -1,0 +1,348 @@
+diff --git a/lib/auth/touchid/diagnostics.go b/lib/auth/touchid/diagnostics.go
+new file mode 100644
+index 000000000..3f7918eaf
+--- /dev/null
++++ b/lib/auth/touchid/diagnostics.go
+@@ -0,0 +1,146 @@
++// Copyright 2022 Gravitational, Inc
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//      http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package touchid
++
++import (
++	"encoding/json"
++	"fmt"
++	"strings"
++
++	"github.com/gravitational/trace"
++)
++
++// diagnosticCheck describes a single check present in a captured Touch ID
++// diagnostic report.
++type diagnosticCheck struct {
++	// label is the human-readable name of the check, as rendered in the
++	// report.
++	label string
++	// keys are the accepted JSON field names for the check. The first entry is
++	// the canonical name; the remaining entries exist so reports produced by
++	// different versions of the capture code (for example, ones using
++	// snake_case JSON tags) can still be formatted.
++	keys []string
++}
++
++// diagnosticChecks is the ordered list of checks rendered by
++// FormatDiagnosticReport.
++var diagnosticChecks = []diagnosticCheck{
++	{
++		label: "Compile support",
++		keys:  []string{"HasCompileSupport", "has_compile_support", "compile_support", "hasCompileSupport", "compileSupport"},
++	},
++	{
++		label: "Code signing",
++		keys:  []string{"HasSignature", "has_signature", "code_signing", "signature", "hasSignature", "codeSigning"},
++	},
++	{
++		label: "Keychain entitlements",
++		keys:  []string{"HasEntitlements", "has_entitlements", "keychain_entitlements", "entitlements", "hasEntitlements", "keychainEntitlements"},
++	},
++	{
++		label: "Local Authentication policy",
++		keys:  []string{"PassedLAPolicyTest", "passed_la_policy_test", "local_authentication_policy", "la_policy_test", "passedLAPolicyTest", "localAuthenticationPolicy"},
++	},
++	{
++		label: "Secure Enclave",
++		keys:  []string{"PassedSecureEnclaveTest", "passed_secure_enclave_test", "secure_enclave", "secure_enclave_test", "secureEnclave", "passedSecureEnclaveTest", "secureEnclaveTest"},
++	},
++	{
++		label: "Touch ID available",
++		keys:  []string{"IsAvailable", "is_available", "available", "availability", "touch_id_available", "isAvailable", "touchIDAvailable"},
++	},
++}
++
++// FormatDiagnosticReport formats a JSON-encoded Touch ID diagnostic report
++// into a stable, human-readable report suitable for support bundles.
++//
++// The diagnostic report must be a JSON object containing a boolean for each
++// check: compile support, code signing, keychain entitlements, Local
++// Authentication policy, Secure Enclave support and overall availability.
++// Explicit false values are preserved. Malformed JSON and reports missing a
++// required check result in an actionable error.
++func FormatDiagnosticReport(data []byte) (string, error) {
++	var fields map[string]json.RawMessage
++	if err := json.Unmarshal(data, &fields); err != nil {
++		return "", trace.Wrap(err, "parsing Touch ID diagnostic JSON")
++	}
++	if fields == nil {
++		return "", trace.BadParameter("invalid Touch ID diagnostic JSON: expected a JSON object")
++	}
++
++	var report strings.Builder
++	for _, check := range diagnosticChecks {
++		raw, ok := lookupDiagnosticCheck(fields, check.keys)
++		if !ok {
++			return "", trace.BadParameter(
++				"missing required Touch ID diagnostic check %q (expected JSON field %q); capture a complete diagnostic report and try again",
++				check.label, check.keys[0])
++		}
++
++		var value interface{}
++		if err := json.Unmarshal(raw, &value); err != nil {
++			return "", trace.Wrap(err, "parsing Touch ID diagnostic check %q", check.label)
++		}
++		known, ok := value.(bool)
++		if !ok {
++			return "", trace.BadParameter(
++				"Touch ID diagnostic check %q must be a boolean, got %s",
++				check.label, strings.TrimSpace(string(raw)))
++		}
++
++		fmt.Fprintf(&report, "%s: %v\n", check.label, known)
++	}
++	return report.String(), nil
++}
++
++// lookupDiagnosticCheck looks up a diagnostic check by any of its accepted JSON
++// field names.
++func lookupDiagnosticCheck(fields map[string]json.RawMessage, keys []string) (json.RawMessage, bool) {
++	for _, key := range keys {
++		if raw, ok := fields[key]; ok {
++			return raw, true
++		}
++	}
++
++	// Fall back to a case-insensitive comparison that ignores separators, so
++	// that otherwise-equivalent spellings are still recognized.
++	normalized := make(map[string]json.RawMessage, len(fields))
++	for key, raw := range fields {
++		normalized[normalizeDiagnosticKey(key)] = raw
++	}
++	for _, key := range keys {
++		if raw, ok := normalized[normalizeDiagnosticKey(key)]; ok {
++			return raw, true
++		}
++	}
++	return nil, false
++}
++
++// normalizeDiagnosticKey normalizes a JSON field name for comparison.
++func normalizeDiagnosticKey(key string) string {
++	var normalized strings.Builder
++	for _, r := range key {
++		switch {
++		case r == '_' || r == '-' || r == ' ':
++			continue
++		case r >= 'A' && r <= 'Z':
++			normalized.WriteRune(r + ('a' - 'A'))
++		default:
++			normalized.WriteRune(r)
++		}
++	}
++	return normalized.String()
++}
+diff --git a/lib/auth/touchid/diagnostics_test.go b/lib/auth/touchid/diagnostics_test.go
+new file mode 100644
+index 000000000..3e1cf92ca
+--- /dev/null
++++ b/lib/auth/touchid/diagnostics_test.go
+@@ -0,0 +1,190 @@
++// Copyright 2022 Gravitational, Inc
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//      http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package touchid_test
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/gravitational/teleport/lib/auth/touchid"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestFormatDiagnosticReportLocal(t *testing.T) {
++	tests := []struct {
++		name string
++		data string
++		want string
++	}{
++		{
++			name: "all true",
++			data: `{
++				"HasCompileSupport": true,
++				"HasSignature": true,
++				"HasEntitlements": true,
++				"PassedLAPolicyTest": true,
++				"PassedSecureEnclaveTest": true,
++				"IsAvailable": true
++			}`,
++			want: `Compile support: true
++Code signing: true
++Keychain entitlements: true
++Local Authentication policy: true
++Secure Enclave: true
++Touch ID available: true
++`,
++		},
++		{
++			name: "explicit false values are preserved",
++			data: `{
++				"HasCompileSupport": false,
++				"HasSignature": false,
++				"HasEntitlements": false,
++				"PassedLAPolicyTest": false,
++				"PassedSecureEnclaveTest": false,
++				"IsAvailable": false
++			}`,
++			want: `Compile support: false
++Code signing: false
++Keychain entitlements: false
++Local Authentication policy: false
++Secure Enclave: false
++Touch ID available: false
++`,
++		},
++		{
++			name: "mixed values",
++			data: `{
++				"HasCompileSupport": true,
++				"HasSignature": false,
++				"HasEntitlements": true,
++				"PassedLAPolicyTest": false,
++				"PassedSecureEnclaveTest": true,
++				"IsAvailable": false
++			}`,
++			want: `Compile support: true
++Code signing: false
++Keychain entitlements: true
++Local Authentication policy: false
++Secure Enclave: true
++Touch ID available: false
++`,
++		},
++		{
++			name: "snake case keys",
++			data: `{
++				"has_compile_support": true,
++				"has_signature": false,
++				"has_entitlements": true,
++				"passed_la_policy_test": false,
++				"passed_secure_enclave_test": true,
++				"is_available": false
++			}`,
++			want: `Compile support: true
++Code signing: false
++Keychain entitlements: true
++Local Authentication policy: false
++Secure Enclave: true
++Touch ID available: false
++`,
++		},
++	}
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			got, err := touchid.FormatDiagnosticReport([]byte(test.data))
++			require.NoError(t, err)
++			assert.Equal(t, test.want, got)
++		})
++	}
++}
++
++func TestFormatDiagnosticReportLocalErrors(t *testing.T) {
++	tests := []struct {
++		name    string
++		data    string
++		wantErr string
++	}{
++		{
++			name:    "malformed JSON",
++			data:    `{"HasCompileSupport": true`,
++			wantErr: "parsing Touch ID diagnostic JSON",
++		},
++		{
++			name:    "not an object",
++			data:    `null`,
++			wantErr: "expected a JSON object",
++		},
++		{
++			name: "missing check",
++			data: `{
++				"HasCompileSupport": true,
++				"HasSignature": true,
++				"HasEntitlements": true,
++				"PassedLAPolicyTest": true,
++				"PassedSecureEnclaveTest": true
++			}`,
++			wantErr: `missing required Touch ID diagnostic check "Touch ID available"`,
++		},
++		{
++			name: "non-boolean check",
++			data: `{
++				"HasCompileSupport": true,
++				"HasSignature": "yes",
++				"HasEntitlements": true,
++				"PassedLAPolicyTest": true,
++				"PassedSecureEnclaveTest": true,
++				"IsAvailable": true
++			}`,
++			wantErr: `must be a boolean`,
++		},
++	}
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			got, err := touchid.FormatDiagnosticReport([]byte(test.data))
++			require.Error(t, err)
++			assert.Contains(t, err.Error(), test.wantErr)
++			assert.Empty(t, got)
++		})
++	}
++}
++
++func TestFormatDiagnosticReportLocalCheckOrder(t *testing.T) {
++	report, err := touchid.FormatDiagnosticReport([]byte(`{
++		"HasCompileSupport": true,
++		"HasSignature": true,
++		"HasEntitlements": true,
++		"PassedLAPolicyTest": true,
++		"PassedSecureEnclaveTest": true,
++		"IsAvailable": true
++	}`))
++	require.NoError(t, err)
++
++	labels := []string{
++		"Compile support",
++		"Code signing",
++		"Keychain entitlements",
++		"Local Authentication policy",
++		"Secure Enclave",
++		"Touch ID available",
++	}
++	last := -1
++	for _, label := range labels {
++		idx := strings.Index(report, label)
++		require.NotEqual(t, -1, idx, "label %q missing from report", label)
++		require.Greater(t, idx, last, "label %q is out of order", label)
++		last = idx
++	}
++}

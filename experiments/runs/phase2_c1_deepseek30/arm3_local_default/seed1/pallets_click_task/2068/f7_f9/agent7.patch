@@ -1,0 +1,384 @@
+diff --git a/CHANGES.rst b/CHANGES.rst
+index 2db769f..afffe7a 100644
+--- a/CHANGES.rst
++++ b/CHANGES.rst
+@@ -28,6 +28,14 @@ Unreleased
+ 
+ -   Enable deferred evaluation of annotations with
+     ``from __future__ import annotations``. :pr:`2270`
++-   Add the ``escape_shell`` parameter to ``edit``. When enabled, the filename
++    and editor command are escaped with ``shlex.quote`` before being passed to
++    the shell, preventing command injection from user-provided values.
++-   Add the ``isolate_env`` parameter to ``edit``. When enabled, the editor
++    process is launched with a filtered environment that excludes variables
++    which commonly hold sensitive data, such as tokens, passwords, and API
++    keys, while keeping variables needed by editors. A custom ``env`` is never
++    filtered.
+ -   When generating a command's name from a decorated function's name, the
+     suffixes ``_command``, ``_cmd``, ``_group``, and ``_grp`` are removed.
+     :issue:`2322`
+diff --git a/src/click/_termui_impl.py b/src/click/_termui_impl.py
+index 7b97bfb..243bef4 100644
+--- a/src/click/_termui_impl.py
++++ b/src/click/_termui_impl.py
+@@ -478,6 +478,123 @@ def _nullpager(
+         stream.write(text)
+ 
+ 
++#: Environment variables that are always kept when the editor environment is
++#: isolated. These are needed for editors to start and render correctly.
++_EDITOR_ENV_KEEP = frozenset(
++    {
++        "APPDATA",
++        "CLICOLOR",
++        "CLICOLOR_FORCE",
++        "COLORTERM",
++        "COMSPEC",
++        "DBUS_SESSION_BUS_ADDRESS",
++        "DISPLAY",
++        "EDITOR",
++        "HOME",
++        "HOMEDRIVE",
++        "HOMEPATH",
++        "LANG",
++        "LANGUAGE",
++        "LOCALAPPDATA",
++        "LOGNAME",
++        "MANPAGER",
++        "NO_COLOR",
++        "OLDPWD",
++        "PAGER",
++        "PATH",
++        "PATHEXT",
++        "PROGRAMDATA",
++        "PROGRAMFILES",
++        "PWD",
++        "SHELL",
++        "SSH_TTY",
++        "SYSTEMROOT",
++        "TEMP",
++        "TERM",
++        "TERMCAP",
++        "TERMINFO",
++        "TERMINFO_DIRS",
++        "TERM_PROGRAM",
++        "TERM_PROGRAM_VERSION",
++        "TMP",
++        "TMPDIR",
++        "TZ",
++        "USER",
++        "USERPROFILE",
++        "VISUAL",
++        "WAYLAND_DISPLAY",
++        "WINDIR",
++        "WSL_DISTRO_NAME",
++        "WSL_INTEROP",
++        "XAUTHORITY",
++        "XDG_CACHE_HOME",
++        "XDG_CONFIG_HOME",
++        "XDG_DATA_HOME",
++        "XDG_RUNTIME_DIR",
++    }
++)
++
++#: Substrings that mark an environment variable as potentially sensitive.
++_EDITOR_ENV_SENSITIVE_PARTS = (
++    "ACCESS_KEY",
++    "APIKEY",
++    "API_KEY",
++    "AUTH",
++    "BEARER",
++    "CERT",
++    "CONNECTION_STRING",
++    "COOKIE",
++    "CREDENTIAL",
++    "DATABASE_URL",
++    "DSN",
++    "PASSPHRASE",
++    "PASSWD",
++    "PASSWORD",
++    "PRIVATE_KEY",
++    "SECRET",
++    "SESSION",
++    "SIGNATURE",
++    "TOKEN",
++)
++
++#: Suffixes that mark an environment variable as potentially sensitive.
++_EDITOR_ENV_SENSITIVE_SUFFIXES = (
++    "_CREDENTIALS",
++    "_DSN",
++    "_HASH",
++    "_KEY",
++    "_PASS",
++    "_PWD",
++    "_SALT",
++    "_SECRET",
++    "_TOKEN",
++    "_URI",
++    "_URL",
++)
++
++
++def _is_sensitive_env_var(name: str) -> bool:
++    """Whether an environment variable name looks like it holds a secret."""
++    upper = name.upper()
++
++    if upper in _EDITOR_ENV_KEEP or upper.startswith("LC_"):
++        return False
++
++    if any(part in upper for part in _EDITOR_ENV_SENSITIVE_PARTS):
++        return True
++
++    return upper.endswith(_EDITOR_ENV_SENSITIVE_SUFFIXES)
++
++
++def _isolated_editor_env() -> dict[str, str]:
++    """A copy of the environment with potentially sensitive values removed."""
++    return {
++        key: value
++        for key, value in os.environ.items()
++        if not _is_sensitive_env_var(key)
++    }
++
++
+ class Editor:
+     def __init__(
+         self,
+@@ -485,11 +602,15 @@ class Editor:
+         env: cabc.Mapping[str, str] | None = None,
+         require_save: bool = True,
+         extension: str = ".txt",
++        escape_shell: bool = False,
++        isolate_env: bool = False,
+     ) -> None:
+         self.editor = editor
+         self.env = env
+         self.require_save = require_save
+         self.extension = extension
++        self.escape_shell = escape_shell
++        self.isolate_env = isolate_env
+ 
+     def get_editor(self) -> str:
+         if self.editor is not None:
+@@ -512,11 +633,28 @@ class Editor:
+         environ: dict[str, str] | None = None
+ 
+         if self.env:
++            # A caller-provided environment is used as-is, it is never
++            # filtered, even when ``isolate_env`` is enabled.
+             environ = os.environ.copy()
+             environ.update(self.env)
++        elif self.isolate_env:
++            environ = _isolated_editor_env()
++
++        if self.escape_shell:
++            import shlex
++
++            # Quote each part of the editor command and the filename so that
++            # shell metacharacters are treated as literal text instead of
++            # being interpreted by the shell.
++            quoted_editor = " ".join(
++                shlex.quote(part) for part in shlex.split(editor)
++            )
++            cmd = f"{quoted_editor} {shlex.quote(filename)}"
++        else:
++            cmd = f'{editor} "{filename}"'
+ 
+         try:
+-            c = subprocess.Popen(f'{editor} "{filename}"', env=environ, shell=True)
++            c = subprocess.Popen(cmd, env=environ, shell=True)
+             exit_code = c.wait()
+             if exit_code != 0:
+                 raise ClickException(
+diff --git a/src/click/termui.py b/src/click/termui.py
+index e14e670..d0bc868 100644
+--- a/src/click/termui.py
++++ b/src/click/termui.py
+@@ -650,6 +650,8 @@ def edit(
+     require_save: bool = True,
+     extension: str = ".txt",
+     filename: str | None = None,
++    escape_shell: bool = False,
++    isolate_env: bool = False,
+ ) -> t.AnyStr | None:
+     r"""Edits the given text in the defined editor.  If an editor is given
+     (should be the full path to the executable but the regular operating
+@@ -677,10 +679,37 @@ def edit(
+     :param filename: if provided it will edit this file instead of the
+                      provided text contents.  It will not use a temporary
+                      file as an indirection in that case.
++    :param escape_shell: if this is true, the filename and editor command
++                         are escaped with :func:`shlex.quote` before being
++                         passed to the shell.  This prevents shell
++                         metacharacters in user-provided values from being
++                         interpreted as commands.  Defaults to `False` for
++                         backwards compatibility.
++
++    :param isolate_env: if this is true, the editor process is launched with
++                        a filtered environment that excludes variables which
++                        commonly hold sensitive data, such as tokens,
++                        passwords and API keys.  Variables needed by editors,
++                        such as ``PATH``, ``HOME``, ``TERM`` and ``DISPLAY``,
++                        are kept.  A custom ``env`` is never filtered.
++                        Defaults to `False` for backwards compatibility.
++
++    .. versionchanged:: 8.2
++        Added the ``escape_shell`` parameter.
++
++    .. versionchanged:: 8.2
++        Added the ``isolate_env`` parameter.
+     """
+     from ._termui_impl import Editor
+ 
+-    ed = Editor(editor=editor, env=env, require_save=require_save, extension=extension)
++    ed = Editor(
++        editor=editor,
++        env=env,
++        require_save=require_save,
++        extension=extension,
++        escape_shell=escape_shell,
++        isolate_env=isolate_env,
++    )
+ 
+     if filename is None:
+         return ed.edit(text)
+diff --git a/tests/test_termui.py b/tests/test_termui.py
+index 8fdfe8d..1bf291d 100644
+--- a/tests/test_termui.py
++++ b/tests/test_termui.py
+@@ -380,6 +380,134 @@ def test_fast_edit(runner):
+     assert result == "aTest\nbTest\n"
+ 
+ 
++@pytest.mark.skipif(WIN, reason="Shell escaping uses POSIX quoting.")
++def test_edit_escape_shell_filename(tmp_path, monkeypatch):
++    monkeypatch.chdir(tmp_path)
++    filename = "file.txt; touch pwned"
++    click.edit(filename=filename, editor="touch", escape_shell=True)
++    assert (tmp_path / filename).exists()
++    assert not (tmp_path / "pwned").exists()
++
++
++@pytest.mark.skipif(WIN, reason="Shell escaping uses POSIX quoting.")
++def test_edit_escape_shell_quoted_filename(tmp_path, monkeypatch):
++    monkeypatch.chdir(tmp_path)
++    filename = "file'name.txt"
++    click.edit(filename=filename, editor="touch", escape_shell=True)
++    assert (tmp_path / filename).exists()
++
++
++@pytest.mark.skipif(WIN, reason="Shell escaping uses POSIX quoting.")
++def test_edit_escape_shell_editor_args(tmp_path, monkeypatch):
++    monkeypatch.chdir(tmp_path)
++    filename = "file.txt"
++    (tmp_path / filename).write_text("a\nb\n")
++    click.edit(filename=filename, editor="sed -i~ 's/$/Test/'", escape_shell=True)
++    assert (tmp_path / filename).read_text() == "aTest\nbTest\n"
++
++
++@pytest.mark.skipif(WIN, reason="Shell escaping uses POSIX quoting.")
++def test_edit_escape_shell_text(tmp_path, monkeypatch):
++    monkeypatch.chdir(tmp_path)
++    result = click.edit("a\nb", editor="sed -i~ 's/$/Test/'", escape_shell=True)
++    assert result == "aTest\nbTest\n"
++
++
++@pytest.mark.skipif(WIN, reason="Shell escaping uses POSIX quoting.")
++def test_edit_no_escape_shell_by_default(tmp_path, monkeypatch):
++    monkeypatch.chdir(tmp_path)
++    filename = "file name.txt"
++    click.edit(filename=filename, editor="touch")
++    assert (tmp_path / filename).exists()
++
++
++def _read_env_dump(path):
++    return dict(
++        line.split("=", 1) for line in path.read_text().splitlines() if "=" in line
++    )
++
++
++@pytest.mark.skipif(WIN, reason="Uses a POSIX shell to dump the environment.")
++def test_edit_isolate_env_filters_sensitive(tmp_path, monkeypatch):
++    monkeypatch.chdir(tmp_path)
++    monkeypatch.setenv("CLICK_TEST_TOKEN", "s3cret")
++    monkeypatch.setenv("CLICK_TEST_DB_PASSWORD", "hunter2")
++    monkeypatch.setenv("CLICK_TEST_API_KEY", "abc123")
++    monkeypatch.setenv("CLICK_TEST_PLAIN", "plain")
++    click.edit(
++        filename="file.txt",
++        editor="sh -c 'env > env.txt'",
++        isolate_env=True,
++    )
++    env = _read_env_dump(tmp_path / "env.txt")
++    assert "CLICK_TEST_TOKEN" not in env
++    assert "CLICK_TEST_DB_PASSWORD" not in env
++    assert "CLICK_TEST_API_KEY" not in env
++    assert env["CLICK_TEST_PLAIN"] == "plain"
++    assert "PATH" in env
++
++
++@pytest.mark.skipif(WIN, reason="Uses a POSIX shell to dump the environment.")
++def test_edit_isolate_env_keeps_editor_vars(tmp_path, monkeypatch):
++    monkeypatch.chdir(tmp_path)
++    monkeypatch.setenv("TERM", "xterm-256color")
++    monkeypatch.setenv("DISPLAY", ":0")
++    click.edit(
++        filename="file.txt",
++        editor="sh -c 'env > env.txt'",
++        isolate_env=True,
++    )
++    env = _read_env_dump(tmp_path / "env.txt")
++    assert env["TERM"] == "xterm-256color"
++    assert env["DISPLAY"] == ":0"
++
++
++@pytest.mark.skipif(WIN, reason="Uses a POSIX shell to dump the environment.")
++def test_edit_no_isolate_env_by_default(tmp_path, monkeypatch):
++    monkeypatch.chdir(tmp_path)
++    monkeypatch.setenv("CLICK_TEST_TOKEN", "s3cret")
++    click.edit(filename="file.txt", editor="sh -c 'env > env.txt'")
++    env = _read_env_dump(tmp_path / "env.txt")
++    assert env["CLICK_TEST_TOKEN"] == "s3cret"
++
++
++@pytest.mark.skipif(WIN, reason="Uses a POSIX shell to dump the environment.")
++def test_edit_isolate_env_does_not_filter_custom_env(tmp_path, monkeypatch):
++    monkeypatch.chdir(tmp_path)
++    monkeypatch.setenv("CLICK_TEST_TOKEN", "s3cret")
++    click.edit(
++        filename="file.txt",
++        editor="sh -c 'env > env.txt'",
++        env={"CLICK_TEST_TOKEN": "custom", "CLICK_TEST_API_KEY": "custom-key"},
++        isolate_env=True,
++    )
++    env = _read_env_dump(tmp_path / "env.txt")
++    assert env["CLICK_TEST_TOKEN"] == "custom"
++    assert env["CLICK_TEST_API_KEY"] == "custom-key"
++
++
++@pytest.mark.parametrize(
++    ("name", "sensitive"),
++    [
++        ("PATH", False),
++        ("HOME", False),
++        ("TERM", False),
++        ("DISPLAY", False),
++        ("LC_ALL", False),
++        ("CLICK_TEST_PLAIN", False),
++        ("GITHUB_TOKEN", True),
++        ("AWS_SECRET_ACCESS_KEY", True),
++        ("DATABASE_PASSWORD", True),
++        ("MY_API_KEY", True),
++        ("SSH_AUTH_SOCK", True),
++        ("SOME_CREDENTIALS", True),
++        ("SERVICE_URL", True),
++    ],
++)
++def test_is_sensitive_env_var(name, sensitive):
++    assert click._termui_impl._is_sensitive_env_var(name) is sensitive
++
++
+ @pytest.mark.parametrize(
+     ("prompt_required", "required", "args", "expect"),
+     [

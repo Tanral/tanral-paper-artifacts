@@ -1,0 +1,475 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..5a5ddab6
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,8 @@
++# Repository Notes
++
++- Jinja2 source lives in `src/jinja2`, tests in `tests/` (pytest, run `python -m pytest tests -q`).
++- i18n `trans` tag parsing is in `InternationalizationExtension.parse()` / `_make_node()` in `src/jinja2/ext.py`.
++- `trans` metadata params (`note`, `created`, `modified`) must be string literals and are stored on the
++  generated `nodes.Output` as `trans_metadata` (attribute only set when metadata is present).
++- Dynamic node attributes need `# type: ignore[attr-defined]` because mypy runs on `src/jinja2` in CI.
++- Line length limit is 88 (flake8); keep test template strings split across lines.
+diff --git a/src/jinja2/ext.py b/src/jinja2/ext.py
+index d21b83aa..9e1c524f 100644
+--- a/src/jinja2/ext.py
++++ b/src/jinja2/ext.py
+@@ -50,6 +50,10 @@ GETTEXT_FUNCTIONS: t.Tuple[str, ...] = (
+ )
+ _ws_re = re.compile(r"\s*\n\s*")
+ 
++#: Parameter names in a ``trans`` tag that hold translation metadata
++#: instead of template variables.
++_trans_metadata_params: t.FrozenSet[str] = frozenset(("note", "created", "modified"))
++
+ 
+ class Extension:
+     """Extensions can be used to add extra functionality to the Jinja template
+@@ -264,7 +268,67 @@ class InternationalizationExtension(Extension):
+             uninstall_gettext_translations=self._uninstall,
+             extract_translations=self._extract,
+             newstyle_gettext=False,
++            i18n_cache_size=128,
+         )
++        self._init_cache()
++
++    def bind(self, environment: Environment) -> "InternationalizationExtension":
++        rv = t.cast("InternationalizationExtension", super().bind(environment))
++        rv._init_cache()
++        return rv
++
++    def _init_cache(self) -> None:
++        """Initialize the translation cache for this environment."""
++        self._cache: t.Dict[str, str] = {}
++        self._cache_order: t.List[str] = []
++        self._cache_size: int = 0
++        self._update_cache_size()
++
++    def _update_cache_size(self) -> None:
++        """Read the cache capacity from the environment, evicting entries
++        that no longer fit.
++        """
++        size = getattr(self.environment, "i18n_cache_size", 128)
++
++        try:
++            size = int(size)
++        except (TypeError, ValueError):
++            size = 0
++
++        self._cache_size = max(size, 0)
++
++        while len(self._cache) > self._cache_size:
++            del self._cache[self._cache_order.pop(0)]
++
++    def _get_from_cache(self, key: str) -> t.Optional[str]:
++        """Look up a cached translation, marking it as recently used."""
++        if key not in self._cache:
++            return None
++
++        self._cache_order.remove(key)
++        self._cache_order.append(key)
++        return self._cache[key]
++
++    def _put_in_cache(self, key: str, value: str) -> None:
++        """Store a translation, evicting the least recently used entry if
++        the cache is full.
++        """
++        if self._cache_size <= 0:
++            return
++
++        if key in self._cache:
++            self._cache_order.remove(key)
++        else:
++            while len(self._cache) >= self._cache_size:
++                del self._cache[self._cache_order.pop(0)]
++
++        self._cache[key] = value
++        self._cache_order.append(key)
++
++    def clear_cache(self) -> None:
++        """Remove all cached translations."""
++        self._cache.clear()
++        self._cache_order.clear()
+ 
+     def _install(
+         self, translations: "_SupportedTranslations", newstyle: t.Optional[bool] = None
+@@ -362,23 +426,52 @@ class InternationalizationExtension(Extension):
+         plural_expr: t.Optional[nodes.Expr] = None
+         plural_expr_assignment: t.Optional[nodes.Assign] = None
+         variables: t.Dict[str, nodes.Expr] = {}
++        metadata: t.Dict[str, str] = {}
+         trimmed = None
+         while parser.stream.current.type != "block_end":
+-            if variables:
++            if variables or metadata:
+                 parser.stream.expect("comma")
++            elif trimmed is not None:
++                # a comma after ``trimmed`` is optional
++                parser.stream.skip_if("comma")
+ 
+             # skip colon for python compatibility
+             if parser.stream.skip_if("colon"):
+                 break
+ 
+             token = parser.stream.expect("name")
+-            if token.value in variables:
++            if token.value in variables or token.value in metadata:
+                 parser.fail(
+                     f"translatable variable {token.value!r} defined twice.",
+                     token.lineno,
+                     exc=TemplateAssertionError,
+                 )
+ 
++            # metadata parameters are stored as string literals
++            if token.value in _trans_metadata_params:
++                if parser.stream.current.type != "assign":
++                    parser.fail(
++                        f"metadata parameter {token.value!r}"
++                        " requires a value assignment.",
++                        token.lineno,
++                        exc=TemplateAssertionError,
++                    )
++
++                next(parser.stream)
++                value_token = parser.stream.current
++
++                if value_token.type != "string":
++                    parser.fail(
++                        f"metadata parameter {token.value!r}"
++                        " must be a string literal.",
++                        token.lineno,
++                        exc=TemplateAssertionError,
++                    )
++
++                next(parser.stream)
++                metadata[token.value] = value_token.value
++                continue
++
+             # expressions
+             if parser.stream.current.type == "assign":
+                 next(parser.stream)
+@@ -459,6 +552,7 @@ class InternationalizationExtension(Extension):
+             plural_expr,
+             bool(referenced),
+             num_called_num and have_plural,
++            metadata,
+         )
+         node.set_lineno(lineno)
+         if plural_expr_assignment is not None:
+@@ -514,6 +608,7 @@ class InternationalizationExtension(Extension):
+         plural_expr: t.Optional[nodes.Expr],
+         vars_referenced: bool,
+         num_called_num: bool,
++        metadata: t.Optional[t.Dict[str, str]] = None,
+     ) -> nodes.Output:
+         """Generates a useful node from the data provided."""
+         newstyle = self.environment.newstyle_gettext  # type: ignore
+@@ -568,7 +663,13 @@ class InternationalizationExtension(Extension):
+                         ]
+                     ),
+                 )
+-        return nodes.Output([node])
++
++        output_node = nodes.Output([node])
++
++        if metadata:
++            output_node.trans_metadata = metadata  # type: ignore[attr-defined]
++
++        return output_node
+ 
+ 
+ class ExprStmtExtension(Extension):
+diff --git a/tests/test_ext.py b/tests/test_ext.py
+index b54e905f..9ce59d06 100644
+--- a/tests/test_ext.py
++++ b/tests/test_ext.py
+@@ -599,6 +599,287 @@ class TestNewstyleInternationalization:
+         assert tmpl.render(LANGUAGE="de", apples=5) == "5 Apples"
+ 
+ 
++class TestInternationalizationCache:
++    def _get_ext(self, env):
++        from jinja2.ext import InternationalizationExtension
++
++        return next(
++            e
++            for e in env.iter_extensions()
++            if isinstance(e, InternationalizationExtension)
++        )
++
++    def test_default_cache_size(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        ext = self._get_ext(env)
++        assert env.i18n_cache_size == 128
++        assert ext._cache_size == 128
++        assert ext._cache == {}
++        assert ext._cache_order == []
++
++    def test_put_and_get(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        ext = self._get_ext(env)
++        assert ext._get_from_cache("missing") is None
++        ext._put_in_cache("a", "A")
++        assert ext._get_from_cache("a") == "A"
++        assert ext._cache_order == ["a"]
++
++    def test_get_updates_lru_order(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        ext = self._get_ext(env)
++        ext._put_in_cache("a", "A")
++        ext._put_in_cache("b", "B")
++        ext._get_from_cache("a")
++        assert ext._cache_order == ["b", "a"]
++
++    def test_eviction_is_lru(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        env.i18n_cache_size = 2
++        ext = self._get_ext(env)
++        ext._update_cache_size()
++        ext._put_in_cache("a", "A")
++        ext._put_in_cache("b", "B")
++        ext._get_from_cache("a")
++        ext._put_in_cache("c", "C")
++        assert ext._get_from_cache("b") is None
++        assert ext._get_from_cache("a") == "A"
++        assert ext._get_from_cache("c") == "C"
++        assert len(ext._cache) == 2
++
++    def test_overwrite_existing_key(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        env.i18n_cache_size = 1
++        ext = self._get_ext(env)
++        ext._update_cache_size()
++        ext._put_in_cache("a", "A")
++        ext._put_in_cache("a", "AA")
++        assert ext._get_from_cache("a") == "AA"
++        assert ext._cache_order == ["a"]
++
++    def test_zero_size_disables_cache(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        env.i18n_cache_size = 0
++        ext = self._get_ext(env)
++        ext._update_cache_size()
++        ext._put_in_cache("a", "A")
++        assert ext._get_from_cache("a") is None
++        assert ext._cache == {}
++
++    def test_shrinking_size_evicts(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        ext = self._get_ext(env)
++        ext._put_in_cache("a", "A")
++        ext._put_in_cache("b", "B")
++        ext._put_in_cache("c", "C")
++        env.i18n_cache_size = 1
++        ext._update_cache_size()
++        assert ext._cache_size == 1
++        assert ext._cache_order == ["c"]
++        assert ext._cache == {"c": "C"}
++
++    def test_clear_cache(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        ext = self._get_ext(env)
++        ext._put_in_cache("a", "A")
++        ext.clear_cache()
++        assert ext._cache == {}
++        assert ext._cache_order == []
++        assert ext._get_from_cache("a") is None
++
++    def test_environments_have_independent_caches(self):
++        env1 = Environment(extensions=["jinja2.ext.i18n"])
++        env2 = Environment(extensions=["jinja2.ext.i18n"])
++        ext1 = self._get_ext(env1)
++        ext2 = self._get_ext(env2)
++        ext1._put_in_cache("a", "A")
++        assert ext2._get_from_cache("a") is None
++        assert ext1._cache is not ext2._cache
++
++    def test_overlay_has_independent_cache(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        overlay = env.overlay()
++        ext = self._get_ext(env)
++        overlay_ext = self._get_ext(overlay)
++        assert ext is not overlay_ext
++        ext._put_in_cache("a", "A")
++        assert overlay_ext._get_from_cache("a") is None
++
++    def test_translations_still_render(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        env.install_gettext_callables(
++            lambda x: x.upper(), lambda s, p, n: s if n == 1 else p
++        )
++        tmpl = env.from_string("{{ gettext('foo') }}")
++        assert tmpl.render() == "FOO"
++        assert tmpl.render() == "FOO"
++
++
++class TestInternationalizationMetadata:
++    def _env(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        env.install_gettext_callables(
++            lambda x: x, lambda s, p, n: s if n == 1 else p
++        )
++        return env
++
++    def _find_output(self, env, source):
++        ast = env.parse(source)
++        return ast.find(nodes.Output)
++
++    def test_no_metadata_has_no_attribute(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        node = self._find_output(env, "{% trans %}Hello{% endtrans %}")
++        assert not hasattr(node, "trans_metadata")
++
++    def test_single_metadata(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        node = self._find_output(
++            env, '{% trans note="Context for translators" %}Hello{% endtrans %}'
++        )
++        assert hasattr(node, "trans_metadata")
++        assert node.trans_metadata == {"note": "Context for translators"}
++
++    def test_multiple_metadata(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        node = self._find_output(
++            env,
++            '{% trans note="User count", created="2024-01-01",'
++            ' modified="2024-02-02" %}{{ count }} user{% pluralize %}'
++            "{{ count }} users{% endtrans %}",
++        )
++        assert node.trans_metadata == {
++            "note": "User count",
++            "created": "2024-01-01",
++            "modified": "2024-02-02",
++        }
++
++    def test_empty_string_value(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        node = self._find_output(env, '{% trans note="" %}Hello{% endtrans %}')
++        assert node.trans_metadata == {"note": ""}
++
++    def test_unicode_and_special_characters(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        value = "Ünïcödé — 日本語 <>&'"
++        node = self._find_output(
++            env, '{% trans note="' + value + '" %}Hello{% endtrans %}'
++        )
++        assert node.trans_metadata == {"note": value}
++
++    def test_long_value(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        value = "x" * 10000
++        node = self._find_output(
++            env, '{% trans note="' + value + '" %}Hello{% endtrans %}'
++        )
++        assert node.trans_metadata == {"note": value}
++
++    def test_metadata_with_variable(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        node = self._find_output(
++            env,
++            '{% trans user_count, note="Message with variable" %}'
++            "{{ user_count }} item{% endtrans %}",
++        )
++        assert node.trans_metadata == {"note": "Message with variable"}
++
++    def test_metadata_before_variable(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        node = self._find_output(
++            env,
++            '{% trans note="test", user_count, trimmed %}'
++            "  {{ user_count }} item  {% endtrans %}",
++        )
++        assert node.trans_metadata == {"note": "test"}
++
++    def test_metadata_with_trimmed(self):
++        env = self._env()
++        tmpl = env.from_string(
++            '{% trans note="Trimmed message", trimmed %}  Hello  World  {% endtrans %}'
++        )
++        assert tmpl.render() == "Hello  World"
++        node = self._find_output(
++            env,
++            '{% trans note="Trimmed message", trimmed %}  Hello  World  {% endtrans %}',
++        )
++        assert node.trans_metadata == {"note": "Trimmed message"}
++
++    def test_metadata_with_pluralize(self):
++        env = self._env()
++        tmpl = env.from_string(
++            '{% trans note="User count", created="2024-01-01" %}{{ count }} user'
++            "{% pluralize %}{{ count }} users{% endtrans %}"
++        )
++        assert tmpl.render(count=1) == "1 user"
++        assert tmpl.render(count=2) == "2 users"
++
++    def test_rendering_identical_with_metadata(self):
++        env = self._env()
++        plain = env.from_string("{% trans %}Hello World{% endtrans %}")
++        with_meta = env.from_string(
++            '{% trans note="Context" %}Hello World{% endtrans %}'
++        )
++        assert plain.render() == with_meta.render() == "Hello World"
++
++    def test_non_string_literal_rejected(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        pytest.raises(
++            TemplateAssertionError,
++            env.from_string,
++            "{% trans note=foo %}Hello{% endtrans %}",
++        )
++
++    def test_non_string_literal_message(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++
++        with pytest.raises(TemplateAssertionError) as exc_info:
++            env.from_string("{% trans created=42 %}Hello{% endtrans %}")
++
++        assert "metadata parameter 'created' must be a string literal." in str(
++            exc_info.value
++        )
++
++    def test_missing_assignment_rejected(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++
++        with pytest.raises(TemplateAssertionError) as exc_info:
++            env.from_string("{% trans note %}Hello{% endtrans %}")
++
++        assert "metadata parameter 'note' requires a value assignment." in str(
++            exc_info.value
++        )
++
++    def test_other_names_are_variables(self):
++        env = self._env()
++        tmpl = env.from_string('{% trans foo="42" %}%(foo)s{% endtrans %}')
++        assert tmpl.render() == "42"
++        node = self._find_output(env, '{% trans foo="42" %}%(foo)s{% endtrans %}')
++        assert not hasattr(node, "trans_metadata")
++
++    def test_duplicate_metadata_rejected(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        pytest.raises(
++            TemplateAssertionError,
++            env.from_string,
++            '{% trans note="a", note="b" %}Hello{% endtrans %}',
++        )
++
++    def test_extract_with_metadata(self):
++        from jinja2.ext import babel_extract
++
++        source = BytesIO(
++            b"""
++            {% trans note="Context" %}Hello World{% endtrans %}
++            {% trans note="U" %}{{ u }} user{% pluralize %}{{ u }} users{% endtrans %}
++            """
++        )
++        assert list(babel_extract(source, ("gettext", "ngettext", "_"), [], {})) == [
++            (2, "gettext", "Hello World", []),
++            (3, "ngettext", ("%(u)s user", "%(u)s users", None), []),
++        ]
++
++
+ class TestAutoEscape:
+     def test_scoped_setting(self):
+         env = Environment(autoescape=True)

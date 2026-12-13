@@ -1,0 +1,200 @@
+diff --git a/docs/source/about_dataset_features.mdx b/docs/source/about_dataset_features.mdx
+index 12a854776..bc9dfdb06 100644
+--- a/docs/source/about_dataset_features.mdx
++++ b/docs/source/about_dataset_features.mdx
+@@ -137,6 +137,14 @@ With `decode=False`, the [`Image`] type simply gives you the path or the bytes o
+ 
+ Depending on the dataset, you may get the path to the local downloaded image, or the content of the image as bytes if the dataset is not made of individual files.
+ 
++If your images have unwanted borders or watermarks, use `crop_margin` to crop a fixed number of pixels from each edge of the image when it is decoded:
++
++```py
++>>> dataset = load_dataset("beans", split="train").cast_column("image", Image(crop_margin=10))
++>>> dataset[0]["image"]
++<PIL.JpegImagePlugin.JpegImageFile image mode=RGB size=480x480 at 0x125506CF8>
++```
++
+ You can also define a dataset of images from numpy arrays:
+ 
+ ```python
+diff --git a/src/datasets/features/image.py b/src/datasets/features/image.py
+index 7555e160a..4704cfd6b 100644
+--- a/src/datasets/features/image.py
++++ b/src/datasets/features/image.py
+@@ -1,3 +1,4 @@
++import numbers
+ import os
+ import sys
+ import warnings
+@@ -65,6 +66,8 @@ class Image:
+         decode (`bool`, defaults to `True`):
+             Whether to decode the image data. If `False`,
+             returns the underlying dictionary in the format `{"path": image_path, "bytes": image_bytes}`.
++        crop_margin (`int`, *optional*):
++            Number of pixels to crop from each edge of the image after decoding. If `None`, no cropping is applied.
+ 
+     Examples:
+ 
+@@ -72,23 +75,35 @@ class Image:
+     >>> from datasets import load_dataset, Image
+     >>> ds = load_dataset("beans", split="train")
+     >>> ds.features["image"]
+-    Image(decode=True, id=None)
++    Image(mode=None, decode=True, id=None, crop_margin=None)
+     >>> ds[0]["image"]
+     <PIL.JpegImagePlugin.JpegImageFile image mode=RGB size=500x500 at 0x15E52E7F0>
+     >>> ds = ds.cast_column('image', Image(decode=False))
+     {'bytes': None,
+      'path': '/root/.cache/huggingface/datasets/downloads/extracted/b0a21163f78769a2cf11f58dfc767fb458fc7cea5c05dccc0144a2c0f0bc1292/train/healthy/healthy_train.85.jpg'}
++    >>> ds = ds.cast_column('image', Image(crop_margin=10))
++    >>> ds[0]["image"]
++    <PIL.JpegImagePlugin.JpegImageFile image mode=RGB size=480x480 at 0x15E52E7F0>
+     ```
+     """
+ 
+     mode: Optional[str] = None
+     decode: bool = True
+     id: Optional[str] = None
++    crop_margin: Optional[int] = None
+     # Automatically constructed
+     dtype: ClassVar[str] = "PIL.Image.Image"
+     pa_type: ClassVar[Any] = pa.struct({"bytes": pa.binary(), "path": pa.string()})
+     _type: str = field(default="Image", init=False, repr=False)
+ 
++    def __post_init__(self):
++        if self.crop_margin is not None:
++            if isinstance(self.crop_margin, bool) or not isinstance(self.crop_margin, numbers.Integral):
++                raise ValueError(f"crop_margin must be an integer, but got {self.crop_margin}.")
++            self.crop_margin = int(self.crop_margin)
++            if self.crop_margin < 0:
++                raise ValueError(f"crop_margin must be a non-negative integer, but got {self.crop_margin}.")
++
+     def __call__(self):
+         return self.pa_type
+ 
+@@ -188,8 +203,20 @@ class Image:
+         image.load()  # to avoid "Too many open files" errors
+         if self.mode and self.mode != image.mode:
+             image = image.convert(self.mode)
++        if self.crop_margin is not None:
++            image = self._crop_image(image)
+         return image
+ 
++    def _crop_image(self, image: "PIL.Image.Image") -> "PIL.Image.Image":
++        """Crop a uniform margin of `crop_margin` pixels from each edge of the image."""
++        width, height = image.size
++        if 2 * self.crop_margin >= width or 2 * self.crop_margin >= height:
++            raise ValueError(
++                f"crop_margin ({self.crop_margin}) is too large for an image of size {image.size}: "
++                "it must be smaller than half of the image width and height."
++            )
++        return image.crop((self.crop_margin, self.crop_margin, width - self.crop_margin, height - self.crop_margin))
++
+     def flatten(self) -> Union["FeatureType", Dict[str, "FeatureType"]]:
+         """If in the decodable state, return the feature itself, otherwise flatten the feature into a dictionary."""
+         from .features import Value
+diff --git a/tests/features/test_features.py b/tests/features/test_features.py
+index 8c14f1578..db2c5879a 100644
+--- a/tests/features/test_features.py
++++ b/tests/features/test_features.py
+@@ -593,6 +593,7 @@ CUSTOM_FEATURES = [
+     Features({"image": Image()}),
+     Features({"audio": Audio()}),
+     Features({"image": Image(decode=False)}),
++    Features({"image": Image(crop_margin=10)}),
+     Features({"audio": Audio(decode=False)}),
+     Features({"translation": Translation(["en", "fr"])}),
+     Features({"translation": TranslationVariableLanguages(["en", "fr"])}),
+diff --git a/tests/features/test_image.py b/tests/features/test_image.py
+index 9a6f1f294..32e070ff9 100644
+--- a/tests/features/test_image.py
++++ b/tests/features/test_image.py
+@@ -33,6 +33,7 @@ def iter_archive(archive_path):
+ def test_image_instantiation():
+     image = Image()
+     assert image.id is None
++    assert image.crop_margin is None
+     assert image.dtype == "PIL.Image.Image"
+     assert image.pa_type == pa.struct({"bytes": pa.binary(), "path": pa.string()})
+     assert image._type == "Image"
+@@ -104,6 +105,80 @@ def test_image_change_mode(shared_datadir):
+     assert decoded_example.mode == "YCbCr"
+ 
+ 
++@require_pil
++def test_image_crop_margin(shared_datadir):
++    import PIL.Image
++
++    image_path = str(shared_datadir / "test_image_rgb.jpg")
++    image = Image(crop_margin=10)
++    decoded_example = image.decode_example({"path": image_path, "bytes": None})
++
++    assert isinstance(decoded_example, PIL.Image.Image)
++    assert decoded_example.size == (640 - 2 * 10, 480 - 2 * 10)
++    assert decoded_example.mode == "RGB"
++    # the cropped image must match the corresponding region of the original image
++    original_image = PIL.Image.open(image_path)
++    np.testing.assert_array_equal(np.array(decoded_example), np.array(original_image)[10:-10, 10:-10])
++
++
++@require_pil
++def test_image_crop_margin_with_mode(shared_datadir):
++    image_path = str(shared_datadir / "test_image_rgb.jpg")
++    decoded_example = Image(mode="L", crop_margin=5).decode_example({"path": image_path, "bytes": None})
++
++    assert decoded_example.size == (640 - 2 * 5, 480 - 2 * 5)
++    assert decoded_example.mode == "L"
++
++
++@require_pil
++def test_image_crop_margin_zero_is_noop(shared_datadir):
++    image_path = str(shared_datadir / "test_image_rgb.jpg")
++    decoded_example = Image(crop_margin=0).decode_example({"path": image_path, "bytes": None})
++
++    assert decoded_example.size == (640, 480)
++
++
++@require_pil
++def test_image_crop_margin_invalid(shared_datadir):
++    image_path = str(shared_datadir / "test_image_rgb.jpg")
++
++    with pytest.raises(ValueError):
++        Image(crop_margin=-1)
++
++    with pytest.raises(ValueError):
++        Image(crop_margin=1.5)
++
++    with pytest.raises(ValueError):
++        Image(crop_margin=320).decode_example({"path": image_path, "bytes": None})
++
++    with pytest.raises(ValueError):
++        Image(crop_margin=240).decode_example({"path": image_path, "bytes": None})
++
++
++@require_pil
++def test_image_crop_margin_from_bytes(shared_datadir):
++    image_path = str(shared_datadir / "test_image_rgb.jpg")
++    with open(image_path, "rb") as f:
++        image_bytes = f.read()
++
++    decoded_example = Image(crop_margin=10).decode_example({"path": None, "bytes": image_bytes})
++
++    assert decoded_example.size == (620, 460)
++
++
++@require_pil
++def test_dataset_with_image_feature_and_crop_margin(shared_datadir):
++    image_path = str(shared_datadir / "test_image_rgb.jpg")
++    dset = Dataset.from_dict({"image": [image_path]}, features=Features({"image": Image(crop_margin=10)}))
++
++    assert dset[0]["image"].size == (620, 460)
++    assert dset[:1]["image"][0].size == (620, 460)
++    assert dset["image"][0].size == (620, 460)
++    # the feature (and its crop_margin) is preserved through serialization
++    assert dset.features["image"].crop_margin == 10
++    assert Features.from_dict(dset.features.to_dict())["image"].crop_margin == 10
++
++
+ @require_pil
+ def test_dataset_with_image_feature(shared_datadir):
+     import PIL.Image

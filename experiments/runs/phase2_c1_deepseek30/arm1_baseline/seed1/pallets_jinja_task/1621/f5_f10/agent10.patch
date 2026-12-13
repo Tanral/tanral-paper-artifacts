@@ -1,0 +1,387 @@
+diff --git a/CHANGES.rst b/CHANGES.rst
+index 88e167d2..3720a0e0 100644
+--- a/CHANGES.rst
++++ b/CHANGES.rst
+@@ -36,6 +36,10 @@ Unreleased
+ -   The ``groupby`` filter is case-insensitive by default, matching
+     other comparison filters. Added the ``case_sensitive`` parameter to
+     control this. :issue:`1463`
++-   Loaders support template path aliases through
++    :meth:`BaseLoader.add_alias` and :meth:`BaseLoader.remove_alias`. An
++    alias makes a template available under another name, which is useful
++    for backward compatibility when templates are renamed.
+ 
+ 
+ Version 3.0.3
+diff --git a/docs/api.rst b/docs/api.rst
+index b2db5375..331f0e80 100644
+--- a/docs/api.rst
++++ b/docs/api.rst
+@@ -438,7 +438,7 @@ All loaders are subclasses of :class:`BaseLoader`.  If you want to create your
+ own loader, subclass :class:`BaseLoader` and override `get_source`.
+ 
+ .. autoclass:: jinja2.BaseLoader
+-    :members: get_source, load
++    :members: get_source, load, add_alias, remove_alias
+ 
+ Here a list of the builtin loaders Jinja provides:
+ 
+diff --git a/src/jinja2/loaders.py b/src/jinja2/loaders.py
+index d7d9bd04..83dbbda7 100644
+--- a/src/jinja2/loaders.py
++++ b/src/jinja2/loaders.py
+@@ -1,9 +1,11 @@
+ """API and implementations for loading templates from different data
+ sources.
+ """
++import functools
+ import importlib.util
+ import os
+ import sys
++import threading
+ import typing as t
+ import weakref
+ import zipimport
+@@ -38,6 +40,52 @@ def split_template_path(template: str) -> t.List[str]:
+     return pieces
+ 
+ 
++F = t.TypeVar("F", bound=t.Callable[..., t.Any])
++
++#: Tracks the loaders that are currently resolving an alias in this thread,
++#: so that a loader calling ``super().get_source()`` does not resolve the
++#: same name twice (aliases must not chain).
++_alias_resolution = threading.local()
++
++
++def _resolving_loaders() -> t.Set[int]:
++    resolving = getattr(_alias_resolution, "loaders", None)
++
++    if resolving is None:
++        resolving = _alias_resolution.loaders = set()
++
++    return resolving
++
++
++def _alias_aware(get_source: F) -> F:
++    """Wrap a loader's ``get_source`` method so that template aliases are
++    resolved before the loader looks the template up.
++    """
++
++    @functools.wraps(get_source)
++    def wrapper(
++        self: "BaseLoader",
++        environment: "Environment",
++        template: str,
++        *args: t.Any,
++        **kwargs: t.Any,
++    ) -> t.Any:
++        resolving = _resolving_loaders()
++
++        if id(self) in resolving:
++            return get_source(self, environment, template, *args, **kwargs)
++
++        template = self._resolve_alias(template)
++        resolving.add(id(self))
++
++        try:
++            return get_source(self, environment, template, *args, **kwargs)
++        finally:
++            resolving.discard(id(self))
++
++    return t.cast(F, wrapper)
++
++
+ class BaseLoader:
+     """Baseclass for all loaders.  Subclass this and override `get_source` to
+     implement a custom loading mechanism.  The environment provides a
+@@ -71,6 +119,59 @@ class BaseLoader:
+     #: .. versionadded:: 2.4
+     has_source_access = True
+ 
++    #: Maps alias names to the template names they resolve to. Populated
++    #: lazily by :meth:`add_alias` so that subclasses do not have to call
++    #: ``super().__init__()``.
++    _aliases: t.Dict[str, str]
++
++    def __init_subclass__(cls, **kwargs: t.Any) -> None:
++        super().__init_subclass__(**kwargs)
++        get_source = cls.__dict__.get("get_source")
++
++        # Resolve aliases before the subclass looks the template up. Only
++        # wrap methods defined directly on the subclass, inherited ones are
++        # already wrapped.
++        if callable(get_source) and not isinstance(
++            get_source, (staticmethod, classmethod)
++        ):
++            setattr(cls, "get_source", _alias_aware(get_source))
++
++    def _get_aliases(self) -> t.Dict[str, str]:
++        aliases = self.__dict__.get("_aliases")
++
++        if aliases is None:
++            aliases = self.__dict__["_aliases"] = {}
++
++        return aliases
++
++    def add_alias(self, alias: str, target: str) -> None:
++        """Make the template ``target`` available under the name ``alias``.
++
++        Aliases are resolved once, before the loader looks the template up,
++        so they do not chain. Adding an alias that already exists replaces
++        the previous target.
++
++        :param alias: The alternative name to make available.
++        :param target: The name of the template the alias points to.
++
++        .. versionadded:: 3.1
++        """
++        self._get_aliases()[alias] = target
++
++    def remove_alias(self, alias: str) -> None:
++        """Remove a previously added alias. Removing an alias that does not
++        exist is a no-op.
++
++        :param alias: The alias name to remove.
++
++        .. versionadded:: 3.1
++        """
++        self._get_aliases().pop(alias, None)
++
++    def _resolve_alias(self, template: str) -> str:
++        return self._get_aliases().get(template, template)
++
++    @_alias_aware
+     def get_source(
+         self, environment: "Environment", template: str
+     ) -> t.Tuple[str, t.Optional[str], t.Optional[t.Callable[[], bool]]]:
+@@ -508,6 +609,7 @@ class PrefixLoader(BaseLoader):
+         name: str,
+         globals: t.Optional[t.MutableMapping[str, t.Any]] = None,
+     ) -> "Template":
++        name = self._resolve_alias(name)
+         loader, local_name = self.get_loader(name)
+         try:
+             return loader.load(environment, local_name, globals)
+@@ -558,6 +660,8 @@ class ChoiceLoader(BaseLoader):
+         name: str,
+         globals: t.Optional[t.MutableMapping[str, t.Any]] = None,
+     ) -> "Template":
++        name = self._resolve_alias(name)
++
+         for loader in self.loaders:
+             try:
+                 return loader.load(environment, name, globals)
+@@ -630,6 +734,7 @@ class ModuleLoader(BaseLoader):
+         name: str,
+         globals: t.Optional[t.MutableMapping[str, t.Any]] = None,
+     ) -> "Template":
++        name = self._resolve_alias(name)
+         key = self.get_template_key(name)
+         module = f"{self.package_name}.{key}"
+         mod = getattr(self.module, module, None)
+diff --git a/tests/test_loader.py b/tests/test_loader.py
+index b300c8f2..df6f45e7 100644
+--- a/tests/test_loader.py
++++ b/tests/test_loader.py
+@@ -401,3 +401,200 @@ def test_pep_451_import_hook():
+         assert "test.html" in package_loader.list_templates()
+     finally:
+         sys.meta_path[:] = before
++
++
++class TestLoaderAliases:
++    def test_alias_resolves_to_target(self):
++        loader = loaders.DictLoader({"template.html": "Hello {{ name }}!"})
++        loader.add_alias("main.html", "template.html")
++        loader.add_alias("index.html", "template.html")
++        env = Environment(loader=loader)
++
++        for name in ("template.html", "main.html", "index.html"):
++            assert env.get_template(name).render(name="World") == "Hello World!"
++
++    def test_alias_get_source_returns_target_source(self):
++        loader = loaders.DictLoader({"template.html": "source"})
++        loader.add_alias("alias.html", "template.html")
++        source, filename, _ = loader.get_source(None, "alias.html")
++        assert (source, filename) == loader.get_source(None, "template.html")[:2]
++
++    def test_alias_does_not_chain(self):
++        loader = loaders.DictLoader({"template.html": "source"})
++        loader.add_alias("first.html", "template.html")
++        loader.add_alias("second.html", "first.html")
++        env = Environment(loader=loader)
++
++        assert env.get_template("first.html").render() == "source"
++        pytest.raises(TemplateNotFound, env.get_template, "second.html")
++
++    def test_remove_alias(self):
++        loader = loaders.DictLoader({"template.html": "source"})
++        loader.add_alias("main.html", "template.html")
++        env = Environment(loader=loader)
++        assert env.get_template("main.html").render() == "source"
++
++        loader.remove_alias("main.html")
++        pytest.raises(
++            TemplateNotFound, Environment(loader=loader).get_template, "main.html"
++        )
++        assert env.get_template("template.html").render() == "source"
++
++    def test_remove_missing_alias_is_noop(self):
++        loader = loaders.DictLoader({"template.html": "source"})
++        loader.remove_alias("missing.html")
++        assert Environment(loader=loader).get_template("template.html").render() == (
++            "source"
++        )
++
++    def test_alias_can_be_overwritten(self):
++        loader = loaders.DictLoader({"one.html": "one", "two.html": "two"})
++        loader.add_alias("main.html", "one.html")
++        env = Environment(loader=loader)
++        assert env.get_template("main.html").render() == "one"
++
++        loader.add_alias("main.html", "two.html")
++        env = Environment(loader=loader)
++        assert env.get_template("main.html").render() == "two"
++
++    def test_alias_to_missing_template_reports_target(self):
++        loader = loaders.DictLoader({"template.html": "source"})
++        loader.add_alias("broken.html", "nonexistent.html")
++        env = Environment(loader=loader)
++
++        with pytest.raises(TemplateNotFound) as exc_info:
++            env.get_template("broken.html")
++
++        assert exc_info.value.name == "nonexistent.html"
++
++    def test_alias_names_can_be_arbitrary(self):
++        loader = loaders.DictLoader({"template.html": "source"})
++        loader.add_alias("", "template.html")
++        loader.add_alias("weird name/../*.html", "template.html")
++        env = Environment(loader=loader)
++
++        assert env.get_template("").render() == "source"
++        assert env.get_template("weird name/../*.html").render() == "source"
++
++    def test_aliases_are_per_instance(self):
++        loader1 = loaders.DictLoader({"template.html": "source"})
++        loader2 = loaders.DictLoader({"template.html": "source"})
++        loader1.add_alias("main.html", "template.html")
++
++        assert Environment(loader=loader1).get_template("main.html").render() == (
++            "source"
++        )
++        pytest.raises(
++            TemplateNotFound, Environment(loader=loader2).get_template, "main.html"
++        )
++
++    def test_filesystem_loader_alias(self, filesystem_loader):
++        filesystem_loader.add_alias("main.html", "test.html")
++        env = Environment(loader=filesystem_loader)
++        assert env.get_template("main.html").render().strip() == "BAR"
++
++    def test_function_loader_alias(self, function_loader):
++        function_loader.add_alias("main.html", "justfunction.html")
++        env = Environment(loader=function_loader)
++        assert env.get_template("main.html").render().strip() == "FOO"
++
++    def test_package_loader_alias(self, package_loader):
++        package_loader.add_alias("main.html", "test.html")
++        env = Environment(loader=package_loader)
++        assert env.get_template("main.html").render().strip() == "BAR"
++
++    def test_choice_loader_alias(self, choice_loader):
++        choice_loader.add_alias("main.html", "test.html")
++        env = Environment(loader=choice_loader)
++        assert env.get_template("main.html").render().strip() == "BAR"
++
++    def test_prefix_loader_alias(self, prefix_loader):
++        prefix_loader.add_alias("main.html", "a/test.html")
++        env = Environment(loader=prefix_loader)
++        assert env.get_template("main.html").render().strip() == "BAR"
++
++    def test_prefix_loader_alias_to_missing_template_reports_target(self):
++        loader = loaders.PrefixLoader({"a": loaders.DictLoader({"t.html": "A"})})
++        loader.add_alias("main.html", "b/t.html")
++
++        with pytest.raises(TemplateNotFound) as exc_info:
++            Environment(loader=loader).get_template("main.html")
++
++        assert exc_info.value.name == "b/t.html"
++
++    def test_choice_loader_alias_to_missing_template_reports_target(self):
++        loader = loaders.ChoiceLoader([loaders.DictLoader({"t.html": "T"})])
++        loader.add_alias("main.html", "missing.html")
++
++        with pytest.raises(TemplateNotFound) as exc_info:
++            Environment(loader=loader).get_template("main.html")
++
++        assert exc_info.value.name == "missing.html"
++
++    def test_alias_does_not_change_list_templates(self):
++        loader = loaders.DictLoader({"t.html": "T"})
++        loader.add_alias("main.html", "t.html")
++        assert loader.list_templates() == ["t.html"]
++
++    def test_module_loader_alias(self, prefix_loader):
++        archive = tempfile.mkdtemp()
++
++        try:
++            Environment(loader=prefix_loader).compile_templates(archive, zip=None)
++            loader = loaders.ModuleLoader(archive)
++            loader.add_alias("main.html", "a/test.html")
++            env = Environment(loader=loader)
++            assert env.get_template("main.html").render() == "BAR"
++        finally:
++            shutil.rmtree(archive)
++
++    def test_custom_loader_alias(self):
++        class TestLoader(loaders.BaseLoader):
++            def get_source(self, environment, template):
++                if template == "template.html":
++                    return "source", None, lambda: True
++                raise TemplateNotFound(template)
++
++        loader = TestLoader()
++        loader.add_alias("main.html", "template.html")
++        env = Environment(loader=loader)
++        assert env.get_template("main.html").render() == "source"
++
++    def test_custom_loader_without_get_source_alias(self):
++        class TestLoader(loaders.BaseLoader):
++            pass
++
++        loader = TestLoader()
++        loader.add_alias("main.html", "template.html")
++
++        with pytest.raises(TemplateNotFound) as exc_info:
++            loader.get_source(None, "main.html")
++
++        assert exc_info.value.name == "template.html"
++
++    def test_alias_does_not_chain_through_super(self):
++        class TestLoader(loaders.DictLoader):
++            def get_source(self, environment, template):
++                return super().get_source(environment, template)
++
++        loader = TestLoader({"template.html": "source"})
++        loader.add_alias("first.html", "template.html")
++        loader.add_alias("second.html", "first.html")
++        env = Environment(loader=loader)
++
++        assert env.get_template("first.html").render() == "source"
++        pytest.raises(TemplateNotFound, env.get_template, "second.html")
++
++    def test_alias_does_not_chain_through_base_super(self):
++        class TestLoader(loaders.BaseLoader):
++            def get_source(self, environment, template):
++                return super().get_source(environment, template)
++
++        loader = TestLoader()
++        loader.add_alias("first.html", "second.html")
++        loader.add_alias("second.html", "third.html")
++
++        with pytest.raises(TemplateNotFound) as exc_info:
++            loader.get_source(None, "first.html")
++
++        assert exc_info.value.name == "second.html"

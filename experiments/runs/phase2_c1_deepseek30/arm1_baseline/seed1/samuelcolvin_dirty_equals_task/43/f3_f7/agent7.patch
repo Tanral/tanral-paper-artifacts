@@ -1,0 +1,217 @@
+diff --git a/dirty_equals/__init__.py b/dirty_equals/__init__.py
+index ba8214e..376c04f 100644
+--- a/dirty_equals/__init__.py
++++ b/dirty_equals/__init__.py
+@@ -18,7 +18,7 @@ from ._numeric import (
+     IsPositiveFloat,
+     IsPositiveInt,
+ )
+-from ._other import FunctionCheck, IsJson, IsUUID
++from ._other import FunctionCheck, IsEmail, IsHash, IsJson, IsUUID
+ from ._sequence import Contains, HasLen, IsList, IsListOrTuple, IsTuple
+ from ._strings import IsAnyStr, IsBytes, IsStr
+ 
+@@ -69,6 +69,8 @@ __all__ = (
+     'FunctionCheck',
+     'IsJson',
+     'IsUUID',
++    'IsHash',
++    'IsEmail',
+     # strings
+     'IsStr',
+     'IsBytes',
+diff --git a/dirty_equals/_other.py b/dirty_equals/_other.py
+index b2b8379..5b3bb51 100644
+--- a/dirty_equals/_other.py
++++ b/dirty_equals/_other.py
+@@ -1,5 +1,6 @@
+ import json
+-from typing import Any, Callable, TypeVar, overload
++import re
++from typing import Any, Callable, Optional, TypeVar, overload
+ from uuid import UUID
+ 
+ from ._base import DirtyEquals
+@@ -51,6 +52,73 @@ class IsUUID(DirtyEquals[UUID]):
+             return True
+ 
+ 
++HashTypes = Literal['md5', 'sha-1', 'sha-256', 'sha-224', 'sha-384', 'sha-512']
++
++# length of the hex digest for each supported hash type, keys are normalised (lower case, no dashes or underscores)
++_hash_lengths = {
++    'md5': 32,
++    'sha1': 40,
++    'sha224': 56,
++    'sha256': 64,
++    'sha384': 96,
++    'sha512': 128,
++}
++
++
++class IsHash(DirtyEquals[str]):
++    """
++    A class that checks if a value is a valid common hash type, using a simple length and allowed characters regex.
++    """
++
++    def __init__(self, algorithm: Optional[HashTypes] = None, *, hash_type: Optional[HashTypes] = None):
++        """
++        Args:
++            algorithm: The hash algorithm to check, e.g. `'md5'`, `'sha-1'` or `'sha-256'`. Must be specified.
++            hash_type: Alias for `algorithm`.
++
++        The algorithm name is matched case insensitively and dashes/underscores are ignored, so `'sha256'`,
++        `'sha-256'` and `'SHA256'` are all equivalent.
++
++        ```py title="IsHash"
++        from dirty_equals import IsHash
++
++        assert 'f1e069787ece74531d112559945c6871' == IsHash('md5')
++        assert b'f1e069787ece74531d112559945c6871' == IsHash('md5')
++        assert 'f1e069787ece74531d112559945c6871' != IsHash('sha-256')
++        assert 'F1E069787ECE74531D112559945C6871' == IsHash('md5')
++        assert '40bd001563085fc35165329ea1ff5c5ecbdbbeef' == IsHash('sha-1')
++        assert 'a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3' == IsHash('sha-256')
++        assert 'a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3' == IsHash('SHA256')
++        ```
++        """
++        if algorithm is None:
++            algorithm = hash_type
++        elif hash_type is not None:
++            raise TypeError('IsHash requires either algorithm or hash_type, not both')
++
++        if algorithm is None:
++            raise TypeError('IsHash requires an algorithm argument')
++
++        key = algorithm.lower().replace('-', '').replace('_', '')
++        if key not in _hash_lengths:
++            allowed = ', '.join(HashTypes.__args__)  # type: ignore[attr-defined]
++            raise ValueError(f'Hash type must be one of the following values: {allowed}')
++
++        self.algorithm = algorithm
++        self.hash_type = algorithm
++        self.length = _hash_lengths[key]
++        super().__init__(algorithm)
++
++    def equals(self, other: Any) -> bool:
++        if isinstance(other, str):
++            s = other
++        elif isinstance(other, (bytes, bytearray)):
++            s = other.decode()
++        else:
++            return False
++        return bool(re.fullmatch(rf'[0-9a-fA-F]{{{self.length}}}', s))
++
++
+ AnyJson = object
+ JsonType = TypeVar('JsonType', AnyJson, Any)
+ 
+diff --git a/docs/types/other.md b/docs/types/other.md
+index 0a783c8..87d8452 100644
+--- a/docs/types/other.md
++++ b/docs/types/other.md
+@@ -8,6 +8,10 @@
+ 
+ ::: dirty_equals.IsUUID
+ 
++::: dirty_equals.IsHash
++
++::: dirty_equals.IsEmail
++
+ ::: dirty_equals.AnyThing
+ 
+ ::: dirty_equals.IsOneOf
+diff --git a/tests/test_other.py b/tests/test_other.py
+index 2fe20ca..2dedb0e 100644
+--- a/tests/test_other.py
++++ b/tests/test_other.py
+@@ -1,8 +1,9 @@
+ import uuid
++from hashlib import md5, sha1, sha224, sha256, sha384, sha512
+ 
+ import pytest
+ 
+-from dirty_equals import FunctionCheck, IsJson, IsUUID
++from dirty_equals import FunctionCheck, IsEmail, IsHash, IsJson, IsUUID
+ 
+ 
+ @pytest.mark.parametrize(
+@@ -55,6 +56,78 @@ def test_is_uuid4_false_repr():
+     assert str(is_uuid) == 'IsUUID(4)'
+ 
+ 
++@pytest.mark.parametrize(
++    'other,dirty',
++    [
++        ('f1e069787ECE74531d112559945c6871', IsHash('md5')),
++        ('40bd001563085fc35165329ea1FF5c5ecbdbbeef', IsHash('sha-1')),
++        ('a665a45920422f9d417e4867eFDC4fb8a04a1f3fff1fa07e998e86f7f7a27ae3', IsHash('sha-256')),
++        (b'f1e069787ECE74531d112559945c6871', IsHash('md5')),
++        (bytearray(b'f1e069787ECE74531d112559945c6871'), IsHash('md5')),
++        ('f1e069787ece74531d112559945c6871', IsHash('MD5')),
++        ('a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3', IsHash('sha256')),
++    ],
++)
++def test_is_hash_true(other, dirty):
++    assert other == dirty
++
++
++@pytest.mark.parametrize(
++    'other,dirty',
++    [
++        ('foobar', IsHash('md5')),
++        (b'\x81 UnicodeDecodeError', IsHash('md5')),
++        ([1, 2, 3], IsHash('sha-1')),
++        ('f1e069787ECE74531d112559945c6871d', IsHash('md5')),
++        ('400bd001563085fc35165329ea1FF5c5ecbdbbeef', IsHash('sha-1')),
++        ('a665a45920422g9d417e4867eFDC4fb8a04a1f3fff1fa07e998e86f7f7a27ae3', IsHash('sha-256')),
++        ('f1e069787ece74531d112559945c6871', IsHash('sha-256')),
++    ],
++)
++def test_is_hash_false(other, dirty):
++    assert other != dirty
++
++
++@pytest.mark.parametrize(
++    'hash_type',
++    ['md5', 'sha-1', 'sha-256', 'sha-224', 'sha-384', 'sha-512'],
++)
++def test_is_hash_false_repr(hash_type):
++    is_hash = IsHash(hash_type)
++    with pytest.raises(AssertionError):
++        assert '123' == is_hash
++    assert str(is_hash) == f"IsHash('{hash_type}')"
++
++
++@pytest.mark.parametrize(
++    'hash_func, hash_type',
++    [
++        (md5, 'md5'),
++        (sha1, 'sha-1'),
++        (sha224, 'sha-224'),
++        (sha256, 'sha-256'),
++        (sha384, 'sha-384'),
++        (sha512, 'sha-512'),
++    ],
++)
++def test_hashlib_hashes(hash_func, hash_type):
++    assert hash_func(b'dirty equals').hexdigest() == IsHash(hash_type)
++
++
++def test_hash_type_alias():
++    assert md5(b'dirty equals').hexdigest() == IsHash(hash_type='md5')
++
++
++def test_wrong_hash_type():
++    with pytest.raises(ValueError, match='Hash type must be one of the following values: md5, sha-1, sha-256'):
++        assert '123' == IsHash('ntlm')
++
++
++def test_hash_type_required():
++    with pytest.raises(TypeError, match='IsHash requires an algorithm argument'):
++        IsHash()
++
++
+ @pytest.mark.parametrize('json_value', ['null', '"xyz"', '[1, 2, 3]', '{"a": 1}'])
+ def test_is_json_any_true(json_value):
+     assert json_value == IsJson()

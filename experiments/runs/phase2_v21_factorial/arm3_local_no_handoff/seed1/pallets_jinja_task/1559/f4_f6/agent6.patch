@@ -1,0 +1,418 @@
+diff --git a/src/jinja2/ext.py b/src/jinja2/ext.py
+index d21b83aa..d8b01e55 100644
+--- a/src/jinja2/ext.py
++++ b/src/jinja2/ext.py
+@@ -51,6 +51,38 @@ GETTEXT_FUNCTIONS: t.Tuple[str, ...] = (
+ _ws_re = re.compile(r"\s*\n\s*")
+ 
+ 
++def _gettext_cache_key(message: str) -> str:
++    return message
++
++
++def _ngettext_cache_key(singular: str, plural: str, n: int) -> str:
++    return f"{singular}\x00{plural}\x00{n}"
++
++
++def _pgettext_cache_key(context: str, message: str) -> str:
++    return f"{context}\x00{message}"
++
++
++def _npgettext_cache_key(context: str, singular: str, plural: str, n: int) -> str:
++    return f"{context}\x00{singular}\x00{plural}\x00{n}"
++
++
++def _get_language(context: Context) -> t.Optional[str]:
++    """Return the active language for a render, if the template provides one.
++
++    Translations installed by an application are usually bound to a single
++    language, but the test suite (and some applications) switch language per
++    render through a ``LANGUAGE`` variable. Cached results are therefore
++    tagged with the language they were produced for.
++    """
++    language = context.get("LANGUAGE")
++
++    if language is None or isinstance(language, Undefined):
++        return None
++
++    return str(language)
++
++
+ class Extension:
+     """Extensions can be used to add extra functionality to the Jinja template
+     system at the parser level.  Custom extensions are bound to an environment
+@@ -264,7 +296,95 @@ class InternationalizationExtension(Extension):
+             uninstall_gettext_translations=self._uninstall,
+             extract_translations=self._extract,
+             newstyle_gettext=False,
++            i18n_cache_size=128,
+         )
++        self._init_cache()
++
++    def bind(self, environment: Environment) -> "InternationalizationExtension":
++        rv = t.cast("InternationalizationExtension", super().bind(environment))
++        rv._init_cache()
++        return rv
++
++    def _init_cache(self) -> None:
++        self._cache: t.Dict[str, str] = {}
++        self._cache_order: t.List[str] = []
++        self._cache_size = 0
++        self._update_cache_size()
++
++    def _update_cache_size(self) -> None:
++        size = getattr(self.environment, "i18n_cache_size", 128)
++
++        try:
++            size = int(size)
++        except (TypeError, ValueError):
++            size = 128
++
++        self._cache_size = max(size, 0)
++
++        while len(self._cache) > self._cache_size:
++            self._evict()
++
++    def _evict(self) -> None:
++        if not self._cache_order:
++            self._cache.clear()
++            return
++
++        self._cache.pop(self._cache_order.pop(0), None)
++
++    def _touch(self, key: str) -> None:
++        try:
++            self._cache_order.remove(key)
++        except ValueError:
++            pass
++
++        self._cache_order.append(key)
++
++    def _get_from_cache(self, key: str) -> t.Optional[str]:
++        if key not in self._cache:
++            return None
++
++        self._touch(key)
++        return self._cache[key]
++
++    def _put_in_cache(self, key: str, value: str) -> None:
++        if self._cache_size <= 0:
++            return
++
++        self._cache[key] = value
++        self._touch(key)
++
++        while len(self._cache) > self._cache_size:
++            self._evict()
++
++    def clear_cache(self) -> None:
++        self._cache.clear()
++        self._cache_order.clear()
++
++    def _make_cached(
++        self, func: t.Callable[..., str], key_func: t.Callable[..., str]
++    ) -> t.Callable[..., str]:
++        @pass_context
++        def wrapper(__context: Context, *args: t.Any, **kwargs: t.Any) -> str:
++            if kwargs:
++                # Extra keyword arguments can influence the result, so they
++                # are not safe to cache under a key built from args only.
++                return __context.call(func, *args, **kwargs)
++
++            key = key_func(*args)
++            language = _get_language(__context)
++
++            if language is not None:
++                key = f"{language}\x00{key}"
++
++            rv = self._get_from_cache(key)
++
++            if rv is None:
++                rv = __context.call(func, *args)
++                self._put_in_cache(key, rv)
++
++            return rv
++
++        return wrapper
+ 
+     def _install(
+         self, translations: "_SupportedTranslations", newstyle: t.Optional[bool] = None
+@@ -322,6 +442,18 @@ class InternationalizationExtension(Extension):
+     ) -> None:
+         if newstyle is not None:
+             self.environment.newstyle_gettext = newstyle  # type: ignore
++
++        self._update_cache_size()
++        self.clear_cache()
++        gettext = self._make_cached(gettext, _gettext_cache_key)
++        ngettext = self._make_cached(ngettext, _ngettext_cache_key)
++
++        if pgettext is not None:
++            pgettext = self._make_cached(pgettext, _pgettext_cache_key)
++
++        if npgettext is not None:
++            npgettext = self._make_cached(npgettext, _npgettext_cache_key)
++
+         if self.environment.newstyle_gettext:  # type: ignore
+             gettext = _make_new_gettext(gettext)
+             ngettext = _make_new_ngettext(ngettext)
+@@ -340,6 +472,8 @@ class InternationalizationExtension(Extension):
+         for key in ("gettext", "ngettext", "pgettext", "npgettext"):
+             self.environment.globals.pop(key, None)
+ 
++        self.clear_cache()
++
+     def _extract(
+         self,
+         source: t.Union[str, nodes.Template],
+diff --git a/tests/test_ext.py b/tests/test_ext.py
+index b54e905f..23ad2171 100644
+--- a/tests/test_ext.py
++++ b/tests/test_ext.py
+@@ -9,6 +9,7 @@ from jinja2 import nodes
+ from jinja2 import pass_context
+ from jinja2.exceptions import TemplateAssertionError
+ from jinja2.ext import Extension
++from jinja2.ext import InternationalizationExtension
+ from jinja2.lexer import count_newlines
+ from jinja2.lexer import Token
+ 
+@@ -466,6 +467,238 @@ class TestInternationalization:
+         ]
+ 
+ 
++class TestI18nCache:
++    def _make_env(self, cache_size=None):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        calls = []
++
++        def gettext(string):
++            calls.append(string)
++            return f"translated:{string}"
++
++        def ngettext(singular, plural, n):
++            calls.append((singular, plural, n))
++            return singular if n == 1 else plural
++
++        env.install_gettext_callables(gettext, ngettext)
++
++        if cache_size is not None:
++            env.i18n_cache_size = cache_size
++            env.extensions[InternationalizationExtension.identifier]._update_cache_size()
++
++        return env, calls
++
++    def test_default_cache_size(self):
++        env, _ = self._make_env()
++        ext = env.extensions[InternationalizationExtension.identifier]
++        assert env.i18n_cache_size == 128
++        assert ext._cache_size == 128
++        assert ext._cache == {}
++        assert ext._cache_order == []
++
++    def test_repeated_translation_is_cached(self):
++        env, calls = self._make_env()
++        tmpl = env.from_string("{{ gettext('foo') }}{{ gettext('foo') }}{{ _('foo') }}")
++        assert tmpl.render() == "translated:footranslated:footranslated:foo"
++        assert calls == ["foo"]
++
++    def test_ngettext_cached_per_number(self):
++        env, calls = self._make_env()
++        tmpl = env.from_string(
++            "{% trans count %}one{% pluralize %}{{ count }} many{% endtrans %}"
++        )
++        assert tmpl.render(count=1) == "one"
++        assert tmpl.render(count=1) == "one"
++        assert tmpl.render(count=2) == "2 many"
++        assert calls == [("one", "%(count)s many", 1), ("one", "%(count)s many", 2)]
++
++    def test_cache_size_limit_and_lru_eviction(self):
++        env, calls = self._make_env(cache_size=2)
++        ext = env.extensions[InternationalizationExtension.identifier]
++        tmpl = env.from_string("{{ gettext(x) }}")
++
++        assert tmpl.render(x="a") == "translated:a"
++        assert tmpl.render(x="b") == "translated:b"
++        # touch "a" so "b" becomes the least recently used entry
++        assert tmpl.render(x="a") == "translated:a"
++        assert tmpl.render(x="c") == "translated:c"
++
++        assert len(ext._cache) == 2
++        assert "b" not in ext._cache
++        assert ext._cache_order == ["a", "c"]
++
++        # "a" is still cached, "b" has to be translated again
++        assert tmpl.render(x="a") == "translated:a"
++        assert calls == ["a", "b", "c"]
++
++    def test_zero_cache_size_disables_caching(self):
++        env, calls = self._make_env(cache_size=0)
++        ext = env.extensions[InternationalizationExtension.identifier]
++        tmpl = env.from_string("{{ gettext('foo') }}{{ gettext('foo') }}")
++        assert tmpl.render() == "translated:footranslated:foo"
++        assert calls == ["foo", "foo"]
++        assert ext._cache == {}
++
++    def test_clear_cache(self):
++        env, calls = self._make_env()
++        ext = env.extensions[InternationalizationExtension.identifier]
++        tmpl = env.from_string("{{ gettext('foo') }}")
++        assert tmpl.render() == "translated:foo"
++        assert ext._cache
++
++        ext.clear_cache()
++        assert ext._cache == {}
++        assert ext._cache_order == []
++
++        assert tmpl.render() == "translated:foo"
++        assert calls == ["foo", "foo"]
++
++    def test_update_cache_size_shrinks_cache(self):
++        env, _ = self._make_env()
++        ext = env.extensions[InternationalizationExtension.identifier]
++        tmpl = env.from_string("{{ gettext(x) }}")
++
++        for value in ("a", "b", "c"):
++            tmpl.render(x=value)
++
++        assert len(ext._cache) == 3
++        env.i18n_cache_size = 1
++        ext._update_cache_size()
++        assert ext._cache_size == 1
++        assert list(ext._cache) == ["c"]
++
++    def test_cache_is_per_environment(self):
++        env1, _ = self._make_env()
++        env2, _ = self._make_env()
++        ext1 = env1.extensions[InternationalizationExtension.identifier]
++        ext2 = env2.extensions[InternationalizationExtension.identifier]
++        assert ext1 is not ext2
++        assert ext1._cache is not ext2._cache
++
++        env1.from_string("{{ gettext('foo') }}").render()
++        assert ext1._cache
++        assert ext2._cache == {}
++
++    def test_cache_does_not_leak_between_languages(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        calls = []
++
++        @pass_context
++        def gettext(context, string):
++            language = context.get("LANGUAGE", "en")
++            calls.append((language, string))
++            return f"{language}:{string}"
++
++        env.install_gettext_callables(gettext, lambda s, p, n: s)
++        tmpl = env.from_string("{{ gettext('foo') }}")
++
++        assert tmpl.render(LANGUAGE="en") == "en:foo"
++        assert tmpl.render(LANGUAGE="de") == "de:foo"
++        assert tmpl.render(LANGUAGE="en") == "en:foo"
++        assert calls == [("en", "foo"), ("de", "foo")]
++
++    def test_newstyle_variables_are_not_cached_together(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        env.install_gettext_callables(
++            lambda s: "%(name)s", lambda s, p, n: s, newstyle=True
++        )
++        tmpl = env.from_string('{{ gettext("foo", name=name) }}')
++        assert tmpl.render(name="a") == "a"
++        assert tmpl.render(name="b") == "b"
++
++    def test_uninstall_clears_cache(self):
++        env, _ = self._make_env()
++        ext = env.extensions[InternationalizationExtension.identifier]
++        env.from_string("{{ gettext('foo') }}").render()
++        assert ext._cache
++
++        env.uninstall_gettext_translations(None)
++        assert ext._cache == {}
++        assert ext._cache_order == []
++
++    def test_cache_methods_directly(self):
++        env, _ = self._make_env(cache_size=2)
++        ext = env.extensions[InternationalizationExtension.identifier]
++
++        assert ext._get_from_cache("missing") is None
++
++        ext._put_in_cache("a", "1")
++        ext._put_in_cache("b", "2")
++        assert ext._get_from_cache("a") == "1"
++        assert ext._cache_order == ["b", "a"]
++
++        ext._put_in_cache("c", "3")
++        assert ext._get_from_cache("b") is None
++        assert ext._cache == {"a": "1", "c": "3"}
++
++        # overwriting an existing key does not grow the cache
++        ext._put_in_cache("a", "9")
++        assert ext._cache == {"a": "9", "c": "3"}
++        assert ext._cache_order == ["c", "a"]
++
++    def test_invalid_cache_size_falls_back_to_default(self):
++        env, _ = self._make_env()
++        ext = env.extensions[InternationalizationExtension.identifier]
++        env.i18n_cache_size = "not a number"
++        ext._update_cache_size()
++        assert ext._cache_size == 128
++
++    def test_install_translations_uses_cache(self):
++        import gettext as gettext_module
++
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        translations = gettext_module.NullTranslations()
++        env.install_gettext_translations(translations)
++        ext = env.extensions[InternationalizationExtension.identifier]
++
++        tmpl = env.from_string("{{ gettext('foo') }}{{ gettext('foo') }}")
++        assert tmpl.render() == "foofoo"
++        assert ext._cache == {"foo": "foo"}
++
++    def test_install_null_translations_uses_cache(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        env.install_null_translations()
++        ext = env.extensions[InternationalizationExtension.identifier]
++
++        tmpl = env.from_string("{{ gettext('foo') }}{{ gettext('foo') }}")
++        assert tmpl.render() == "foofoo"
++        assert ext._cache == {"foo": "foo"}
++
++    def test_pgettext_and_npgettext_are_cached(self):
++        env = Environment(extensions=["jinja2.ext.i18n"])
++        calls = []
++
++        def pgettext(context, string):
++            calls.append(("p", context, string))
++            return f"{context}:{string}"
++
++        def npgettext(context, singular, plural, n):
++            calls.append(("np", context, singular, plural, n))
++            return singular if n == 1 else plural
++
++        env.install_gettext_callables(
++            lambda s: s, lambda s, p, n: s, pgettext=pgettext, npgettext=npgettext
++        )
++        tmpl = env.from_string(
++            "{{ pgettext('ctx', 'foo') }}{{ pgettext('ctx', 'foo') }}"
++            "{{ npgettext('ctx', 'one', 'many', 2) }}"
++            "{{ npgettext('ctx', 'one', 'many', 2) }}"
++        )
++        assert tmpl.render() == "ctx:fooctx:foomanymany"
++        assert calls == [("p", "ctx", "foo"), ("np", "ctx", "one", "many", 2)]
++
++    def test_bind_creates_independent_cache(self):
++        env, _ = self._make_env()
++        ext = env.extensions[InternationalizationExtension.identifier]
++        env.from_string("{{ gettext('foo') }}").render()
++        assert ext._cache
++
++        overlay = env.overlay()
++        bound = ext.bind(overlay)
++        assert bound._cache == {}
++        assert bound._cache is not ext._cache
++
++
+ class TestScope:
+     def test_basic_scope_behavior(self):
+         # This is what the old with statement compiled down to

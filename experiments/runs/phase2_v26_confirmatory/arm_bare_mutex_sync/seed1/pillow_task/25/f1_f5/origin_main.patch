@@ -1,0 +1,125 @@
+diff --git a/Tests/test_image.py b/Tests/test_image.py
+index c2e850c36..c1fa6a9d0 100644
+--- a/Tests/test_image.py
++++ b/Tests/test_image.py
+@@ -48,6 +48,12 @@ try:
+ except ImportError:
+     PrettyPrinter = None
+ 
++numpy: ModuleType | None
++try:
++    import numpy
++except ImportError:
++    numpy = None
++
+ 
+ # Deprecation helper
+ def helper_image_new(mode: str, size: tuple[int, int]) -> Image.Image:
+@@ -258,6 +264,74 @@ class TestImage:
+             assert im.readonly
+             im.save(temp_file)
+ 
++    def test_readonly_save_other_filename(self, tmp_path: Path) -> None:
++        temp_file = tmp_path / "temp.bmp"
++        shutil.copy("Tests/images/rgb32bf-rgba.bmp", temp_file)
++
++        with Image.open(temp_file) as im:
++            assert im.readonly
++            im.save(tmp_path / "temp2.bmp")
++            assert im.readonly
++
++    @pytest.mark.skipif(numpy is None, reason="NumPy not installed")
++    def test_frombuffer_save(self, tmp_path: Path) -> None:
++        assert numpy is not None
++        im_data = numpy.array([[255]], dtype=numpy.uint8)
++        im = Image.frombuffer(mode="L", size=(1, 1), data=im_data)
++
++        im_data[:, :] = numpy.array([[128]], dtype=numpy.uint8)
++        assert im.getdata()[0] == 128
++
++        im.save(tmp_path / "temp.bmp")
++
++        im_data[:, :] = numpy.array([[64]], dtype=numpy.uint8)
++        assert im.getdata()[0] == 64
++
++    def test_save_mark_corners(self, tmp_path: Path) -> None:
++        out = tmp_path / "temp.png"
++        im = Image.new("RGB", (10, 10), "white")
++        im.save(out, mark_corners=True)
++
++        with Image.open(out) as reloaded:
++            assert reloaded.getpixel((0, 0)) == (255, 0, 0)
++            assert reloaded.getpixel((9, 9)) == (255, 0, 0)
++            assert reloaded.getpixel((5, 5)) == (255, 255, 255)
++
++    def test_save_without_mark_corners(self, tmp_path: Path) -> None:
++        out = tmp_path / "temp.png"
++        im = Image.new("RGB", (10, 10), "white")
++        im.save(out)
++
++        with Image.open(out) as reloaded:
++            assert reloaded.getpixel((0, 0)) == (255, 255, 255)
++            assert reloaded.getpixel((9, 9)) == (255, 255, 255)
++
++    def test_save_mark_corners_other_modes(self, tmp_path: Path) -> None:
++        for mode, expected in (
++            ("L", 76),
++            ("LA", (76, 255)),
++            ("RGBA", (255, 0, 0, 255)),
++        ):
++            out = tmp_path / f"temp_{mode}.png"
++            Image.new(mode, (10, 10)).save(out, mark_corners=True)
++
++            with Image.open(out) as reloaded:
++                assert reloaded.getpixel((0, 0)) == expected
++                assert reloaded.getpixel((9, 9)) == expected
++
++    def test_save_mark_corners_single_pixel(self, tmp_path: Path) -> None:
++        out = tmp_path / "temp.png"
++        Image.new("RGB", (1, 1), "white").save(out, mark_corners=True)
++
++        with Image.open(out) as reloaded:
++            assert reloaded.getpixel((0, 0)) == (255, 0, 0)
++
++    def test_save_mark_corners_not_passed_to_writer(self, tmp_path: Path) -> None:
++        out = tmp_path / "temp.png"
++        im = Image.new("RGB", (10, 10), "white")
++        im.save(out, mark_corners=True)
++        assert not hasattr(im, "encoderinfo")
++
+     def test_dump(self, tmp_path: Path) -> None:
+         im = Image.new("L", (10, 10))
+         im._dump(str(tmp_path / "temp_L.ppm"))
+diff --git a/src/PIL/Image.py b/src/PIL/Image.py
+index 233df592c..57599d09d 100644
+--- a/src/PIL/Image.py
++++ b/src/PIL/Image.py
+@@ -2490,6 +2490,9 @@ class Image:
+            format to use is determined from the filename extension.
+            If a file object was used instead of a filename, this
+            parameter should always be used.
++        :param mark_corners: If true, the top-left and bottom-right pixels are
++           set to red before saving, as a simple visual indicator that the
++           image has been processed.
+         :param params: Extra parameters to the image writer. These can also be
+            set on the image itself through ``encoderinfo``. This is useful when
+            saving multiple images::
+@@ -2541,7 +2544,17 @@ class Image:
+                 raise ValueError(msg) from e
+ 
+         # may mutate self!
+-        self._ensure_mutable()
++        if filename and hasattr(self, "filename") and self.filename == filename:
++            self._ensure_mutable()
++        else:
++            self.load()
++
++        if params.pop("mark_corners", False):
++            from . import ImageColor
++
++            color = ImageColor.getcolor("red", self.mode)
++            self.putpixel((0, 0), color)
++            self.putpixel((self.width - 1, self.height - 1), color)
+ 
+         save_all = params.pop("save_all", None)
+         self.encoderinfo = {**getattr(self, "encoderinfo", {}), **params}

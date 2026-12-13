@@ -1,0 +1,97 @@
+diff --git a/src/MatrixClientPeg.ts b/src/MatrixClientPeg.ts
+index e6eb94924d..ef0239f63a 100644
+--- a/src/MatrixClientPeg.ts
++++ b/src/MatrixClientPeg.ts
+@@ -31,6 +31,8 @@ import createMatrixClient from "./utils/createMatrixClient";
+ import SettingsStore from "./settings/SettingsStore";
+ import MatrixActionCreators from "./actions/MatrixActionCreators";
+ import Modal from "./Modal";
++import ErrorDialog from "./components/views/dialogs/ErrorDialog";
++import PlatformPeg from "./PlatformPeg";
+ import MatrixClientBackedSettingsHandler from "./settings/handlers/MatrixClientBackedSettingsHandler";
+ import * as StorageManager from "./utils/StorageManager";
+ import IdentityAuthClient from "./IdentityAuthClient";
+@@ -135,6 +137,9 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+     private matrixClient: MatrixClient = null;
+     private justRegisteredUserId: string | null = null;
+ 
++    // Guard against repeated "closed" notifications from the store.
++    private storeClosed = false;
++
+     // the credentials used to init the current client object.
+     // used if we tear it down & recreate it with a different store
+     private currentClientCreds: IMatrixClientCreds;
+@@ -145,6 +150,7 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+ 
+     public unset(): void {
+         this.matrixClient = null;
++        this.storeClosed = false;
+ 
+         MatrixActionCreators.stop();
+     }
+@@ -209,6 +215,12 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+             }
+         }
+ 
++        // The IndexedDB store can be closed unexpectedly, for example if another tab
++        // clears the browser's data. The client can no longer function at that point,
++        // so make sure we react as soon as the store tells us it has closed.
++        this.storeClosed = false;
++        (this.matrixClient?.store as any)?.on?.("closed", this.onStoreClosed);
++
+         // try to initialise e2e on the new client
+         if (!SettingsStore.getValue("lowBandwidth")) {
+             await this.initClientCrypto();
+@@ -245,6 +257,38 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+         return opts;
+     }
+ 
++    private onStoreClosed = (): void => {
++        // The store may already have been closed, or the client may have been torn down.
++        // Ignore duplicate notifications rather than e.g. opening multiple dialogs.
++        if (this.storeClosed || !this.matrixClient) {
++            return;
++        }
++        this.storeClosed = true;
++
++        logger.error("MatrixClientPeg: IndexedDB store closed unexpectedly");
++
++        const matrixClient = this.matrixClient;
++        // Check the session type at the point the store closes, as it may have changed
++        // since the listener was registered.
++        const isGuest = matrixClient.isGuest?.() ?? false;
++        matrixClient.stopClient?.();
++
++        if (isGuest) {
++            // Avoid interrupting guest flows such as registration with a dialog.
++            PlatformPeg.get()?.reload();
++            return;
++        }
++
++        Modal.createDialog(ErrorDialog, {
++            title: _t("Something went wrong"),
++            description: _t("Your session has been terminated. Please reload the page to continue."),
++            button: _t("Reload"),
++            onFinished: () => {
++                PlatformPeg.get()?.reload();
++            },
++        });
++    };
++
+     /**
+      * Attempt to initialize the crypto layer on a newly-created MatrixClient
+      */
+diff --git a/src/i18n/strings/en_EN.json b/src/i18n/strings/en_EN.json
+index c070fa40d3..dfaddb0b8f 100644
+--- a/src/i18n/strings/en_EN.json
++++ b/src/i18n/strings/en_EN.json
+@@ -110,6 +110,9 @@
+     "Inviting %(user)s and %(count)s others|other": "Inviting %(user)s and %(count)s others",
+     "Inviting %(user)s and %(count)s others|one": "Inviting %(user)s and 1 other",
+     "Empty room (was %(oldName)s)": "Empty room (was %(oldName)s)",
++    "Something went wrong": "Something went wrong",
++    "Your session has been terminated. Please reload the page to continue.": "Your session has been terminated. Please reload the page to continue.",
++    "Reload": "Reload",
+     "Default Device": "Default Device",
+     "%(name)s is requesting verification": "%(name)s is requesting verification",
+     "%(senderName)s started a voice broadcast": "%(senderName)s started a voice broadcast",

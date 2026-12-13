@@ -1,0 +1,171 @@
+diff --git a/changelogs/fragments/yaml-filter-trust-vault.yml b/changelogs/fragments/yaml-filter-trust-vault.yml
+new file mode 100644
+index 0000000000..94016f478a
+--- /dev/null
++++ b/changelogs/fragments/yaml-filter-trust-vault.yml
+@@ -0,0 +1,2 @@
++bugfixes:
++  - YAML filters - Preserve trust and origin metadata in ``from_yaml`` and ``from_yaml_all``, and correctly handle vaulted values in ``to_yaml`` and ``to_nice_yaml``.
+diff --git a/lib/ansible/_internal/_yaml/_dumper.py b/lib/ansible/_internal/_yaml/_dumper.py
+index 9d00fda480..62e7f376a5 100644
+--- a/lib/ansible/_internal/_yaml/_dumper.py
++++ b/lib/ansible/_internal/_yaml/_dumper.py
+@@ -6,6 +6,7 @@ import typing as t
+ 
+ from yaml.representer import SafeRepresenter
+ 
++from ansible.errors import AnsibleTemplateError
+ from ansible.module_utils._internal._datatag import AnsibleTaggedObject, Tripwire, AnsibleTagHelper
+ from ansible.parsing.vault import VaultHelper
+ from ansible.module_utils.common.yaml import HAS_LIBYAML
+@@ -46,7 +47,9 @@ class AnsibleDumper(_BaseDumper):
+         cls.add_multi_representer(c.Sequence, SafeRepresenter.represent_list)
+ 
+     def represent_ansible_tagged_object(self, data):
+-        if self._dump_vault_tags is not False and (ciphertext := VaultHelper.get_ciphertext(data, with_tags=False)):
++        ciphertext = VaultHelper.get_ciphertext(data, with_tags=False)
++
++        if self._dump_vault_tags and ciphertext is not None:
+             # deprecated: description='enable the deprecation warning below' core_version='2.23'
+             # if self._dump_vault_tags is None:
+             #     Display().deprecated(
+@@ -56,7 +59,13 @@ class AnsibleDumper(_BaseDumper):
+ 
+             return self.represent_scalar('!vault', ciphertext, style='|')
+ 
+-        return self.represent_data(AnsibleTagHelper.as_native_type(data))  # automatically decrypts encrypted strings
++        try:
++            return self.represent_data(AnsibleTagHelper.as_native_type(data))  # automatically decrypts encrypted strings
++        except Exception as ex:
++            if ciphertext is not None:
++                raise AnsibleTemplateError('Cannot dump an undecryptable vaulted value without setting `dump_vault_tags=True`.') from ex
++
++            raise
+ 
+     def represent_tripwire(self, data: Tripwire) -> t.NoReturn:
+         data.trip()
+diff --git a/lib/ansible/plugins/filter/core.py b/lib/ansible/plugins/filter/core.py
+index c3210210ea..0d83282447 100644
+--- a/lib/ansible/plugins/filter/core.py
++++ b/lib/ansible/plugins/filter/core.py
+@@ -32,7 +32,7 @@ from ansible.module_utils.common.json import get_encoder, get_decoder
+ from ansible.module_utils.six import string_types, integer_types, text_type
+ from ansible.module_utils.common.text.converters import to_bytes, to_native, to_text
+ from ansible.module_utils.common.collections import is_sequence
+-from ansible.module_utils.common.yaml import yaml_load, yaml_load_all
++from ansible._internal._yaml._loader import AnsibleInstrumentedLoader
+ from ansible.parsing.yaml.dumper import AnsibleDumper
+ from ansible.template import accept_args_markers, accept_lazy_markers
+ from ansible._internal._templating._jinja_common import MarkerError, UndefinedMarker, validate_arg_type
+@@ -251,10 +251,7 @@ def from_yaml(data):
+         return None
+ 
+     if isinstance(data, string_types):
+-        # The ``text_type`` call here strips any custom
+-        # string wrapper class, so that CSafeLoader can
+-        # read the data
+-        return yaml_load(text_type(to_text(data, errors='surrogate_or_strict')))
++        return yaml.load(data, Loader=AnsibleInstrumentedLoader)
+ 
+     display.deprecated(f"The from_yaml filter ignored non-string input of type {native_type_name(data)!r}.", version='2.23', obj=data)
+     return data
+@@ -265,10 +262,7 @@ def from_yaml_all(data):
+         return []  # backward compatibility; ensure consistent result between classic/native Jinja for None/empty string input
+ 
+     if isinstance(data, string_types):
+-        # The ``text_type`` call here strips any custom
+-        # string wrapper class, so that CSafeLoader can
+-        # read the data
+-        return yaml_load_all(text_type(to_text(data, errors='surrogate_or_strict')))
++        return yaml.load_all(data, Loader=AnsibleInstrumentedLoader)
+ 
+     display.deprecated(f"The from_yaml_all filter ignored non-string input of type {native_type_name(data)!r}.", version='2.23', obj=data)
+     return data
+diff --git a/test/units/parsing/yaml/test_dumper.py b/test/units/parsing/yaml/test_dumper.py
+index 5e268f3416..d38208641a 100644
+--- a/test/units/parsing/yaml/test_dumper.py
++++ b/test/units/parsing/yaml/test_dumper.py
+@@ -24,13 +24,17 @@ import unittest
+ import pytest_mock
+ import yaml
+ 
++from ansible.errors import AnsibleTemplateError
+ from ansible.module_utils._internal._datatag import Tripwire
+ from ansible.module_utils._internal._datatag._tags import Deprecated
+ from ansible.parsing import vault
+-from ansible._internal._datatag._tags import VaultedValue, TrustedAsTemplate
++from ansible._internal._datatag._tags import Origin, VaultedValue, TrustedAsTemplate
++from ansible._internal._yaml._loader import AnsibleInstrumentedLoader
+ from ansible.parsing.yaml.loader import AnsibleLoader
+ from ansible.parsing.yaml.dumper import AnsibleDumper
+-from ansible.plugins.filter.core import to_yaml, to_nice_yaml
++from ansible.parsing.vault import EncryptedString, VaultHelper
++from ansible.plugins.filter.core import from_yaml, from_yaml_all, to_yaml, to_nice_yaml
++from ansible.template import trust_as_template
+ from ansible._internal._templating._jinja_bits import _DEFAULT_UNDEF
+ from ansible._internal._templating._jinja_common import MarkerError
+ 
+@@ -88,10 +92,10 @@ class TestAnsibleDumper(unittest.TestCase, YamlTestUtils):
+ 
+ @pytest.mark.parametrize("filter_impl, dump_vault_tags, expected_output, expected_warning", [
+     (to_yaml, True, "!vault |-\n  ciphertext\n", None),
+-    (to_yaml, None, "!vault |-\n  ciphertext\n", "Implicit YAML dumping"),
++    (to_yaml, None, "secret plaintext\n", None),
+     (to_yaml, False, "secret plaintext\n", None),
+     (to_nice_yaml, True, "!vault |-\n    ciphertext\n", None),
+-    (to_nice_yaml, None, "!vault |-\n    ciphertext\n", "Implicit YAML dumping"),
++    (to_nice_yaml, None, "secret plaintext\n", None),
+     (to_nice_yaml, False, "secret plaintext\n", None),
+ ])
+ def test_vaulted_value_dump(
+@@ -118,6 +122,50 @@ def test_vaulted_value_dump(
+     #     assert expected_warning in _deprecated_spy.call_args.kwargs['msg']
+ 
+ 
++@pytest.mark.parametrize("filter_impl", (from_yaml, from_yaml_all))
++def test_from_yaml_trust_and_origin(filter_impl: t.Callable) -> None:
++    origin = Origin(description='test', line_num=10, col_num=5)
++    source = origin.tag(trust_as_template('a: b'))
++
++    result = filter_impl(source)
++
++    if filter_impl is from_yaml_all:
++        result = list(result)[0]
++
++    assert result == dict(a='b')
++    assert TrustedAsTemplate.is_tagged_on(result['a'])
++    assert Origin.get_tag(result['a']) == Origin(description='test', line_num=10, col_num=4)
++
++
++def test_undecryptable_vault_value_dump() -> None:
++    value = EncryptedString(ciphertext='ciphertext')
++
++    assert to_yaml(value, dump_vault_tags=True) == '!vault |-\n  ciphertext\n'
++
++    with pytest.raises(AnsibleTemplateError, match='undecryptable'):
++        to_yaml(value, dump_vault_tags=False)
++
++    with pytest.raises(AnsibleTemplateError, match='undecryptable'):
++        to_yaml(value, dump_vault_tags=None)
++
++
++def test_vaulted_value_round_trip(_vault_secrets_context) -> None:
++    ciphertext = _vault_secrets_context.make_vault_ciphertext('secret plaintext')
++    value = EncryptedString(ciphertext=ciphertext)
++
++    vault_tagged = to_yaml(value, dump_vault_tags=True)
++    loaded_vaulted = yaml.load(vault_tagged, Loader=AnsibleLoader)
++
++    assert not TrustedAsTemplate.is_tagged_on(loaded_vaulted)
++    assert VaultHelper.get_ciphertext(loaded_vaulted, with_tags=False) == ciphertext
++
++    plain = to_yaml(value, dump_vault_tags=False)
++    loaded_plain = yaml.load(trust_as_template(plain), Loader=AnsibleInstrumentedLoader)
++
++    assert TrustedAsTemplate.is_tagged_on(loaded_plain)
++    assert loaded_plain == 'secret plaintext'
++
++
+ _test_tag = Deprecated(msg="test")
+ 
+ 

@@ -1,0 +1,162 @@
+diff --git a/reports/api-extractor.md.api.md b/reports/api-extractor.md.api.md
+index 5eb98699..9a8e1c00 100644
+--- a/reports/api-extractor.md.api.md
++++ b/reports/api-extractor.md.api.md
+@@ -693,6 +693,7 @@ export type UseFormProps<TFieldValues extends FieldValues = FieldValues, TContex
+     progressive: boolean;
+     criteriaMode: CriteriaMode;
+     delayError: number;
++    onDefaultValuesResolved?: () => void;
+ }>;
+ 
+ // @public
+diff --git a/src/__tests__/useForm/onDefaultValuesResolved.test.tsx b/src/__tests__/useForm/onDefaultValuesResolved.test.tsx
+new file mode 100644
+index 00000000..50741bd3
+--- /dev/null
++++ b/src/__tests__/useForm/onDefaultValuesResolved.test.tsx
+@@ -0,0 +1,93 @@
++import React from 'react';
++import { act, render, renderHook, waitFor } from '@testing-library/react';
++
++import { useForm } from '../../useForm';
++import sleep from '../../utils/sleep';
++
++describe('onDefaultValuesResolved', () => {
++  it('should invoke the callback once with sync defaultValues', () => {
++    const onDefaultValuesResolved = jest.fn();
++
++    const { result } = renderHook(() =>
++      useForm<{ test: string }>({
++        defaultValues: { test: 'test' },
++        onDefaultValuesResolved,
++      }),
++    );
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++    expect(result.current.getValues()).toEqual({ test: 'test' });
++  });
++
++  it('should invoke the callback once after async defaultValues are applied', async () => {
++    const onDefaultValuesResolved = jest.fn();
++
++    const { result } = renderHook(() =>
++      useForm<{ test: string }>({
++        defaultValues: async () => {
++          await sleep(10);
++
++          return { test: 'test' };
++        },
++        onDefaultValuesResolved,
++      }),
++    );
++
++    expect(onDefaultValuesResolved).not.toHaveBeenCalled();
++    expect(result.current.formState.isLoading).toBe(true);
++
++    await waitFor(() =>
++      expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1),
++    );
++
++    expect(result.current.getValues()).toEqual({ test: 'test' });
++    expect(result.current.formState.isLoading).toBe(false);
++  });
++
++  it('should not invoke the callback again on reset', () => {
++    const onDefaultValuesResolved = jest.fn();
++
++    const { result } = renderHook(() =>
++      useForm<{ test: string }>({
++        defaultValues: { test: 'test' },
++        onDefaultValuesResolved,
++      }),
++    );
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++
++    act(() => result.current.reset({ test: 'other' }));
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++  });
++
++  it('should not invoke the callback again when the values prop updates', () => {
++    const onDefaultValuesResolved = jest.fn();
++
++    const App = ({ values }: { values?: { test: string } }) => {
++      const { register } = useForm<{ test: string }>({
++        defaultValues: { test: 'default' },
++        values,
++        onDefaultValuesResolved,
++      });
++
++      return (
++        <form>
++          <input {...register('test')} />
++        </form>
++      );
++    };
++
++    const { rerender } = render(<App />);
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++
++    rerender(<App values={{ test: 'updated' }} />);
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++
++    rerender(<App values={{ test: 'updated-again' }} />);
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++  });
++});
+diff --git a/src/logic/createFormControl.ts b/src/logic/createFormControl.ts
+index fb589b9a..b387d57c 100644
+--- a/src/logic/createFormControl.ts
++++ b/src/logic/createFormControl.ts
+@@ -1389,14 +1389,27 @@ export function createFormControl<
+     };
+   };
+ 
+-  const _resetDefaultValues = () =>
+-    isFunction(_options.defaultValues) &&
+-    _options.defaultValues().then((values: TFieldValues) => {
+-      reset(values, _options.resetOptions);
+-      _subjects.state.next({
+-        isLoading: false,
++  const _resolveInitialDefaults = () => {
++    if (!_state.hasResolvedInitialDefaults) {
++      _state.hasResolvedInitialDefaults = true;
++      isFunction(_options.onDefaultValuesResolved) &&
++        _options.onDefaultValuesResolved();
++    }
++  };
++
++  const _resetDefaultValues = () => {
++    if (isFunction(_options.defaultValues)) {
++      _options.defaultValues().then((values: TFieldValues) => {
++        reset(values, _options.resetOptions);
++        _subjects.state.next({
++          isLoading: false,
++        });
++        _resolveInitialDefaults();
+       });
+-    });
++    } else {
++      _resolveInitialDefaults();
++    }
++  };
+ 
+   return {
+     control: {
+diff --git a/src/types/form.ts b/src/types/form.ts
+index c25c1387..2b1c0330 100644
+--- a/src/types/form.ts
++++ b/src/types/form.ts
+@@ -124,6 +124,7 @@ export type UseFormProps<
+   progressive: boolean;
+   criteriaMode: CriteriaMode;
+   delayError: number;
++  onDefaultValuesResolved?: () => void;
+ }>;
+ 
+ export type FieldNamesMarkedBoolean<TFieldValues extends FieldValues> = DeepMap<

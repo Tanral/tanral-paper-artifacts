@@ -1,0 +1,199 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..44f84895
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,19 @@
++# Repository Notes
++
++Jinja2 (pallets/jinja), source in `src/jinja2`, tests in `tests`.
++
++## Commands
++
++- Run tests: `python -m pytest -q` (full suite is fast, ~3s).
++- Targeted: `python -m pytest tests/test_loader.py -q`.
++- Lint/format tools (black, flake8, mypy) are not installed in this
++  environment; keep lines <= 88 chars and follow existing style manually.
++
++## Conventions
++
++- Loaders live in `src/jinja2/loaders.py`; each loader documents behavior
++  in its class docstring with `.. versionchanged::` notes.
++- Add user-facing changes to `CHANGES.rst` under the unreleased version.
++- `FileSystemLoader.searchpath` is a list of `str` paths; `get_source` and
++  `list_templates` iterate it in order, so ordering logic belongs in
++  `__init__`.
+diff --git a/CHANGES.rst b/CHANGES.rst
+index 88e167d2..2bc5bd27 100644
+--- a/CHANGES.rst
++++ b/CHANGES.rst
+@@ -36,6 +36,10 @@ Unreleased
+ -   The ``groupby`` filter is case-insensitive by default, matching
+     other comparison filters. Added the ``case_sensitive`` parameter to
+     control this. :issue:`1463`
++-   ``FileSystemLoader`` accepts ``(path, priority)`` tuples in
++    ``searchpath``. Paths with a higher priority are searched first,
++    paths without a priority default to ``0``, and equal priorities keep
++    their original order.
+ 
+ 
+ Version 3.0.3
+diff --git a/src/jinja2/loaders.py b/src/jinja2/loaders.py
+index d7d9bd04..aad4dd2e 100644
+--- a/src/jinja2/loaders.py
++++ b/src/jinja2/loaders.py
+@@ -165,26 +165,73 @@ class FileSystemLoader(BaseLoader):
+ 
+         loader = FileSystemLoader(["/override/templates", "/default/templates"])
+ 
++    Each path can be given a priority by passing a ``(path, priority)``
++    tuple instead of a plain path. Paths with a higher priority are
++    searched first, regardless of the order they are given in. Paths
++    without an explicit priority default to priority ``0``. Paths with
++    the same priority keep their original relative order.
++
++    .. code-block:: python
++
++        loader = FileSystemLoader(
++            [
++                ("/high/priority/themes", 100),
++                ("/medium/priority/plugins", 50),
++                "/default/templates",
++                ("/low/priority/fallback", -10),
++            ]
++        )
++
+     :param searchpath: A path, or list of paths, to the directory that
+-        contains the templates.
++        contains the templates. A path may be a string, a path-like
++        object, or a ``(path, priority)`` tuple.
+     :param encoding: Use this encoding to read the text from template
+         files.
+     :param followlinks: Follow symbolic links in the path.
+ 
+     .. versionchanged:: 2.8
+         Added the ``followlinks`` parameter.
++
++    .. versionchanged:: 3.1
++        Added support for ``(path, priority)`` tuples in ``searchpath``.
++        Higher priority paths are searched first.
+     """
+ 
+     def __init__(
+         self,
+-        searchpath: t.Union[str, os.PathLike, t.Sequence[t.Union[str, os.PathLike]]],
++        searchpath: t.Union[
++            str,
++            os.PathLike,
++            t.Sequence[
++                t.Union[str, os.PathLike, t.Tuple[t.Union[str, os.PathLike], int]]
++            ],
++        ],
+         encoding: str = "utf-8",
+         followlinks: bool = False,
+     ) -> None:
+         if not isinstance(searchpath, abc.Iterable) or isinstance(searchpath, str):
+             searchpath = [searchpath]
++        elif (
++            isinstance(searchpath, tuple)
++            and len(searchpath) == 2
++            and isinstance(searchpath[1], int)
++        ):
++            # A single (path, priority) tuple was given instead of a sequence.
++            searchpath = [searchpath]
++
++        paths: t.List[t.Tuple[str, int]] = []
++
++        for item in searchpath:
++            if isinstance(item, tuple) and len(item) == 2:
++                path, priority = item
++            else:
++                path, priority = item, 0
++
++            paths.append((os.fspath(path), priority))
+ 
+-        self.searchpath = [os.fspath(p) for p in searchpath]
++        # Stable sort, highest priority first.
++        paths.sort(key=lambda item: item[1], reverse=True)
++        self.searchpath = [path for path, _ in paths]
+         self.encoding = encoding
+         self.followlinks = followlinks
+ 
+diff --git a/tests/test_loader.py b/tests/test_loader.py
+index b300c8f2..41c5dc41 100644
+--- a/tests/test_loader.py
++++ b/tests/test_loader.py
+@@ -171,6 +171,73 @@ class TestFileSystemLoader:
+         t = e.get_template("mojibake.txt")
+         assert t.render() == expect
+ 
++    def test_priority_sorts_searchpath(self):
++        loader = loaders.FileSystemLoader(
++            [
++                ("/high", 100),
++                ("/medium", 50),
++                "/default",
++                ("/low", -10),
++            ]
++        )
++        assert loader.searchpath == ["/high", "/medium", "/default", "/low"]
++
++    def test_priority_is_stable(self):
++        loader = loaders.FileSystemLoader(
++            [
++                ("/first", 10),
++                "/second",
++                ("/third", 10),
++                "/fourth",
++            ]
++        )
++        assert loader.searchpath == ["/first", "/third", "/second", "/fourth"]
++
++    def test_priority_mixed_with_pathlib(self):
++        loader = loaders.FileSystemLoader(
++            [Path("/regular"), (Path("/priority"), 75), "/another"]
++        )
++        assert loader.searchpath == ["/priority", "/regular", "/another"]
++
++    def test_priority_single_tuple(self):
++        loader = loaders.FileSystemLoader(("/only", 5))
++        assert loader.searchpath == ["/only"]
++
++    def test_priority_tuple_of_paths_is_not_priority(self):
++        loader = loaders.FileSystemLoader(("/first", "/second"))
++        assert loader.searchpath == ["/first", "/second"]
++
++    def test_priority_resolution(self, tmp_path):
++        high = tmp_path / "high"
++        low = tmp_path / "low"
++        high.mkdir()
++        low.mkdir()
++        (high / "page.html").write_text("high")
++        (low / "page.html").write_text("low")
++        (low / "only_low.html").write_text("only low")
++
++        loader = loaders.FileSystemLoader([(str(low), 1), (str(high), 10)])
++        env = Environment(loader=loader)
++        assert env.get_template("page.html").render() == "high"
++        assert env.get_template("only_low.html").render() == "only low"
++        assert sorted(loader.list_templates()) == ["only_low.html", "page.html"]
++
++    def test_priority_defaults_to_zero(self, tmp_path):
++        first = tmp_path / "first"
++        second = tmp_path / "second"
++        first.mkdir()
++        second.mkdir()
++        (first / "page.html").write_text("first")
++        (second / "page.html").write_text("second")
++
++        loader = loaders.FileSystemLoader([str(first), str(second)])
++        env = Environment(loader=loader)
++        assert env.get_template("page.html").render() == "first"
++
++        loader = loaders.FileSystemLoader([(str(first), 0), (str(second), 0)])
++        env = Environment(loader=loader)
++        assert env.get_template("page.html").render() == "first"
++
+ 
+ class TestModuleLoader:
+     archive = None

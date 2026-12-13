@@ -1,0 +1,217 @@
+diff --git a/src/jinja2/ext.py b/src/jinja2/ext.py
+index d21b83aa..a24db518 100644
+--- a/src/jinja2/ext.py
++++ b/src/jinja2/ext.py
+@@ -50,6 +50,10 @@ GETTEXT_FUNCTIONS: t.Tuple[str, ...] = (
+ )
+ _ws_re = re.compile(r"\s*\n\s*")
+ 
++# Optional metadata parameters accepted by the ``trans`` tag. They are stored
++# as plain strings on the generated node instead of being passed to gettext.
++METADATA_PARAMETERS: t.Tuple[str, ...] = ("note", "created", "modified")
++
+ 
+ class Extension:
+     """Extensions can be used to add extra functionality to the Jinja template
+@@ -362,10 +366,18 @@ class InternationalizationExtension(Extension):
+         plural_expr: t.Optional[nodes.Expr] = None
+         plural_expr_assignment: t.Optional[nodes.Assign] = None
+         variables: t.Dict[str, nodes.Expr] = {}
++        metadata: t.Dict[str, str] = {}
+         trimmed = None
++        # a comma is required between parameters, except after
++        # ``trimmed``/``notrimmed`` where it is optional
++        after_trimmed = False
+         while parser.stream.current.type != "block_end":
+-            if variables:
++            if variables or metadata:
+                 parser.stream.expect("comma")
++            elif after_trimmed:
++                parser.stream.skip_if("comma")
++
++            after_trimmed = False
+ 
+             # skip colon for python compatibility
+             if parser.stream.skip_if("colon"):
+@@ -379,12 +391,39 @@ class InternationalizationExtension(Extension):
+                     exc=TemplateAssertionError,
+                 )
+ 
++            # metadata parameters are stored as plain strings on the node
++            if token.value in METADATA_PARAMETERS:
++                if parser.stream.current.type != "assign":
++                    parser.fail(
++                        f"metadata parameter {token.value!r}"
++                        " requires a value assignment.",
++                        token.lineno,
++                        exc=TemplateAssertionError,
++                    )
++
++                next(parser.stream)
++                value = parser.parse_expression()
++
++                if not isinstance(value, nodes.Const) or not isinstance(
++                    value.value, str
++                ):
++                    parser.fail(
++                        f"metadata parameter {token.value!r}"
++                        " must be a string literal.",
++                        token.lineno,
++                        exc=TemplateAssertionError,
++                    )
++
++                metadata[token.value] = value.value
++                continue
++
+             # expressions
+             if parser.stream.current.type == "assign":
+                 next(parser.stream)
+                 variables[token.value] = var = parser.parse_expression()
+             elif trimmed is None and token.value in ("trimmed", "notrimmed"):
+                 trimmed = token.value == "trimmed"
++                after_trimmed = True
+                 continue
+             else:
+                 variables[token.value] = var = nodes.Name(token.value, "load")
+@@ -459,6 +498,7 @@ class InternationalizationExtension(Extension):
+             plural_expr,
+             bool(referenced),
+             num_called_num and have_plural,
++            metadata,
+         )
+         node.set_lineno(lineno)
+         if plural_expr_assignment is not None:
+@@ -514,6 +554,7 @@ class InternationalizationExtension(Extension):
+         plural_expr: t.Optional[nodes.Expr],
+         vars_referenced: bool,
+         num_called_num: bool,
++        metadata: t.Optional[t.Dict[str, str]] = None,
+     ) -> nodes.Output:
+         """Generates a useful node from the data provided."""
+         newstyle = self.environment.newstyle_gettext  # type: ignore
+@@ -568,7 +609,13 @@ class InternationalizationExtension(Extension):
+                         ]
+                     ),
+                 )
+-        return nodes.Output([node])
++        output_node = nodes.Output([node])
++
++        if metadata:
++            # Not a declared node attribute, only used by translation tooling.
++            setattr(output_node, "trans_metadata", metadata)
++
++        return output_node
+ 
+ 
+ class ExprStmtExtension(Extension):
+diff --git a/tests/test_ext.py b/tests/test_ext.py
+index b54e905f..6faf5782 100644
+--- a/tests/test_ext.py
++++ b/tests/test_ext.py
+@@ -380,6 +380,106 @@ class TestInternationalization:
+         )
+         assert tmpl.render() == "  hello\n  world  "
+ 
++    def _metadata(self, source):
++        node = next(
++            n
++            for n in i18n_env.parse(source).find_all(nodes.Output)
++            if hasattr(n, "trans_metadata")
++        )
++        return node.trans_metadata
++
++    def test_metadata_single(self):
++        source = '{% trans note="Context for translators" %}Hello World{% endtrans %}'
++        assert i18n_env.from_string(source).render() == "Hello World"
++        assert self._metadata(source) == {"note": "Context for translators"}
++
++    def test_metadata_multiple(self):
++        source = (
++            '{% trans note="User count", created="2024-01-01",'
++            ' modified="2024-02-02" %}{{ count }} user{% pluralize %}'
++            "{{ count }} users{% endtrans %}"
++        )
++        assert i18n_env.from_string(source).render(count=2) == "2 users"
++        assert self._metadata(source) == {
++            "note": "User count",
++            "created": "2024-01-01",
++            "modified": "2024-02-02",
++        }
++
++    def test_metadata_with_variables(self):
++        source = (
++            '{% trans user_count, note="Message with variable" %}'
++            "{{ user_count }} item{% endtrans %}"
++        )
++        assert i18n_env.from_string(source).render(user_count=3) == "3 item"
++        assert self._metadata(source) == {"note": "Message with variable"}
++
++    def test_metadata_with_trimmed(self):
++        source = (
++            '{% trans note="Trimmed message", trimmed %}  Hello  World  {% endtrans %}'
++        )
++        assert i18n_env.from_string(source).render() == "Hello  World"
++        assert self._metadata(source) == {"note": "Trimmed message"}
++
++    def test_metadata_any_order(self):
++        source = (
++            '{% trans note="test", user_count, trimmed %}'
++            "  {{ user_count }} item  {% endtrans %}"
++        )
++        assert i18n_env.from_string(source).render(user_count=1) == "1 item"
++        assert self._metadata(source) == {"note": "test"}
++
++    def test_metadata_after_trimmed(self):
++        source = '{% trans trimmed, note="test" %}  hello  {% endtrans %}'
++        assert i18n_env.from_string(source).render() == "hello"
++        assert self._metadata(source) == {"note": "test"}
++
++    def test_metadata_empty_and_unicode_values(self):
++        source = '{% trans note="", created="ünïcode ✓ <>&" %}hi{% endtrans %}'
++        assert i18n_env.from_string(source).render() == "hi"
++        assert self._metadata(source) == {"note": "", "created": "ünïcode ✓ <>&"}
++
++    def test_metadata_long_value(self):
++        note = "x" * 10_000
++        source = f'{{% trans note="{note}" %}}hi{{% endtrans %}}'
++        assert i18n_env.from_string(source).render() == "hi"
++        assert self._metadata(source) == {"note": note}
++
++    def test_no_metadata_attribute(self):
++        source = "{% trans %}Hello{% endtrans %}"
++        assert i18n_env.from_string(source).render() == "Hello"
++        for node in i18n_env.parse(source).find_all(nodes.Output):
++            assert not hasattr(node, "trans_metadata")
++
++    @pytest.mark.parametrize("name", ["note", "created", "modified"])
++    def test_metadata_requires_string_literal(self, name):
++        for value in ("value", "1", "1 + 2"):
++            with pytest.raises(
++                TemplateAssertionError,
++                match=f"metadata parameter '{name}' must be a string literal.",
++            ):
++                i18n_env.from_string(
++                    f"{{% trans {name}={value} %}}x{{% endtrans %}}"
++                )
++
++    @pytest.mark.parametrize("name", ["note", "created", "modified"])
++    def test_metadata_requires_assignment(self, name):
++        with pytest.raises(
++            TemplateAssertionError,
++            match=f"metadata parameter '{name}' requires a value assignment.",
++        ):
++            i18n_env.from_string(f"{{% trans {name} %}}x{{% endtrans %}}")
++
++    def test_metadata_extract(self):
++        from jinja2.ext import babel_extract
++
++        source = BytesIO(
++            b'{% trans note="hi", created="2024" %}Hello World{% endtrans %}'
++        )
++        assert list(babel_extract(source, ("gettext", "ngettext", "_"), [], {})) == [
++            (1, "gettext", "Hello World", []),
++        ]
++
+     def test_extract(self):
+         from jinja2.ext import babel_extract
+ 

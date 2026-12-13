@@ -1,0 +1,229 @@
+diff --git a/reports/api-extractor.md.api.md b/reports/api-extractor.md.api.md
+index 5eb98699..ebe0bfc2 100644
+--- a/reports/api-extractor.md.api.md
++++ b/reports/api-extractor.md.api.md
+@@ -43,11 +43,13 @@ export type Control<TFieldValues extends FieldValues = FieldValues, TContext = a
+         mount: boolean;
+         action: boolean;
+         watch: boolean;
++        isDebouncingValues: boolean;
++        hasResolvedInitialDefaults: boolean;
+     };
+     _reset: UseFormReset<TFieldValues>;
+     _options: UseFormProps<TFieldValues, TContext>;
+     _getDirty: GetIsDirty;
+-    _resetDefaultValues: Noop;
++    _resetDefaultValues: () => Promise<TFieldValues> | false;
+     _formState: FormState<TFieldValues>;
+     _updateValid: (shouldUpdateValid?: boolean) => void;
+     _updateFormState: (formState: Partial<FormState<TFieldValues>>) => void;
+@@ -693,6 +695,8 @@ export type UseFormProps<TFieldValues extends FieldValues = FieldValues, TContex
+     progressive: boolean;
+     criteriaMode: CriteriaMode;
+     delayError: number;
++    debounceValuesMs: number;
++    onDefaultValuesResolved: (values: TFieldValues) => void;
+ }>;
+ 
+ // @public
+@@ -870,7 +874,7 @@ export type WatchObserver<TFieldValues extends FieldValues> = (value: DeepPartia
+ 
+ // Warnings were encountered during analysis:
+ //
+-// src/types/form.ts:445:3 - (ae-forgotten-export) The symbol "Subscription" needs to be exported by the entry point index.d.ts
++// src/types/form.ts:447:3 - (ae-forgotten-export) The symbol "Subscription" needs to be exported by the entry point index.d.ts
+ 
+ // (No @packageDocumentation comment for this package)
+ 
+diff --git a/src/__tests__/useForm.test.tsx b/src/__tests__/useForm.test.tsx
+index ac26da8b..58721e4a 100644
+--- a/src/__tests__/useForm.test.tsx
++++ b/src/__tests__/useForm.test.tsx
+@@ -2259,6 +2259,123 @@ describe('useForm', () => {
+     });
+   });
+ 
++  it('should call onDefaultValuesResolved once with sync defaultValues', async () => {
++    const onDefaultValuesResolved = jest.fn();
++
++    const { rerender } = renderHook(
++      ({ values }: { values?: { test: string } }) =>
++        useForm<{ test: string }>({
++          defaultValues: { test: 'default' },
++          values,
++          onDefaultValuesResolved,
++        }),
++      { initialProps: {} as { values?: { test: string } } },
++    );
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++    expect(onDefaultValuesResolved).toHaveBeenCalledWith({ test: 'default' });
++
++    rerender({ values: { test: 'updated' } });
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++  });
++
++  it('should call onDefaultValuesResolved once with async defaultValues', async () => {
++    const onDefaultValuesResolved = jest.fn();
++
++    renderHook(() =>
++      useForm<{ test: string }>({
++        defaultValues: async () => {
++          await sleep(100);
++
++          return { test: 'async' };
++        },
++        onDefaultValuesResolved,
++      }),
++    );
++
++    expect(onDefaultValuesResolved).not.toHaveBeenCalled();
++
++    await waitFor(() => {
++      expect(onDefaultValuesResolved).toHaveBeenCalledTimes(1);
++    });
++
++    expect(onDefaultValuesResolved).toHaveBeenCalledWith({ test: 'async' });
++  });
++
++  it('should not call onDefaultValuesResolved when values prop updates', async () => {
++    const onDefaultValuesResolved = jest.fn();
++
++    const { rerender } = renderHook(
++      ({ values }: { values: { test: string } }) =>
++        useForm<{ test: string }>({ values, onDefaultValuesResolved }),
++      { initialProps: { values: { test: 'a' } } },
++    );
++
++    rerender({ values: { test: 'b' } });
++    rerender({ values: { test: 'c' } });
++
++    expect(onDefaultValuesResolved).not.toHaveBeenCalled();
++  });
++
++  it('should debounce values updates when debounceValuesMs is set', async () => {
++    const { result, rerender } = renderHook(
++      ({ values }: { values: { test: string } }) =>
++        useForm<{ test: string }>({ values, debounceValuesMs: 100 }),
++      { initialProps: { values: { test: 'a' } } },
++    );
++
++    rerender({ values: { test: 'b' } });
++
++    expect(result.current.getValues('test')).toEqual('a');
++
++    act(() => {
++      jest.advanceTimersByTime(100);
++    });
++
++    expect(result.current.getValues('test')).toEqual('b');
++  });
++
++  it('should only apply the latest values when they update rapidly', async () => {
++    const { result, rerender } = renderHook(
++      ({ values }: { values: { test: string } }) =>
++        useForm<{ test: string }>({ values, debounceValuesMs: 100 }),
++      { initialProps: { values: { test: 'a' } } },
++    );
++
++    rerender({ values: { test: 'b' } });
++
++    act(() => {
++      jest.advanceTimersByTime(50);
++    });
++
++    rerender({ values: { test: 'c' } });
++
++    act(() => {
++      jest.advanceTimersByTime(50);
++    });
++
++    expect(result.current.getValues('test')).toEqual('a');
++
++    act(() => {
++      jest.advanceTimersByTime(50);
++    });
++
++    expect(result.current.getValues('test')).toEqual('c');
++  });
++
++  it('should update values immediately when debounceValuesMs is not set', async () => {
++    const { result, rerender } = renderHook(
++      ({ values }: { values: { test: string } }) =>
++        useForm<{ test: string }>({ values }),
++      { initialProps: { values: { test: 'a' } } },
++    );
++
++    rerender({ values: { test: 'b' } });
++
++    expect(result.current.getValues('test')).toEqual('b');
++  });
++
+   it('should disable the entire form inputs', async () => {
+     function App() {
+       const { register } = useForm({
+diff --git a/src/logic/createFormControl.ts b/src/logic/createFormControl.ts
+index fb589b9a..5889b0e3 100644
+--- a/src/logic/createFormControl.ts
++++ b/src/logic/createFormControl.ts
+@@ -129,6 +129,8 @@ export function createFormControl<
+     action: false,
+     mount: false,
+     watch: false,
++    isDebouncingValues: false,
++    hasResolvedInitialDefaults: false,
+   };
+   let _names: Names = {
+     mount: new Set(),
+@@ -1396,6 +1398,7 @@ export function createFormControl<
+       _subjects.state.next({
+         isLoading: false,
+       });
++      return values;
+     });
+ 
+   return {
+diff --git a/src/types/form.ts b/src/types/form.ts
+index c25c1387..df71711d 100644
+--- a/src/types/form.ts
++++ b/src/types/form.ts
+@@ -124,6 +124,8 @@ export type UseFormProps<
+   progressive: boolean;
+   criteriaMode: CriteriaMode;
+   delayError: number;
++  debounceValuesMs: number;
++  onDefaultValuesResolved: (values: TFieldValues) => void;
+ }>;
+ 
+ export type FieldNamesMarkedBoolean<TFieldValues extends FieldValues> = DeepMap<
+@@ -777,11 +779,13 @@ export type Control<
+     mount: boolean;
+     action: boolean;
+     watch: boolean;
++    isDebouncingValues: boolean;
++    hasResolvedInitialDefaults: boolean;
+   };
+   _reset: UseFormReset<TFieldValues>;
+   _options: UseFormProps<TFieldValues, TContext>;
+   _getDirty: GetIsDirty;
+-  _resetDefaultValues: Noop;
++  _resetDefaultValues: () => Promise<TFieldValues> | false;
+   _formState: FormState<TFieldValues>;
+   _updateValid: (shouldUpdateValid?: boolean) => void;
+   _updateFormState: (formState: Partial<FormState<TFieldValues>>) => void;
+diff --git a/src/useForm.ts b/src/useForm.ts
+index 27cc6f29..447a09e4 100644
+--- a/src/useForm.ts
++++ b/src/useForm.ts
+@@ -54,6 +54,10 @@ export function useForm<
+     UseFormReturn<TFieldValues, TContext, TTransformedValues> | undefined
+   >();
+   const _values = React.useRef<typeof props.values>();
++  const _pendingValues = React.useRef<typeof props.values>();
++  const _valuesTimeout = React.useRef<ReturnType<typeof setTimeout> | null>(
++    null,
++  );
+   const [formState, updateFormState] = React.useState<FormState<TFieldValues>>({
+     isDirty: false,
+     isValidating: false,

@@ -1,0 +1,93 @@
+diff --git a/src/MatrixClientPeg.ts b/src/MatrixClientPeg.ts
+index e6eb94924d..7463e08c78 100644
+--- a/src/MatrixClientPeg.ts
++++ b/src/MatrixClientPeg.ts
+@@ -38,9 +38,11 @@ import { crossSigningCallbacks, tryToUnlockSecretStorageWithDehydrationKey } fro
+ import SecurityCustomisations from "./customisations/Security";
+ import { SlidingSyncManager } from "./SlidingSyncManager";
+ import CryptoStoreTooNewDialog from "./components/views/dialogs/CryptoStoreTooNewDialog";
++import ErrorDialog from "./components/views/dialogs/ErrorDialog";
+ import { _t } from "./languageHandler";
+ import { SettingLevel } from "./settings/SettingLevel";
+ import MatrixClientBackedController from "./settings/controllers/MatrixClientBackedController";
++import PlatformPeg from "./PlatformPeg";
+ 
+ export interface IMatrixClientCreds {
+     homeserverUrl: string;
+@@ -134,6 +136,7 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+ 
+     private matrixClient: MatrixClient = null;
+     private justRegisteredUserId: string | null = null;
++    private storeClosedHandled = false;
+ 
+     // the credentials used to init the current client object.
+     // used if we tear it down & recreate it with a different store
+@@ -145,6 +148,7 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+ 
+     public unset(): void {
+         this.matrixClient = null;
++        this.storeClosedHandled = false;
+ 
+         MatrixActionCreators.stop();
+     }
+@@ -186,9 +190,35 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+ 
+     public replaceUsingCreds(creds: IMatrixClientCreds): void {
+         this.currentClientCreds = creds;
++        this.storeClosedHandled = false;
+         this.createClient(creds);
+     }
+ 
++    private onStoreClosed = (): void => {
++        if (this.storeClosedHandled) return;
++
++        const client = this.matrixClient;
++        if (!client) return;
++
++        this.storeClosedHandled = true;
++        logger.error("MatrixClientPeg: store closed unexpectedly");
++        client.stopClient?.();
++
++        if (client.isGuest?.()) {
++            PlatformPeg.get()?.reload();
++            return;
++        }
++
++        Modal.createDialog(ErrorDialog, {
++            title: _t("Error"),
++            description: _t(
++                "The IndexedDB store used by this app was closed unexpectedly. Please reload the app to continue.",
++            ),
++            button: _t("Reload"),
++            onFinished: () => PlatformPeg.get()?.reload(),
++        });
++    };
++
+     public async assign(): Promise<any> {
+         for (const dbType of ["indexeddb", "memory"]) {
+             try {
+@@ -209,6 +239,11 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+             }
+         }
+ 
++        // The store can be closed by the browser, for example when its data is cleared or
++        // when too many tabs are open. Surface this to the user instead of silently failing.
++        this.matrixClient.store?.removeListener?.("closed", this.onStoreClosed);
++        this.matrixClient.store?.on?.("closed", this.onStoreClosed);
++
+         // try to initialise e2e on the new client
+         if (!SettingsStore.getValue("lowBandwidth")) {
+             await this.initClientCrypto();
+diff --git a/src/i18n/strings/en_EN.json b/src/i18n/strings/en_EN.json
+index c070fa40d3..4cd70976af 100644
+--- a/src/i18n/strings/en_EN.json
++++ b/src/i18n/strings/en_EN.json
+@@ -14,6 +14,8 @@
+     "Click the button below to confirm adding this phone number.": "Click the button below to confirm adding this phone number.",
+     "Add Phone Number": "Add Phone Number",
+     "Error": "Error",
++    "The IndexedDB store used by this app was closed unexpectedly. Please reload the app to continue.": "The IndexedDB store used by this app was closed unexpectedly. Please reload the app to continue.",
++    "Reload": "Reload",
+     "Unable to load! Check your network connectivity and try again.": "Unable to load! Check your network connectivity and try again.",
+     "Dismiss": "Dismiss",
+     "Attachment": "Attachment",

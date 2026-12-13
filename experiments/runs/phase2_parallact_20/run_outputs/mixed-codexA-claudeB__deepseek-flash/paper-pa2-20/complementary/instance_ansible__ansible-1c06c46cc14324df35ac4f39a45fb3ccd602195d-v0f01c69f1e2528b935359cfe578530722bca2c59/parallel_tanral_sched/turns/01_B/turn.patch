@@ -1,0 +1,67 @@
+diff --git a/lib/ansible/_internal/_yaml/_constructor.py b/lib/ansible/_internal/_yaml/_constructor.py
+index dd72d37de3..792f4b24d8 100644
+--- a/lib/ansible/_internal/_yaml/_constructor.py
++++ b/lib/ansible/_internal/_yaml/_constructor.py
+@@ -36,7 +36,10 @@ class _BaseConstructor(SafeConstructor, metaclass=abc.ABCMeta):
+ 
+ 
+ class AnsibleInstrumentedConstructor(_BaseConstructor):
+-    """Ansible constructor which supports Ansible custom behavior such as `Origin` tagging, but no Ansible-specific YAML tags."""
++    """
++    Ansible constructor which supports Ansible custom behavior such as `Origin` tagging, but no behavior-changing Ansible-specific YAML tags.
++    The `!vault` tag is the only Ansible-specific tag supported, since it does not change loader behavior and is required to inspect vaulted values.
++    """
+ 
+     name: t.Any  # provided by the YAML parser, which retrieves it from the stream
+ 
+@@ -133,6 +136,17 @@ class AnsibleInstrumentedConstructor(_BaseConstructor):
+ 
+         return AnsibleTagHelper.tag(value, tags)
+ 
++    def construct_yaml_vault(self, node: Node) -> EncryptedString:
++        ciphertext = self._resolve_and_construct_object(node)
++
++        if not isinstance(ciphertext, str):
++            raise AnsibleConstructorError(problem=f"the {node.tag!r} tag requires a string value", problem_mark=node.start_mark)
++
++        # EncryptedString never propagates TrustedAsTemplate, so vaulted values are never trusted for templating.
++        encrypted_string = AnsibleTagHelper.tag_copy(ciphertext, EncryptedString(ciphertext=AnsibleTagHelper.untag(ciphertext)))
++
++        return encrypted_string
++
+     def construct_yaml_binary(self, node):
+         value = super().construct_yaml_binary(node)
+ 
+@@ -179,6 +193,7 @@ class AnsibleInstrumentedConstructor(_BaseConstructor):
+             'tag:yaml.org,2002:set': cls.construct_yaml_set,
+             'tag:yaml.org,2002:str': cls.construct_yaml_str,
+             'tag:yaml.org,2002:timestamp': cls.construct_yaml_timestamp,
++            '!vault': cls.construct_yaml_vault,
+         }
+ 
+         for tag, constructor in constructors.items():
+@@ -205,16 +220,6 @@ class AnsibleConstructor(AnsibleInstrumentedConstructor):
+         finally:
+             self._unsafe_depth -= 1
+ 
+-    def construct_yaml_vault(self, node: Node) -> EncryptedString:
+-        ciphertext = self._resolve_and_construct_object(node)
+-
+-        if not isinstance(ciphertext, str):
+-            raise AnsibleConstructorError(problem=f"the {node.tag!r} tag requires a string value", problem_mark=node.start_mark)
+-
+-        encrypted_string = AnsibleTagHelper.tag_copy(ciphertext, EncryptedString(ciphertext=AnsibleTagHelper.untag(ciphertext)))
+-
+-        return encrypted_string
+-
+     def construct_yaml_vault_encrypted(self, node: Node) -> EncryptedString:
+         origin = self._node_position_info(node)
+         display.deprecated(
+@@ -232,7 +237,6 @@ class AnsibleConstructor(AnsibleInstrumentedConstructor):
+ 
+         constructors: dict[str, t.Callable] = {
+             '!unsafe': cls.construct_yaml_unsafe,
+-            '!vault': cls.construct_yaml_vault,
+             '!vault-encrypted': cls.construct_yaml_vault_encrypted,
+         }
+ 
