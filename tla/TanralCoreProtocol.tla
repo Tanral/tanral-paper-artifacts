@@ -346,6 +346,20 @@ SafetyCrashFreeConvergence ==
                 (deliveredCommit[a] \in localCommits[b]
                  /\ deliveredCommit[b] \in localCommits[a])
 
+\* 4b. Unconditional equal-HEAD convergence across coupled overlapping peers even after crash + resume
+\*     (FALSIFIED directly on the N=3 core protocol in 13 states: an already-converged peer is not
+\*      woken to pull a resumed peer's later commit, while SafetyAncestryOnDelivery still holds.)
+SafetyCoreStrongConvergence ==
+    (\A a \in Agents : status[a] \in {"converged", "lease_expired"}) =>
+        \A a, b \in Agents :
+            (a # b
+             /\ status[a] = "converged"
+             /\ status[b] = "converged"
+             /\ (deliveredFiles[a] \cap deliveredFiles[b] # {})
+             /\ (<<a, b>> \in coupledPairs \/ <<b, a>> \in coupledPairs))
+            => (deliveredCommit[a] \in localCommits[b]
+                /\ deliveredCommit[b] \in localCommits[a])
+
 \* 5. Weak-fairness liveness
 LivenessAllConverged == <>(\A a \in Agents : status[a] = "converged")
 LivenessTermination  == <>(AllSettled)

@@ -28,6 +28,7 @@ def verify(
     enable_lease_expiry: bool,
     enable_fencing: bool,
     stop_on_violation: bool = False,
+    check_strong_convergence: bool = False,
 ) -> dict[str, Any]:
     max_seq = 3 + max_resumes
     init = (
@@ -99,6 +100,17 @@ def verify(
                         if not (ok1 and ok2):
                             errs.append("SafetyCrashFreeConvergence")
                             break
+        # 4b. SafetyCoreStrongConvergence (optional falsification under crash + resume)
+        if check_strong_convergence and all(st in ("converged", "lease_expired") for st in status):
+            for i in range(3):
+                for j in range(3):
+                    if i != j and status[i] == "converged" and status[j] == "converged":
+                        if (dfiles[i] & dfiles[j]) and ((coupled & (1 << (i * 3 + j))) or (coupled & (1 << (j * 3 + i)))):
+                            ok1 = bool(lcom[j] & (1 << (dcom[i] - 1)))
+                            ok2 = bool(lcom[i] & (1 << (dcom[j] - 1)))
+                            if not (ok1 and ok2):
+                                errs.append("SafetyCoreStrongConvergence")
+                                break
         return errs
 
     def next_states(s: tuple) -> tuple[list[tuple], bool]:
@@ -296,6 +308,7 @@ def main() -> None:
         ("CoreAblation2_NoPullFirst", dict(max_crashes=0, max_resumes=0, enforce_seq_order=True, enforce_pull_first=False, enable_lease_expiry=True, enable_fencing=True, stop_on_violation=True)),
         ("CoreAblation3_NoLeaseExpiry", dict(max_crashes=1, max_resumes=0, enforce_seq_order=True, enforce_pull_first=True, enable_lease_expiry=False, enable_fencing=True, stop_on_violation=True)),
         ("CoreAblation4_NoFencing", dict(max_crashes=1, max_resumes=0, enforce_seq_order=True, enforce_pull_first=True, enable_lease_expiry=True, enable_fencing=False, stop_on_violation=True)),
+        ("CoreAblation5_CrashStrongConvergence", dict(max_crashes=1, max_resumes=1, enforce_seq_order=True, enforce_pull_first=True, enable_lease_expiry=True, enable_fencing=True, stop_on_violation=True, check_strong_convergence=True)),
     ]
     results = {}
     for name, kw in configs:
@@ -310,7 +323,8 @@ def main() -> None:
     assert results["CoreAblation2_NoPullFirst"]["violations"].get("SafetyAncestryOnDelivery") == 6
     assert results["CoreAblation3_NoLeaseExpiry"]["deadlock_min_depth"] == 4
     assert results["CoreAblation4_NoFencing"]["violations"].get("SafetyFencing") == 4
-    print("EXACT TLC MATCH CONFIRMED FOR ALL 6 CONFIGS (CoreN3_NoCrash=22,781, CoreN3_CrashResume=149,469, 4/4 ablations falsified).")
+    assert results["CoreAblation5_CrashStrongConvergence"]["violations"].get("SafetyCoreStrongConvergence") == 13
+    print("EXACT TLC MATCH CONFIRMED FOR ALL 7 CONFIGS (CoreN3_NoCrash=22,781, CoreN3_CrashResume=149,469, 4/4 ablations + 13-state crash-resume convergence falsified).")
 
 
 if __name__ == "__main__":
