@@ -5,7 +5,7 @@
 **Manuscript**: *Tanral: A Cloud Control Plane for Coordinating Coding Agents Across Harnesses*  
 - Author: **Zidan Zhu** ([ORCID: `0009-0000-6891-574X`](https://orcid.org/0009-0000-6891-574X) · `zidan.zhu@uairi.org`)  
 - Affiliation: **Universal Artificial Intelligence Research Institute, Inc.** (`Ringgold ID: 862690` · `ISNI: 0000 0005 3244 5976`)  
-- Preprint Manuscript PDF (v2.15, 32 pages, 810 runs, 14 TLC logs, 269-snapshot log audit): [`manuscripts/tanral-preprint-en-v2.15.pdf`](manuscripts/tanral-preprint-en-v2.15.pdf)  
+- Preprint Manuscript PDF (v2.15, 36 pages, 810 runs, 14 TLC logs, 269-snapshot log audit): [`manuscripts/tanral-preprint-en-v2.15.pdf`](manuscripts/tanral-preprint-en-v2.15.pdf)  
 - Publication-Grade Vector Figures (10 × PDF-1.4 + SVG + build scripts): [`figures/`](figures/)  
 - Complete Redaction Manifest (64 files across 8 cohorts): [`REDACTIONS.md`](REDACTIONS.md)  
 - Verbatim CLI Hint-Rendering Excerpt (134 lines): [`contracts/cli_hint_rendering_excerpt.mjs`](contracts/cli_hint_rendering_excerpt.mjs)  
