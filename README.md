@@ -1,11 +1,11 @@
-# Tanral Research Artifact (`v1.1.4`)
+# Tanral Research Artifact (`v1.1.5`)
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24735363.svg)](https://doi.org/10.5281/zenodo.24735363)
 
 **Manuscript**: *Tanral: A Cloud Control Plane for Coordinating Coding Agents Across Harnesses*  
 - Author: **Zidan Zhu** ([ORCID: `0009-0000-6891-574X`](https://orcid.org/0009-0000-6891-574X) · `zidan.zhu@uairi.org`)  
 - Affiliation: **Universal Artificial Intelligence Research Institute, Inc.** (`Ringgold ID: 862690` · `ISNI: 0000 0005 3244 5976`)  
-- ACM TAAS Final Review Manuscript PDF (46 pages, 810 runs, 14 TLC logs, 269-snapshot log audit): [`manuscripts/tanral-taas-review-v2.8.pdf`](manuscripts/tanral-taas-review-v2.8.pdf)  
+- ACM TAAS Final Review Manuscript PDF (44 pages, 810 runs, 14 TLC logs, 269-snapshot log audit): [`manuscripts/tanral-taas-review-v2.9.pdf`](manuscripts/tanral-taas-review-v2.9.pdf)  
 - English Preprint PDF (v2.5, 32 pages): [`manuscripts/tanral-preprint-en-v2.5.pdf`](manuscripts/tanral-preprint-en-v2.5.pdf)  
 - Publication-Grade Vector Figures (8 × PDF-1.4 + SVG + build scripts): [`figures/`](figures/)  
 - Complete Redaction Manifest (64 files across 8 cohorts): [`REDACTIONS.md`](REDACTIONS.md)  
@@ -14,14 +14,14 @@
 - Permanent Zenodo Archive (Concept DOI, always latest): `https://doi.org/10.5281/zenodo.24735363`
 
 > **Immediate Public Data Availability (Zero Request Wall)**:  
-> Release `v1.1.4` archives **all 810 benchmark runs** (`427` online/ablation runs from `v1.0.1` + `383` controlled symmetric, counterbalanced follow-up isolation, container-isolated ParallACT v2, transatlantic WAN, live `SIGKILL`, and $N=3$ runs), **all 126,910 client egress proxy audit logs across 12 batches**, archived microbenchmark, local resilience, and real OS `SIGSTOP`/`SIGCONT` control-plane fencing JSONs (validated offline by `./verify_all.sh` Step 5 without requiring the closed-source server binary), the OpenAPI 3.1 contract, the **verbatim 134-line CLI hint-rendering excerpt** (`contracts/cli_hint_rendering_excerpt.mjs`), **both TLA+ specifications** (`TanralCoreProtocol.tla` for $N=3$ and `TanralAcceptProtocol.tla` for 2 agents) with **all 14 deterministic single-worker TLC raw output logs** (`tla/tlc_logs/*.out`) and standalone Python BFS verifiers, an **offline server-log invariant auditor across all 269 archived snapshots** (`tla/audit_server_logs.py`), a complete **64-file redaction manifest** (`REDACTIONS.md`), and zero-dependency offline verification scripts (`./verify_all.sh`, 9/9 checks).  
+> Release `v1.1.5` archives **all 810 benchmark runs** (`427` online/ablation runs from `v1.0.1` + `383` controlled symmetric, counterbalanced follow-up isolation, container-isolated ParallACT v2, transatlantic WAN, live `SIGKILL`, and $N=3$ runs), **all 126,910 client egress proxy audit logs across 12 batches**, archived microbenchmark, local resilience, and real OS `SIGSTOP`/`SIGCONT` control-plane fencing JSONs (validated offline by `./verify_all.sh` Step 5 without requiring the closed-source server binary), the OpenAPI 3.1 contract, the **verbatim 134-line CLI hint-rendering excerpt** (`contracts/cli_hint_rendering_excerpt.mjs`), **both TLA+ specifications** (`TanralCoreProtocol.tla` for $N=3$ and `TanralAcceptProtocol.tla` for 2 agents) with **all 14 deterministic single-worker TLC raw output logs** (`tla/tlc_logs/*.out`) and standalone Python BFS verifiers, an **offline server-log invariant auditor across all 269 archived snapshots** (`tla/audit_server_logs.py`), a complete **64-file redaction manifest** (`REDACTIONS.md`), and zero-dependency offline verification scripts (`./verify_all.sh`, 9/9 checks).  
 > Only the proprietary server implementation source code (and local benchmark drivers importing it directly) are withheld for commercial IP protection; non-commercial read-only access to the local offline server is available to editors and reviewers upon request.
 
 ---
 
 ## Transparency Matrix: What Is Open vs. What Is Not Open
 
-| Component | Status | Exact Scope in Release `v1.1.4` |
+| Component | Status | Exact Scope in Release `v1.1.5` |
 |---|---|---|
 | **Online & paired-ablation recomputation (427 runs)** | **Public** | [`experiments/reproduce_all_tables.py`](experiments/reproduce_all_tables.py) → [`reproduced_tables_v1.9.json`](experiments/reproduced_tables_v1.9.json) (byte-identical recomputation of online Tables, E1/E2/E3, paired `fail-closed` ablation, and 6 online egress logs = `55,583` entries) |
 | **Controlled & follow-up recomputation (383 runs)** | **Public** | [`experiments/analyze_phase2.py`](experiments/analyze_phase2.py) → [`phase2_results_summary.json`](experiments/phase2_results_summary.json) (240-run symmetric 8-arm CooperBench matrix, 60-run counterbalanced `bare_mutex_sync` vs. `Tanral Clean` follow-up isolation cohort, 60-run container-isolated ParallACT v2 rerun, 8-pair transatlantic WAN, 5-pair live `SIGKILL`, 10-run $N=3$ live pilot, and 6 controlled egress logs = `71,327` entries) |
