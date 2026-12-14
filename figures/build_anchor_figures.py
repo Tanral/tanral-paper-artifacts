@@ -19,7 +19,7 @@ import numpy as np
 from PIL import Image
 
 OUT = Path(__file__).resolve().parent
-TAAS_FIG = OUT.parent / "journal_taas" / "figures"
+MANUSCRIPT_FIG = OUT.parent / "manuscript" / "figures"
 
 mpl.rcParams.update({
     "font.family": "sans-serif",
@@ -216,8 +216,8 @@ def build_fig9() -> None:
     raw_pdf.unlink(missing_ok=True)
     cairosvg.svg2png(url=str(svg_path), write_to=str(png_path), scale=4.0)
     Image.open(png_path).convert("L").save(gray_path)
-    if TAAS_FIG.exists():
-        (TAAS_FIG / f"{name}.pdf").write_bytes(pdf_path.read_bytes())
+    if MANUSCRIPT_FIG.exists():
+        (MANUSCRIPT_FIG / f"{name}.pdf").write_bytes(pdf_path.read_bytes())
     print(f"Rendered {name}: PDF-1.4 ({pdf_path.stat().st_size}B), PNG ({Image.open(png_path).size})")
 
 
@@ -298,8 +298,8 @@ def build_fig10() -> None:
     fig.savefig(png_path, format="png", dpi=300)
     Image.open(png_path).convert("L").save(gray_path)
     plt.close(fig)
-    if TAAS_FIG.exists():
-        (TAAS_FIG / f"{name}.pdf").write_bytes(pdf_path.read_bytes())
+    if MANUSCRIPT_FIG.exists():
+        (MANUSCRIPT_FIG / f"{name}.pdf").write_bytes(pdf_path.read_bytes())
     print(f"Rendered {name}: PDF ({pdf_path.stat().st_size}B), PNG ({Image.open(png_path).size})")
 
 
