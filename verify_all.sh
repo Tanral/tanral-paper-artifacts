@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-command, 100% offline verification for the Tanral Research Artifact (Release v1.1.7).
+# One-command, 100% offline verification for the Tanral Research Artifact (Release v1.1.8).
 # Runs with zero network access, zero credentials, and zero third-party packages.
 set -euo pipefail
 
@@ -87,5 +87,5 @@ python3 tla/audit_server_logs.py
 
 echo ""
 echo "========================================================================="
-echo "ALL 9 RELEASE v1.1.7 OFFLINE VERIFICATION CHECKS PASSED (810 RUNS)!"
+echo "ALL 9 RELEASE v1.1.8 OFFLINE VERIFICATION CHECKS PASSED (810 RUNS)!"
 echo "========================================================================="
