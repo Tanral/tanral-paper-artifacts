@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-command, 100% offline verification for the Tanral Research Artifact (Release v1.1.9).
+# One-command, 100% offline verification for the Tanral Research Artifact (Release v1.1.10).
 # Runs with zero network access, zero credentials, and zero third-party packages.
 set -euo pipefail
 
@@ -48,10 +48,13 @@ python3 - <<'PY'
 import json
 d = json.load(open("experiments/bench_control_plane_results.json", encoding="utf-8"))
 b = d["benchmarks"]
+total_n = 0
 for k in ("event_driven_wakeup_kernel_inproc", "event_driven_wakeup_http_e2e", "lease_post_expiry_release_server_ts", "task_plan_http_typical_small", "task_plan_http", "mcp_tools_call_status_e2e", "mcp_cloud_spec_2hop_impact_e2e"):
     assert k in b, f"Missing benchmark key: {k}"
     v = b[k]
+    total_n += v["n"]
     print(f"  {k:36s} n={v['n']:3d}  p50={v['p50_ms']} ms  max={v['max_ms']} ms")
+assert total_n == 500, f"Expected 500 loopback microbenchmark samples, got {total_n}"
 r = json.load(open("experiments/bench_resilience_n3_results.json", encoding="utf-8"))
 assert r["server_sigkill_wal_recovery"]["trials_passed"] == 10
 assert r["n3_healthy_chain"]["trials_passed"] == 10
@@ -87,5 +90,5 @@ python3 tla/audit_server_logs.py
 
 echo ""
 echo "========================================================================="
-echo "ALL 9 RELEASE v1.1.9 OFFLINE VERIFICATION CHECKS PASSED (810 RUNS)!"
+echo "ALL 9 RELEASE v1.1.10 OFFLINE VERIFICATION CHECKS PASSED (810 RUNS)!"
 echo "========================================================================="
